@@ -1,0 +1,84 @@
+# MDNote Rust + Slint Implementation Plan
+
+> **For agentic workers:** Use superpowers:executing-plans to implement this plan task-by-task. 用户已要求开始，直接在本会话执行，不再请求计划批准。用户要求不运行测试，以下使用编译、代码审阅和启动核对；不把这些等同于测试通过。
+
+**Goal:** 用纯 Rust + Slint 还原 MDNote 的全部可视化编辑与视觉，兼容原有文件和功能。
+
+**Architecture:** Rust 持有保留原始源片段的文档和编辑历史；Slint 绘制界面及文档。文本绘制与光标命中共享布局结果；输入、格式及块操作统一通过文档操作修改状态。先完成可编辑内核再扩展现有应用功能。
+
+**Tech Stack:** Rust，Slint 1.18.1，pulldown-cmark，保真 HTML 解析，Windows 原生文本排版/输入/文件 API。
+
+**Spec:** ../specs/2026-11-10-rust-slint-rewrite-design.md
+
+## Global Constraints
+
+- 直接在 `main` 工作，不创建分支或 worktree。
+- 不运行测试；每个体验构建覆盖同一 EXE 并重启。
+- 不嵌入 WebView、JavaScript 或 Go 服务。
+- 不写用户原笔记来验证开发行为，样本使用工作区副本。
+- 保留未知格式及属性，不以清除格式、源码编辑模式替代可视化编辑。
+- “100%”是逐项验收目标，不作为未经验证的完成声明。
+
+## Review Focus
+
+1. 中文组合输入取消/确认和 emoji 删除不能破坏字素或样式。
+2. 未编辑的文件及未涉及的原始片段保存后保持原样。
+3. 外部更新、保存失败和关闭未保存标签不能丢失内容。
+4. 排版与点击命中、选区、光标位置在相同 DPI 下必须一致。
+5. 关闭标签、撤销历史和后台任务的生命周期不得无界增长。
+
+## Task 1: 原生可编辑文档内核
+
+Files: `slint-demo/src/document.rs`, `slint-demo/src/text.rs`, `slint-demo/src/storage.rs`, `slint-demo/src/main.rs`, `slint-demo/ui/demo.slint`, `slint-demo/Cargo.toml`。
+
+Interfaces: `Document::parse(source)`, `Document::serialize()`, `Document::replace(selection, text)`, `Document::format(selection, format)`；`TextEngine` 提供统一文字布局、栅格化、命中和选区矩形；保存接受已加载原文作冲突基线。
+
+- [ ] 从 Markdown/HTML 建立可编辑结构及样式，关联原始片段；不通过 DOM 全文往返重写未修改内容。
+- [ ] 用 Windows DirectWrite 排版和 Direct2D/WIC 按段落缓存文本位图，命中和绘制使用同一布局。此实现选择满足设计允许的 Rust 文本栅格化方案，复用 Windows 系统能力，避免逐字符测宽近似编辑位置。
+- [ ] 用 winit 公开事件接入键盘、中文 IME、鼠标选择和剪贴板；光标及选区原生绘制。
+- [ ] 有界、可分组的撤销/重做；段落分合、格式切换和安全保存。
+- [ ] Release 编译、查看输出、启动工作副本，记录未核对项。
+
+## Task 2: 全部文档结构及操作
+
+Files: `document.rs`, `text.rs`, `main.rs`, `ui/demo.slint`；按职责需要再抽取表格操作文件。
+
+- [ ] 所有 sample 格式编辑及嵌套，沿用当前颜色、字号、间距与图标。
+- [ ] 行列操作、宽度、表头、索引、合并、拆分和表格选择。
+- [ ] 折叠、提示、分栏、块转换、斜杠菜单、拖拽和多块选择。
+- [ ] 图片资源、链接卡片及稳定 ID；代码高亮、语法拼写标记。
+- [ ] 按原版逐项核对可视化操作、静态样式及 DPI；未达到项留在清单。
+
+## Task 3: 应用工作区与 Windows 集成
+
+Files: `slint-demo/src/workspace.rs`, `slint-demo/src/settings.rs`, `slint-demo/src/main.rs`, `slint-demo/ui/*.slint`。
+
+- [ ] 原版工具栏、标签、文件树、折叠侧栏、大纲、底部状态栏、设置和全部图标。
+- [ ] 多标签、保存/另存/关闭保护、会话恢复、文件树操作及目录迁移。
+- [ ] 搜索替换、大纲编号/导航、字数与时间、国际化、词典。
+- [ ] 单实例转发、命令行/系统拖入文件、定位/系统打开、前台模式及窗口状态。
+- [ ] Release 编译启动；核对当前 API 清单和原版用户操作。
+
+## Task 4: 同步、导出、更新及正式替换
+
+Files: `slint-demo/src/sync.rs`, `slint-demo/src/export.rs`, `slint-demo/src/update.rs`, `slint-demo/build.ps1`, existing build entry and README at final integration。
+
+- [ ] DPAPI 配置兼容、链接/图标/图片元数据兼容。
+- [ ] 三方内容指纹 WebDAV 同步、冲突副本、取消和后台任务边界。
+- [ ] 静态 HTML 与可搜索文字 PDF，字体嵌入、图片及分页；原生打印。
+- [ ] 当前自动更新策略、失败恢复、EXE 资源和便携发布。
+- [ ] 全清单对照、视觉对照、用户明确要求后的性能及长期检查；通过后替换构建入口。
+
+## Execution Ledger
+
+- 2026-11-10：方案已获批准；增加 100% 可视化/视觉还原要求。用户要求开始优先于技能的二次计划确认。主分支执行；不运行测试。
+- 决定：使用 DirectWrite/Direct2D/WIC 作为 Windows 文本布局与缓存栅格化后端，Slint 原生显示；编辑命中和选区复用排版，避免原 demo 按字符宽度估算。成本：需要核对 Windows 文本抗锯齿与原版的差异。
+- 当前阶段：Task 1 开始。后续任务尚未实现，不以首个可编辑版本表示全量重写完成。
+- 2026-11-10 首轮实现：新增 document.rs（源片段映射、行内样式、跨段操作及有界历史）、text.rs（DirectWrite 命中/排版与 Direct2D/WIC 可见区域位图）、storage.rs（写入锁、原子备份替换及冲突恢复）、app.rs（输入法、键盘、选择、剪贴板、保存与关闭确认），并接入原有 demo 的容器展示。
+- 已接入段内和跨段选择/替换、段落分隔与软换行、删除/合并、批量格式及撤销；中文预编辑与提交路径分开。以上是代码实现记录，不代表已通过输入法或编辑交互测试。
+- 只读审阅发现并修正：IME 预览选区偏移越界、紧凑嵌套列表被父文本编辑覆盖、未知行内属性丢失、保存比较与替换之间的竞态。保存现在保留原子替换时的实际旧版本，异常时保留可恢复文件。
+- 行内粗体/删除线与标题/已完成待办的固有展示样式分离，避免编辑后把节点展示效果永久写成用户格式；代码块布局随编辑内容变化。
+- 文本位图按可见区加预取范围生成，离屏释放像素，失效块移出缓存；历史上限为 256 组或约 8 MiB（包含文字与样式估算）。尚未进行内存/CPU 长时间验证，不宣称性能目标已达成。
+- 目前构建：Release 编译成功，无编译警告；同一 EXE 已启动并直接查看了首屏及滚动后的格式。运行默认使用 `build/slint-workspace/format.md` 副本，没有改写 `D:\MDNote\format.md`。未运行任何测试。
+- **仍在 Task 1 / Task 2 交界，不能标记全量完成**：需要继续核对真实中文 IME、所有跨结构编辑语义（标题结束换段、列表/表格边界等）及源格式往返；补齐表格合并/行列操作、图片、交互菜单、块拖拽、富文本/图片剪贴板、待办交互、折叠状态持久化。现有原版应用外壳、设置、文件树/多标签、搜索/拼写、Windows 前台模式、同步、导出和更新均尚未正式迁移。
+- **100% 视觉和行为验收尚未完成**：目前仍为原生编辑内核开发界面，不能称为原版 UI 的完整还原，也不能以已接受的只读 demo 代替正式验收。下一阶段继续这些既有授权事项，无需重新批准重写。

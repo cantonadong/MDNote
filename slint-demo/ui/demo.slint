@@ -1,0 +1,183 @@
+import { Button, LineEdit, ScrollView, VerticalBox, HorizontalBox } from "std-widgets.slint";
+
+export struct Paint {
+    x: float, y: float, w: float, h: float,
+    text: string, size: float, weight: int, italic: bool, mono: bool,
+    ink: color, fill: color, border: color, radius: float,
+    path: string, solid: bool, action: int, bitmap: image, has-bitmap: bool,
+}
+
+export component Demo inherits Window {
+    title: root.window-title;
+    in property <string> window-title: "MDNote · 原生重写开发版";
+    preferred-width: 1000px;
+    preferred-height: 640px;
+    min-width: 640px;
+    min-height: 400px;
+    background: white;
+    default-font-family: "Segoe UI";
+    default-font-size: 14px;
+    in-out property <string> file-path;
+    in-out property <string> status;
+    in property <[Paint]> paints;
+    in property <float> document-height;
+    in property <float> document-width;
+    in property <[Paint]> selection-paints;
+    in property <float> caret-x;
+    in property <float> caret-y;
+    in property <float> caret-height;
+    in property <bool> has-caret;
+    in-out property <bool> blink: true;
+    out property <bool> editor-focused: editor-focus.has-focus;
+    out property <float> scroll-y: viewport.content-y / 1px;
+    out property <float> scroll-x: viewport.content-x / 1px;
+    out property <float> editor-height: viewport.visible-height / 1px;
+    callback viewport-changed();
+    callback pointer(float, float, int, bool);
+    callback command(string);
+    callback ensure-caret();
+    in-out property <bool> confirm-visible;
+    in property <string> confirm-message;
+    callback confirm-action(int);
+    ensure-caret => {
+        if root.caret-y * 1px + viewport.content-y < 12px {
+            viewport.content-y = 12px - root.caret-y * 1px;
+        } else if root.caret-y * 1px + root.caret-height * 1px + viewport.content-y > viewport.visible-height - 12px {
+            viewport.content-y = viewport.visible-height - 12px - (root.caret-y + root.caret-height) * 1px;
+        }
+    }
+    callback load-file(string);
+    callback layout-document(float);
+    callback activate(int);
+    callback measure(string, float, int, bool, bool) -> float;
+    measure(text, size, weight, italic, mono) => {
+        ruler.text = text;
+        ruler.font-size = size * 1px;
+        ruler.font-weight = weight;
+        ruler.font-italic = italic;
+        ruler.font-family = mono ? "Consolas" : "Segoe UI";
+        return ruler.preferred-width / 1px;
+    }
+    ruler := Text { visible: false; }
+    Timer {
+        interval: 500ms;
+        running: root.editor-focused && root.has-caret;
+        triggered => { root.blink = !root.blink; }
+    }
+    VerticalLayout {
+        spacing: 0px;
+        Rectangle {
+            height: 58px;
+            background: #fbfbfa;
+            HorizontalBox {
+                padding-left: 20px; padding-right: 20px; spacing: 12px;
+                Text { text: "MDNote"; font-weight: 600; color: #37352f; }
+                path := LineEdit { text <=> root.file-path; accepted => { root.load-file(self.text); } }
+                Button { text: "读取 / 刷新"; clicked => { root.load-file(path.text); } }
+                Button { text: "保存"; clicked => { root.command("save"); } }
+            }
+        }
+        Rectangle { height: 1px; background: #e9e9e7; }
+        editor-focus := FocusScope {
+          viewport := ScrollView {
+            horizontal-stretch: 1;
+            vertical-stretch: 1;
+            content-height: root.document-height * 1px;
+            content-width: max(self.visible-width, root.document-width * 1px);
+            changed visible-width => { root.layout-document(self.visible-width / 1px); }
+            changed content-y => { root.viewport-changed(); }
+            changed visible-height => { root.viewport-changed(); }
+            TouchArea {
+                width: root.document-width * 1px; height: root.document-height * 1px;
+                mouse-cursor: text;
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                        editor-focus.focus();
+                        root.pointer(self.mouse-x / 1px, self.mouse-y / 1px, 0, event.modifiers.shift);
+                    } else if event.kind == PointerEventKind.up {
+                        root.pointer(self.mouse-x / 1px, self.mouse-y / 1px, 2, false);
+                    }
+                }
+                moved => {
+                    if self.pressed { root.pointer(self.mouse-x / 1px, self.mouse-y / 1px, 1, false); }
+                }
+            }
+            for p in root.paints: Rectangle {
+                x: p.x * 1px; y: p.y * 1px;
+                width: p.w * 1px; height: p.h * 1px;
+                background: p.fill;
+                border-width: p.border.alpha > 0 ? 1px : 0px;
+                border-color: p.border;
+                border-radius: p.radius * 1px;
+                if p.has-bitmap: Image {
+                    source: p.bitmap;
+                    width: parent.width; height: parent.height;
+                    image-fit: fill;
+                }
+                if p.text != "": Text {
+                    text: p.text;
+                    width: parent.width + 2px;
+                    height: parent.height;
+                    color: p.ink;
+                    font-size: p.size * 1px;
+                    font-weight: p.weight;
+                    font-italic: p.italic;
+                    font-family: p.mono ? "Consolas" : "Segoe UI";
+                    vertical-alignment: center;
+                }
+                if p.path != "": Path {
+                    width: parent.width; height: parent.height;
+                    commands: p.path;
+                    fill: p.solid ? p.ink : transparent;
+                    stroke: p.ink;
+                    stroke-width: p.solid ? 0px : 1.2px;
+                }
+                if p.action >= 0: TouchArea {
+                    mouse-cursor: MouseCursor.pointer;
+                    clicked => { root.activate(p.action); }
+                }
+            }
+            for p in root.selection-paints: Rectangle {
+                x: p.x * 1px; y: p.y * 1px; width: p.w * 1px; height: p.h * 1px;
+                background: #2383e244;
+            }
+            if root.editor-focused && root.has-caret && root.blink: Rectangle {
+                x: root.caret-x * 1px; y: root.caret-y * 1px;
+                width: 1px; height: root.caret-height * 1px; background: #37352f;
+            }
+          }
+        }
+        Rectangle { height: 1px; background: #e9e9e7; }
+        Rectangle {
+            height: 32px;
+            background: #fbfbfa;
+            Text {
+                x: 20px; width: parent.width - 40px;
+                height: parent.height;
+                vertical-alignment: center;
+                text: root.status;
+                color: #8a8a86; font-size: 12px;
+                overflow: elide;
+            }
+        }
+    }
+    if root.confirm-visible: Rectangle {
+        width: root.width; height: root.height; background: #00000033;
+        TouchArea {}
+        Rectangle {
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            width: 380px; height: 160px; background: white;
+            border-radius: 8px; border-color: #e9e9e7; border-width: 1px;
+            VerticalBox {
+                padding: 20px; spacing: 16px;
+                Text { text: root.confirm-message; color: #37352f; wrap: word-wrap; }
+                HorizontalBox {
+                    padding: 0px; spacing: 8px;
+                    Button { text: "取消"; clicked => { root.confirm-action(0); } }
+                    Button { text: "不保存"; clicked => { root.confirm-action(2); } }
+                    Button { text: "保存"; clicked => { root.confirm-action(1); } }
+                }
+            }
+        }
+    }
+}
