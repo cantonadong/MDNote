@@ -5,12 +5,16 @@
 
 use anyrender::ImageRenderer;
 use anyrender_vello_cpu::VelloCpuImageRenderer;
-use blitz_dom::{DocumentConfig, NodeId, Point};
+use crate::image_net::{ImageLoader, RedrawShell};
+use blitz_dom::{DocumentConfig, LocalName, NodeId, Point, QualName, ns};
 use blitz_html::HtmlDocument;
 use blitz_traits::shell::{ColorScheme, Viewport};
 use parley::{Affinity, Cursor};
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
-use std::time::Instant;
+use std::{
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 
 const EDITOR_CSS: &str = include_str!(concat!(env!("OUT_DIR"), "/editor.css"));
 
@@ -19,6 +23,8 @@ const HOST_CSS: &str = "
 html, body { height: auto; overflow: visible; }
 .editor-scroll { overflow: visible; }
 .tiptap { outline: none; white-space: pre-wrap; }
+.tiptap .code-language-select { display: flex; align-items: center; white-space: nowrap; }
+.tiptap .code-language-select svg { position: absolute; right: 8px; top: 10px; }
 ";
 
 pub struct Caret {
@@ -29,6 +35,8 @@ pub struct Caret {
 
 pub struct BlitzView {
     doc: HtmlDocument,
+    failed_images: Arc<Mutex<Vec<String>>>,
+    delivered_images: Arc<Mutex<Vec<String>>>,
     renderer: Option<(VelloCpuImageRenderer, u32, u32)>,
     buffer: Vec<u8>,
     width: f32,
@@ -38,43 +46,33 @@ pub struct BlitzView {
     started: Instant,
 }
 
-/// ProseMirror's DOM has no whitespace text between blocks, and `.tiptap` is `pre-wrap`, so the
-/// newlines pulldown-cmark emits between tags must go (except inside `<pre>`).
-fn strip_block_whitespace(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
-    let mut rest = html;
-    loop {
-        let pre = rest.find("<pre").unwrap_or(rest.len());
-        out.push_str(&rest[..pre].replace(">\n<", "><"));
-        if pre == rest.len() {
-            break;
-        }
-        let end = rest[pre..]
-            .find("</pre>")
-            .map_or(rest.len(), |i| pre + i + "</pre>".len());
-        out.push_str(&rest[pre..end]);
-        rest = &rest[end..];
-        if let Some(stripped) = rest.strip_prefix('\n') {
-            rest = stripped;
-        }
-    }
-    out
-}
-
+/// `body` must already be in Tiptap DOM shape (see tiptap_dom.rs): no whitespace text between
+/// blocks, since `.tiptap` is `white-space: pre-wrap` like ProseMirror.
 fn page(body: &str) -> String {
-    let body = strip_block_whitespace(body);
     format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><style>{EDITOR_CSS}\n{HOST_CSS}</style></head>\
          <body><div class=\"editor-scroll\"><div class=\"editor-content-col-wrapper\">\
-         <div class=\"editor-content-col\"><div class=\"tiptap ProseMirror\" contenteditable=\"true\">{body}</div>\
+         <div class=\"editor-content-col\" role=\"presentation\"><div role=\"textbox\" class=\"tiptap ProseMirror\" contenteditable=\"true\">{body}</div>\
          </div></div></div></body></html>"
     )
 }
 
 impl BlitzView {
-    pub fn new(body: &str) -> Self {
+    /// `images_dir` is the workspace's managed Images folder (`<RootDir>\MDNote\Images`).
+    pub fn new(body: &str, images_dir: Option<std::path::PathBuf>) -> Self {
+        let shell = Arc::new(RedrawShell::default());
+        let images = ImageLoader::new(images_dir, shell.clone());
+        let failed = images.failed.clone();
+        let delivered = images.delivered.clone();
+        let config = DocumentConfig {
+            net_provider: Some(images),
+            shell_provider: Some(shell),
+            ..DocumentConfig::default()
+        };
         Self {
-            doc: HtmlDocument::from_html(&page(body), DocumentConfig::default()),
+            doc: HtmlDocument::from_html(&page(body), config),
+            failed_images: failed,
+            delivered_images: delivered,
             renderer: None,
             buffer: Vec::new(),
             width: 0.,
@@ -108,6 +106,33 @@ impl BlitzView {
         self.scroll_by(0.);
     }
 
+    /// Debug aid: document-space boxes of the elements matching `selector`, one per line, for
+    /// comparing layout against the old app.
+    pub fn layout_report(&self, selector: &str) -> String {
+        let mut report = String::new();
+        for id in self.doc.query_selector_all(selector).unwrap_or_default() {
+            let Some(node) = self.doc.get_node(id) else {
+                continue;
+            };
+            let Some(rect) = self.doc.get_client_bounding_rect(id) else {
+                continue;
+            };
+            let element = node.element_data();
+            report.push_str(&format!(
+                "{} .{} x={:.1} y={:.1} w={:.1} h={:.1}\n",
+                element.map_or("?".into(), |e| e.name.local.to_string()),
+                element
+                    .and_then(|e| e.attr(blitz_dom::local_name!("class")))
+                    .unwrap_or(""),
+                rect.x,
+                rect.y + self.scroll_y as f64,
+                rect.width,
+                rect.height
+            ));
+        }
+        report
+    }
+
     pub fn content_height(&self) -> f32 {
         self.doc.root_element().final_layout().size.height
     }
@@ -125,8 +150,60 @@ impl BlitzView {
         });
     }
 
+    /// Marks figures whose image could not be read or decoded, like the old node view's `error`
+    /// handler, so the CSS shows the "图片已失效" caption. Returns whether anything changed.
+    fn mark_invalid_images(&mut self) -> bool {
+        let failed = std::mem::take(&mut *self.failed_images.lock().unwrap());
+        // Delivered bodies have been processed by the preceding resolve; no image = decode error.
+        let delivered = std::mem::take(&mut *self.delivered_images.lock().unwrap());
+        if failed.is_empty() && delivered.is_empty() {
+            return false;
+        }
+        let images = self
+            .doc
+            .query_selector_all("figure.mdnote-image img")
+            .unwrap_or_default();
+        let targets: Vec<NodeId> = images
+            .into_iter()
+            .filter(|id| {
+                let Some(node) = self.doc.get_node(*id) else {
+                    return false;
+                };
+                let Some(url) = node
+                    .attr(LocalName::from("src"))
+                    .and_then(|src| url::Url::parse(src).ok())
+                else {
+                    return false;
+                };
+                failed.iter().any(|f| *f == url.as_str())
+                    || (delivered.iter().any(|d| *d == url.as_str())
+                        && node.element_data().is_some_and(|e| e.image_data().is_none()))
+            })
+            .filter_map(|id| {
+                // img -> span.mdnote-image-frame -> figure
+                let frame = self.doc.get_node(id)?.parent?;
+                self.doc.get_node(frame)?.parent
+            })
+            .collect();
+        if targets.is_empty() {
+            return false;
+        }
+        let mut mutator = self.doc.mutate();
+        for id in targets {
+            mutator.set_attribute(
+                id,
+                QualName::new(None, ns!(), LocalName::from("data-invalid")),
+                "true",
+            );
+        }
+        true
+    }
+
     pub fn render(&mut self) -> Image {
         self.doc.resolve(self.started.elapsed().as_secs_f64());
+        if self.mark_invalid_images() {
+            self.doc.resolve(self.started.elapsed().as_secs_f64());
+        }
         let (w, h) = self.physical();
         let renderer = match &mut self.renderer {
             Some((renderer, rw, rh)) if (*rw, *rh) == (w, h) => renderer,

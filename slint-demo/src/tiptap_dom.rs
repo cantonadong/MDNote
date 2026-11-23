@@ -1,0 +1,548 @@
+//! Turns the Markdown/HTML of a note into the DOM shape the old Tiptap editor produced, so the
+//! reused editor CSS renders identically in Blitz. Shapes follow frontend/src/lib/editor/nodes/*
+//! and a real export from the old app (ProseMirror trailing breaks, taskItem node view, etc.).
+
+use ego_tree::NodeRef;
+use scraper::{ElementRef, Html, Node};
+
+const VOID: &[&str] = &[
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track",
+    "wbr",
+];
+const BLOCK: &[&str] = &[
+    "p", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "details", "div", "pre", "table", "hr",
+    "blockquote", "figure",
+];
+const TRAILING_BREAK: &str = "<br class=\"ProseMirror-trailingBreak\">";
+const CODE_LANGUAGES: &[(&str, &str)] = &[("plaintext", "纯文本"), ("sql", "SQL"), ("java", "Java")];
+
+pub fn render(markup: &str) -> String {
+    let fragment = Html::parse_fragment(markup);
+    let mut out = String::with_capacity(markup.len() * 2);
+    blocks(&mut out, fragment.root_element());
+    out
+}
+
+fn escape_text(text: &str, out: &mut String) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+fn escape_attr(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+}
+
+fn open_tag(out: &mut String, name: &str, attrs: &[(&str, String)]) {
+    out.push('<');
+    out.push_str(name);
+    for (key, value) in attrs {
+        out.push(' ');
+        out.push_str(key);
+        out.push_str("=\"");
+        out.push_str(&escape_attr(value));
+        out.push('"');
+    }
+    out.push('>');
+}
+
+fn attrs<'a>(element: ElementRef<'a>, skip: &[&str]) -> Vec<(&'a str, String)> {
+    element
+        .value()
+        .attrs()
+        .filter(|(key, _)| !skip.contains(key))
+        .map(|(key, value)| (key, value.to_string()))
+        .collect()
+}
+
+fn name(element: ElementRef<'_>) -> &str {
+    element.value().name()
+}
+
+fn is_block(node: &NodeRef<'_, Node>) -> bool {
+    ElementRef::wrap(*node).is_some_and(|e| BLOCK.contains(&name(e)))
+}
+
+/// ProseMirror's DOMParser collapses whitespace runs (including soft line breaks) to one space.
+fn collapse(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    let mut space = false;
+    for ch in text.chars() {
+        if matches!(ch, ' ' | '\t' | '\r' | '\n' | '\u{c}') {
+            if !space {
+                result.push(' ');
+            }
+            space = true;
+        } else {
+            result.push(ch);
+            space = false;
+        }
+    }
+    result
+}
+
+/// Block container: inline runs between blocks become paragraphs, as ProseMirror's schema does.
+fn blocks(out: &mut String, parent: ElementRef<'_>) {
+    let mut run: Vec<NodeRef<'_, Node>> = Vec::new();
+    let flush = |out: &mut String, run: &mut Vec<NodeRef<'_, Node>>| {
+        let has_content = run.iter().any(|node| match node.value() {
+            Node::Text(text) => !text.trim().is_empty(),
+            Node::Element(_) => true,
+            _ => false,
+        });
+        if has_content {
+            paragraph(out, "p", &[], run.iter().copied());
+        }
+        run.clear();
+    };
+    for node in parent.children() {
+        if is_block(&node) {
+            flush(out, &mut run);
+            block(out, ElementRef::wrap(node).unwrap());
+        } else if ElementRef::wrap(node).is_some_and(|e| name(e) == "img") {
+            flush(out, &mut run);
+            image(out, ElementRef::wrap(node).unwrap());
+        } else {
+            run.push(node);
+        }
+    }
+    flush(out, &mut run);
+}
+
+fn textblock_is_empty(element: ElementRef<'_>) -> bool {
+    element.children().all(|node| match node.value() {
+        Node::Text(text) => text.trim().is_empty(),
+        Node::Element(_) => false,
+        _ => true,
+    })
+}
+
+fn paragraph<'a>(
+    out: &mut String,
+    tag: &str,
+    attributes: &[(&str, String)],
+    children: impl Iterator<Item = NodeRef<'a, Node>>,
+) {
+    open_tag(out, tag, attributes);
+    let start = out.len();
+    let mut first = true;
+    for node in children {
+        inline_node(out, node, &mut first);
+    }
+    // Trim the collapsed leading/trailing space ProseMirror would not keep.
+    let trimmed_end = out[start..].trim_end_matches(' ').len();
+    out.truncate(start + trimmed_end);
+    if out.len() == start || out.ends_with("<br>") {
+        out.push_str(TRAILING_BREAK);
+    }
+    out.push_str("</");
+    out.push_str(tag);
+    out.push('>');
+}
+
+fn inline_node(out: &mut String, node: NodeRef<'_, Node>, first: &mut bool) {
+    match node.value() {
+        Node::Text(text) => {
+            let mut text = collapse(text.as_ref());
+            if *first {
+                text = text.trim_start().to_string();
+            }
+            if !text.is_empty() {
+                *first = false;
+                escape_text(&text, out);
+            }
+        }
+        Node::Element(_) => {
+            let element = ElementRef::wrap(node).unwrap();
+            *first = false;
+            let tag = name(element);
+            open_tag(out, tag, &attrs(element, &[]));
+            if VOID.contains(&tag) {
+                return;
+            }
+            let mut inner_first = false;
+            for child in node.children() {
+                inline_node(out, child, &mut inner_first);
+            }
+            out.push_str("</");
+            out.push_str(tag);
+            out.push('>');
+        }
+        _ => {}
+    }
+}
+
+fn block(out: &mut String, element: ElementRef<'_>) {
+    match name(element) {
+        tag @ ("p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6") => {
+            // A paragraph holding only an image is the image block itself.
+            let mut elements = element.children().filter_map(ElementRef::wrap);
+            if let (Some(only), None) = (elements.next(), elements.next()) {
+                if name(only) == "img" && textblock_is_empty_except(element, only) {
+                    image(out, only);
+                    return;
+                }
+            }
+            let attributes = attrs(element, &["data-mdnote-empty"]);
+            paragraph(out, tag, &attributes, element.children());
+        }
+        "ul" | "ol" => list(out, element),
+        "details" => details(out, element),
+        "pre" => code_block(out, element),
+        "table" => table(out, element),
+        "hr" => out.push_str("<hr>"),
+        "figure" if element.value().attr("data-type") == Some("mdnote-image") => {
+            if let Some(img) = element
+                .descendants()
+                .filter_map(ElementRef::wrap)
+                .find(|e| name(*e) == "img")
+            {
+                image_with(out, element, img);
+            }
+        }
+        tag => {
+            // callout / columns / column / blockquote and unknown blocks keep their attributes.
+            open_tag(out, tag, &attrs(element, &[]));
+            blocks(out, element);
+            out.push_str("</");
+            out.push_str(tag);
+            out.push('>');
+        }
+    }
+}
+
+fn textblock_is_empty_except(element: ElementRef<'_>, keep: ElementRef<'_>) -> bool {
+    element.children().all(|node| match node.value() {
+        Node::Text(text) => text.trim().is_empty(),
+        Node::Element(_) => node.id() == keep.id(),
+        _ => true,
+    })
+}
+
+fn checkbox_of(item: ElementRef<'_>) -> Option<ElementRef<'_>> {
+    fn first(parent: ElementRef<'_>) -> Option<ElementRef<'_>> {
+        parent
+            .children()
+            .find(|n| !matches!(n.value(), Node::Text(t) if t.trim().is_empty()))
+            .and_then(ElementRef::wrap)
+    }
+    let candidate = first(item)?;
+    let candidate = if name(candidate) == "p" {
+        first(candidate)?
+    } else {
+        candidate
+    };
+    (name(candidate) == "input" && candidate.value().attr("type") == Some("checkbox"))
+        .then_some(candidate)
+}
+
+fn list(out: &mut String, element: ElementRef<'_>) {
+    let tag = name(element);
+    let items: Vec<_> = element
+        .children()
+        .filter_map(ElementRef::wrap)
+        .filter(|e| name(*e) == "li")
+        .collect();
+    let task = tag == "ul" && !items.is_empty() && items.iter().all(|i| checkbox_of(*i).is_some());
+    if task {
+        out.push_str("<ul data-type=\"taskList\">");
+        for item in items {
+            let checkbox = checkbox_of(item).unwrap();
+            let checked = checkbox.value().attr("checked").is_some();
+            open_tag(
+                out,
+                "li",
+                &[
+                    ("data-checked", checked.to_string()),
+                    ("data-type", "taskItem".into()),
+                ],
+            );
+            out.push_str("<label><input type=\"checkbox\"");
+            if checked {
+                out.push_str(" checked=\"\"");
+            }
+            out.push_str("><span></span></label><div>");
+            // Same content minus the checkbox marker.
+            let content = item.html().replacen(&checkbox.html(), "", 1);
+            let inner = Html::parse_fragment(&content);
+            let li = inner
+                .root_element()
+                .children()
+                .filter_map(ElementRef::wrap)
+                .next()
+                .unwrap_or(inner.root_element());
+            blocks(out, li);
+            out.push_str("</div></li>");
+        }
+        out.push_str("</ul>");
+        return;
+    }
+    let tight = items.iter().all(|item| {
+        !item
+            .children()
+            .filter_map(ElementRef::wrap)
+            .any(|c| name(c) == "p")
+    });
+    let mut attributes = attrs(element, &["start"]);
+    if let Some(start) = element.value().attr("start").filter(|s| *s != "1") {
+        attributes.push(("start", start.into()));
+    }
+    if tight {
+        attributes.push(("class", "tight".into()));
+        attributes.push(("data-tight", "true".into()));
+    }
+    open_tag(out, tag, &attributes);
+    for item in items {
+        open_tag(out, "li", &attrs(item, &[]));
+        blocks(out, item);
+        out.push_str("</li>");
+    }
+    out.push_str("</");
+    out.push_str(tag);
+    out.push('>');
+}
+
+fn details(out: &mut String, element: ElementRef<'_>) {
+    let mut attributes = vec![("class", "toggle-list".to_string())];
+    if element.value().attr("open").is_some() {
+        attributes.push(("open", String::new()));
+    }
+    open_tag(out, "details", &attributes);
+    let summary = element
+        .children()
+        .filter_map(ElementRef::wrap)
+        .find(|e| name(*e) == "summary");
+    out.push_str("<summary><span class=\"toggle-icon\" contenteditable=\"false\"></span>");
+    match summary {
+        Some(summary) => paragraph(out, "span", &[("class", "toggle-title".into())], summary.children()),
+        None => paragraph(out, "span", &[("class", "toggle-title".into())], std::iter::empty()),
+    }
+    out.push_str("</summary>");
+    let body = element.html();
+    let body = summary.map_or(body.clone(), |s| body.replacen(&s.html(), "", 1));
+    let inner = Html::parse_fragment(&body);
+    if let Some(details) = inner.root_element().children().filter_map(ElementRef::wrap).next() {
+        blocks(out, details);
+    }
+    out.push_str("</details>");
+}
+
+fn code_block(out: &mut String, element: ElementRef<'_>) {
+    let code = element
+        .children()
+        .filter_map(ElementRef::wrap)
+        .find(|e| name(*e) == "code");
+    let language = code
+        .and_then(|c| c.value().attr("class"))
+        .and_then(|c| c.split_whitespace().find_map(|p| p.strip_prefix("language-")))
+        .unwrap_or("plaintext")
+        .to_string();
+    let text: String = element.text().collect();
+    let text = text.strip_suffix('\n').unwrap_or(&text);
+    out.push_str("<div class=\"code-block-shell\"><pre>");
+    open_tag(out, "code", &[("class", format!("language-{language}"))]);
+    // TODO(highlight): lowlight token spans for sql/java come with the editing core.
+    escape_text(text, out);
+    // Blitz does not paint <select>; a span with the same class shows the closed picker, and the
+    // option list is a Slint popup.
+    let label = CODE_LANGUAGES
+        .iter()
+        .find(|(value, _)| *value == language)
+        .map_or(language.as_str(), |(_, label)| label);
+    out.push_str("</code></pre>");
+    open_tag(
+        out,
+        "span",
+        &[
+            ("class", "code-language-select".into()),
+            ("data-value", language.clone()),
+            ("aria-label", "Code language".into()),
+        ],
+    );
+    escape_text(label, out);
+    out.push_str(
+        "<svg width=\"10\" height=\"6\" viewBox=\"0 0 10 6\"><path d=\"M1 1l4 4 4-4\" fill=\"none\" \
+         stroke=\"currentColor\" stroke-width=\"1.3\"/></svg></span></div>",
+    );
+}
+
+fn table(out: &mut String, element: ElementRef<'_>) {
+    out.push_str("<div class=\"tableWrapper\">");
+    let rows: Vec<_> = element
+        .descendants()
+        .filter_map(ElementRef::wrap)
+        .filter(|e| name(*e) == "tr")
+        .collect();
+    let colgroup = element
+        .children()
+        .filter_map(ElementRef::wrap)
+        .find(|e| name(*e) == "colgroup");
+    let columns = rows
+        .first()
+        .map(|row| {
+            row.children()
+                .filter_map(ElementRef::wrap)
+                .filter(|c| matches!(name(*c), "td" | "th"))
+                .map(|c| c.value().attr("colspan").and_then(|v| v.parse().ok()).unwrap_or(1usize))
+                .sum::<usize>()
+        })
+        .unwrap_or(0);
+    let mut attributes = attrs(element, &[]);
+    if colgroup.is_none() && !attributes.iter().any(|(k, _)| *k == "style") {
+        // Tiptap's TableView default for tables without stored widths (cellMinWidth 25px).
+        attributes.push(("style", format!("min-width: {}px;", columns * 25)));
+    }
+    // Blitz lays collapsed borders out as gutters *between* tracks (plus one on each outer
+    // edge), while Chrome counts them inside the column widths. Shrinking each stored column
+    // by the 1px cell border gives the same cell content width as the old app and keeps the
+    // table inside the reading column.
+    let mut col_widths = Vec::new();
+    if let Some(colgroup) = colgroup {
+        for col in colgroup.children().filter_map(ElementRef::wrap) {
+            let width = col.value().attr("style").and_then(|style| {
+                style.split(';').find_map(|d| {
+                    let (key, value) = d.split_once(':')?;
+                    (key.trim() == "width")
+                        .then(|| value.trim().strip_suffix("px")?.trim().parse::<f32>().ok())
+                        .flatten()
+                })
+            });
+            col_widths.push(width);
+        }
+        if col_widths.iter().all(Option::is_some) && !col_widths.is_empty() {
+            let total: f32 = col_widths.iter().flatten().map(|w| w - 1.).sum::<f32>()
+                + col_widths.len() as f32
+                + 1.;
+            for (key, value) in attributes.iter_mut() {
+                if *key == "style" && value.contains("width") && !value.contains("min-width") {
+                    *value = format!("width: {total}px;");
+                }
+            }
+        }
+    }
+    open_tag(out, "table", &attributes);
+    match colgroup {
+        Some(colgroup) => {
+            out.push_str("<colgroup>");
+            for (col, width) in colgroup.children().filter_map(ElementRef::wrap).zip(col_widths) {
+                match width {
+                    Some(width) => {
+                        out.push_str(&format!("<col style=\"width: {}px;\">", width - 1.))
+                    }
+                    None => out.push_str(&col.html()),
+                }
+            }
+            out.push_str("</colgroup>");
+        }
+        None => {
+            out.push_str("<colgroup>");
+            for _ in 0..columns {
+                out.push_str("<col style=\"min-width: 25px;\">");
+            }
+            out.push_str("</colgroup>");
+        }
+    }
+    out.push_str("<tbody>");
+    for row in rows {
+        open_tag(out, "tr", &attrs(row, &[]));
+        for cell in row
+            .children()
+            .filter_map(ElementRef::wrap)
+            .filter(|c| matches!(name(*c), "td" | "th"))
+        {
+            let mut attributes = attrs(cell, &["align"]);
+            for key in ["colspan", "rowspan"] {
+                if !attributes.iter().any(|(k, _)| *k == key) {
+                    attributes.push((key, "1".into()));
+                }
+            }
+            if let Some(align) = cell.value().attr("align") {
+                attributes.push(("style", format!("text-align: {align};")));
+            }
+            open_tag(out, name(cell), &attributes);
+            if cell.children().filter_map(ElementRef::wrap).any(|c| BLOCK.contains(&name(c))) {
+                blocks(out, cell);
+            } else if textblock_is_empty(cell) {
+                out.push_str("<p>");
+                out.push_str(TRAILING_BREAK);
+                out.push_str("</p>");
+            } else {
+                paragraph(out, "p", &[], cell.children());
+            }
+            out.push_str("</");
+            out.push_str(name(cell));
+            out.push('>');
+        }
+        out.push_str("</tr>");
+    }
+    out.push_str("</tbody></table></div>");
+}
+
+fn image(out: &mut String, img: ElementRef<'_>) {
+    image_with(out, img, img);
+}
+
+/// `source` carries the figure-level attributes (centered / width) when the note stored a figure.
+fn image_with(out: &mut String, source: ElementRef<'_>, img: ElementRef<'_>) {
+    // Figures saved by MDNote carry the raw path in data-src. A Markdown `![](path)` arrives
+    // URL-encoded from the Markdown renderer (`\` -> `%5C`), so local paths are decoded back.
+    let decoded;
+    let raw = match source.value().attr("data-src") {
+        Some(raw) => raw,
+        None => {
+            let src = img.value().attr("src").unwrap_or("");
+            let lower = src.to_ascii_lowercase();
+            if ["http:", "https:", "data:", "blob:"].iter().any(|p| lower.starts_with(p)) {
+                src
+            } else {
+                decoded = percent_encoding::percent_decode_str(src)
+                    .decode_utf8_lossy()
+                    .into_owned();
+                &decoded
+            }
+        }
+    };
+    let alt = img.value().attr("alt").unwrap_or("");
+    let width = source
+        .value()
+        .attr("data-width-percent")
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|w| *w != 100.);
+    let mut figure = vec![
+        ("data-type", "mdnote-image".to_string()),
+        ("class", "mdnote-image".to_string()),
+        ("data-src", raw.to_string()),
+    ];
+    if source.value().attr("data-centered") == Some("true") {
+        figure.push(("data-centered", "true".into()));
+    }
+    if let Some(width) = width {
+        figure.push(("data-width-percent", width.to_string()));
+    }
+    open_tag(out, "figure", &figure);
+    let frame = match width {
+        Some(width) => vec![
+            ("class", "mdnote-image-frame".to_string()),
+            ("style", format!("width: {width}%;")),
+        ],
+        None => vec![("class", "mdnote-image-frame".to_string())],
+    };
+    open_tag(out, "span", &frame);
+    out.push_str("<span class=\"image-resize-handle image-resize-left\" data-side=\"left\"></span>");
+    open_tag(
+        out,
+        "img",
+        &[("src", crate::image_net::image_url(raw)), ("alt", alt.to_string())],
+    );
+    out.push_str("<figcaption data-role=\"missing\">图片已失效</figcaption>");
+    out.push_str("<span class=\"image-resize-handle image-resize-right\" data-side=\"right\"></span>");
+    out.push_str("</span></figure>");
+}

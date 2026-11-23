@@ -10,8 +10,10 @@ mod app;
 mod blitz_app;
 mod blitz_view;
 mod document;
+mod image_net;
 mod storage;
 mod text;
+mod tiptap_dom;
 
 slint::include_modules!();
 

@@ -18,6 +18,11 @@ fn refresh(ui: &BlitzWindow, state: &mut State) {
     let started = Instant::now();
     let frame = state.view.render();
     let elapsed = started.elapsed();
+    if let Ok(path) = std::env::var("MDNOTE_BLITZ_LAYOUT") {
+        let selector = std::env::var("MDNOTE_BLITZ_SELECTOR")
+            .unwrap_or_else(|_| ".tiptap > *, .tiptap table, .tiptap td, .tiptap th".into());
+        let _ = std::fs::write(path, state.view.layout_report(&selector));
+    }
     ui.set_frame(frame);
     ui.set_content_height(state.view.content_height());
     ui.set_scroll_y(state.view.scroll_y());
@@ -52,9 +57,15 @@ pub fn run(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         .select()?;
     let ui = BlitzWindow::new()?;
     let document = Document::parse(storage::read(&path)?);
-    let body: String = document.sections.iter().map(|s| s.markup()).collect();
+    let markup: String = document.sections.iter().map(|s| s.markup()).collect();
+    let body = crate::tiptap_dom::render(&markup);
+    if let Ok(path) = std::env::var("MDNOTE_BLITZ_DOM") {
+        let _ = std::fs::write(path, &body);
+    }
+    // Settings are not migrated yet; the managed Images folder can be given for checking.
+    let images_dir = std::env::var_os("MDNOTE_IMAGES_DIR").map(PathBuf::from);
     let state = Rc::new(RefCell::new(State {
-        view: BlitzView::new(&body),
+        view: BlitzView::new(&body, images_dir),
         anchor: None,
         focus: None,
         dragging: false,
@@ -114,6 +125,15 @@ pub fn run(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         let anchor = state.anchor.unwrap_or(position);
         state.view.select(anchor, position);
         refresh(&ui, &mut state);
+    });
+
+    // Loaded images (from the loader thread) repaint the page.
+    let weak = ui.as_weak();
+    let data = state.clone();
+    crate::image_net::RedrawShell::set_handler(move || {
+        if let (Some(ui), Ok(mut state)) = (weak.upgrade(), data.try_borrow_mut()) {
+            refresh(&ui, &mut state);
+        }
     });
 
     let weak = ui.as_weak();
