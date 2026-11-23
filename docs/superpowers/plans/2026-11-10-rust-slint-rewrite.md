@@ -86,5 +86,13 @@ Files: `slint-demo/src/sync.rs`, `slint-demo/src/export.rs`, `slint-demo/src/upd
 - 第 1 步仍未完成：代码高亮（旧版 lowlight 的 sql/java，需产出相同 hljs class）；网络图片（随 WebDAV 的 HTTP 客户端一起加）；avif 解码；块菜单/拖拽手柄等交互装饰；与运行中的旧版逐屏对照（目前依据样式与 DOM，尚无旧版同文档截图）。
 - 2026-11-24：vendor 补丁（`slint-demo/vendor/`，见其 README）：blitz-paint 按行盒片段绘制内联元素背景/边框（嵌套 mark、渐变点状下划线），fontique 在 Windows 按 DirectWrite 规则匹配字重；任务复选框改为同 class 的 span（Stylo 未实现 `appearance`）。
 - 2026-11-24 代码高亮：新增 `highlight.rs`，逐步移植 highlight.js 11.11.1 核心（模式编译、可恢复多正则、关键字/relevance、零宽保护）及 sql/java/plaintext 语法；未注册语言按 lowlight.highlightAuto 规则自动识别。JS 正则的 ASCII `\w`/`\d`/`\b` 改写为显式类与前后瞻（fancy-regex）。`--hl-dump <lang> <in> <out>` 输出 token，与 frontend 中原版 lowlight 对照：10 组固定样例（含别名、自动识别、非法字符、未闭合字符串、中文标识符）及 40 组随机行组合全部逐字节一致。待旧版对照：Cascadia Code 连字跨 span 时（如 `*)`）的着色。
-- 第 1 步剩余：网络图片、avif、块菜单/拖拽手柄等交互装饰、与旧版逐屏截图对照。
+- 2026-11-24 旧版逐屏对照（方法）：复制 `build\bin\MDNote.exe` 为 `MDNoteRef.exe` 放到临时目录（WebView2 数据目录随 exe 名隔离），字节替换单实例端口 57391→57392，config.ini 指向副本工作区、关闭同步、`LastUpdateCheckDate` 设为当天（不联网检查更新）；设 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--disable-features=CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows` 避免被遮挡时停止重绘；PrintWindow 截图、PostMessage 滚轮滚动，不抢焦点。Blitz 侧用 `MDNOTE_BLITZ_FULL` 导出整页，自动对齐后出差异图。
+- 对照后已修：行内元素左右 padding/边框/外边距占位（vendor blitz-dom）；代码块关闭 Cascadia 连字；语言选择框按 Chromium menulist 定宽（最宽选项 + 内部留白、未知语言显示空白、箭头位置）；波浪线改为 Blink 式三次曲线（周期、振幅、线宽按像素拟合，从起点开始、下移“线宽+1px”、裁剪到装饰范围）；实线/双线/虚线/波浪线从取整后的基线按整像素偏移；auto 下划线位置按 Blink 截断为整数；DPI 变化时重新排版；调试导出不再死循环。format.md 全文、code.md、lig.md 除下列项外对齐到 1px 以内。
+- 对照发现、尚未处理：
+  1. 文字抗锯齿：旧版 WebView2 为 ClearType 子像素（彩色边缘），Vello CPU 为灰度；需决定是否实现子像素渲染。
+  2. 滚动条：旧版 `overflow: auto` 容器（表格 tableWrapper、长行代码块）溢出时显示 Chromium Fluent 滚动条并占布局空间，编辑区竖向滚动条同款；Blitz 无滚动条绘制与占位。外壳的编辑区宽度也要在溢出时扣除滚动条宽度。
+  3. 行基线小数位：Blink 在 Windows 上取整 ascent/descent 计算行盒，Parley 用浮点；字形取整后一致，但波浪线在个别行差 1px。
+  4. 行内占位盒是断行机会（Chromium 的 padding 不是）。
+  5. 链接卡片尺寸差约 1px。
+- 第 1 步剩余：网络图片、avif、块菜单/拖拽手柄等交互装饰、上述对照问题。
 - **100% 视觉和行为验收尚未完成**：目前仍为原生编辑内核开发界面，不能称为原版 UI 的完整还原，也不能以已接受的只读 demo 代替正式验收。下一阶段继续这些既有授权事项，无需重新批准重写。

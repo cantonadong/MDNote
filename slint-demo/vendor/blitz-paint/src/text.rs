@@ -412,6 +412,7 @@ fn draw_decoration_line(
     size: f32,
     brush: &anyrender::Paint,
     double_dir: f64,
+    wavy_dir: f64,
     deco_style: TextDecorationStyle,
     inset_start: f64,
     inset_end: f64,
@@ -423,8 +424,30 @@ fn draw_decoration_line(
     if w <= 0.0 {
         return;
     }
-    let y = (baseline - offset + size / 2.0) as f64;
+    let mut y = (baseline - offset + size / 2.0) as f64;
     let size = size as f64;
+    // MDNote patch: Chromium snaps straight decoration lines to whole device pixels (the old
+    // app's 2px underline covers exactly two rows; unsnapped it smeared over three).
+    // The wavy line is offset from the same snapped position. (Chromium leaves it at a
+    // fractional position; with Parley's slightly different line baselines, snapping matched
+    // the old app on more lines. Exact parity needs Blink's rounded ascent/descent in
+    // line layout.)
+    if matches!(
+        deco_style,
+        TextDecorationStyle::Solid
+            | TextDecorationStyle::Double
+            | TextDecorationStyle::Dashed
+            | TextDecorationStyle::Wavy
+    ) {
+        // Snap in device space (the transform may carry a fractional translation), measuring
+        // from the pixel-snapped baseline like Skia/Blink do: the glyphs sit on a rounded
+        // baseline and decorations are whole-pixel offsets from it, so the line's position
+        // relative to the text no longer depends on the baseline's fractional part.
+        let ty = transform.translation().y;
+        let snapped_baseline = (ty + baseline as f64).round() - ty;
+        let top = snapped_baseline - offset as f64;
+        y = (ty + top).round() - ty + size / 2.0;
+    }
     let butt_stroke = Stroke::new(size).with_caps(Cap::Butt);
 
     match deco_style {
@@ -479,32 +502,41 @@ fn draw_decoration_line(
                 dx += dash + gap;
             }
         }
-        // A squiggle built from alternating quadratic Béziers.
+        // MDNote patch: Blink's wavy geometry, fitted to the old (Chromium) app: one S-shaped
+        // cubic per wavelength with both control points at its midpoint, starting at the
+        // decoration's start edge heading away from the text, shifted `thickness + 1px` away
+        // from the text (none for line-through) and clipped to the decoration box.
         TextDecorationStyle::Wavy => {
-            let amplitude = size;
-            let half_wave = (2.0 * size).max(1.0);
+            let sizing = size.max(2.0);
+            let cpd = WAVY_CONTROL_FACTOR * sizing;
+            let step = WAVY_STEP_FACTOR * sizing;
+            let axis = y + wavy_dir * (size + scale);
+            let dir = if wavy_dir < 0.0 { -1.0 } else { 1.0 };
             let mut path = BezPath::new();
-            path.move_to((x, y));
+            path.move_to((x, axis));
             let mut px = x;
-            let mut up = true;
             while px < x + w {
-                let nx = (px + half_wave).min(x + w);
-                // A quad Bézier reaches half the control-point offset at its
-                // midpoint, so use `2 * amplitude` to hit the target peak.
-                let ctrl_y = if up {
-                    y - 2.0 * amplitude
-                } else {
-                    y + 2.0 * amplitude
-                };
-                path.quad_to(((px + nx) / 2.0, ctrl_y), (nx, y));
-                px = nx;
-                up = !up;
+                let mid = px + step;
+                path.curve_to((mid, axis + dir * cpd), (mid, axis - dir * cpd), (px + 2.0 * step, axis));
+                px += 2.0 * step;
             }
-            let stroke = Stroke::new(size).with_caps(Cap::Round);
-            scene.stroke(&stroke, transform, brush, None, &path);
+            let reach = cpd + size;
+            let clip = Rect::new(x, axis - reach, x + w, axis + reach);
+            scene.push_clip_layer(Fill::NonZero, transform, &clip);
+            let width = size * WAVY_WIDTH_FACTOR;
+            scene.stroke(&Stroke::new(width), transform, brush, None, &path);
+            scene.pop_layer();
         }
     }
 }
+
+/// Wavy decoration factors relative to `max(2, thickness)`, fitted pixel-by-pixel to the old
+/// app (16px text at 150%: 11px wavelength, ±2.3px centreline amplitude, ~2.5px stroke).
+/// Blink's own constants (3.5 / 2.5) did not reproduce those measurements with Blitz's
+/// thickness, so these are empirical; re-check at other sizes when comparing more screens.
+const WAVY_CONTROL_FACTOR: f64 = 4.5;
+const WAVY_STEP_FACTOR: f64 = 2.75;
+const WAVY_WIDTH_FACTOR: f64 = 1.25;
 
 /// Paint the decorations accumulated for one line, one line per decorating box.
 fn flush_line_decorations(
@@ -586,7 +618,9 @@ fn flush_line_decorations(
             } else if deco.underline_offset.is_some() && !deco.underline_from_font {
                 0.0
             } else {
-                geom.underline_offset
+                // MDNote patch: Blink stores the font's underline position in an `int gap`,
+                // truncating it (2.086px -> 2px for Segoe UI at 24px); measured 1px off otherwise.
+                geom.underline_offset.trunc()
             };
             let offset = base_offset - extra_underline_offset as f32;
 
@@ -601,6 +635,7 @@ fn flush_line_decorations(
                 offset,
                 size,
                 &brush,
+                1.0,
                 1.0,
                 deco.style,
                 inset_start,
@@ -638,6 +673,7 @@ fn flush_line_decorations(
                 size,
                 &brush,
                 -1.0,
+                -1.0,
                 deco.style,
                 inset_start,
                 inset_end,
@@ -670,6 +706,7 @@ fn flush_line_decorations(
                 size,
                 &brush,
                 1.0,
+                0.0,
                 deco.style,
                 inset_start,
                 inset_end,
