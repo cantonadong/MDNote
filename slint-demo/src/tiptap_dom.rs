@@ -359,11 +359,9 @@ fn code_block(out: &mut String, element: ElementRef<'_>) {
         }
     }
     // Blitz does not paint <select>; a span with the same class shows the closed picker, and the
-    // option list is a Slint popup.
-    let label = CODE_LANGUAGES
-        .iter()
-        .find(|(value, _)| *value == language)
-        .map_or(language.as_str(), |(_, label)| label);
+    // option list is a Slint popup. Like Chromium's menulist, every option is laid out so the
+    // widest one sets the width; only the selected one is visible. An unknown language selects
+    // nothing (the old `select.value = "..."` left it blank).
     out.push_str("</code></pre>");
     open_tag(
         out,
@@ -374,10 +372,20 @@ fn code_block(out: &mut String, element: ElementRef<'_>) {
             ("aria-label", "Code language".into()),
         ],
     );
-    escape_text(label, out);
+    out.push_str("<span class=\"mdnote-select-value\">");
+    for (value, label) in CODE_LANGUAGES {
+        if *value == language {
+            out.push_str("<span class=\"mdnote-selected\">");
+        } else {
+            out.push_str("<span>");
+        }
+        escape_text(label, out);
+        out.push_str("</span>");
+    }
     out.push_str(
-        "<svg width=\"10\" height=\"6\" viewBox=\"0 0 10 6\"><path d=\"M1 1l4 4 4-4\" fill=\"none\" \
-         stroke=\"currentColor\" stroke-width=\"1.3\"/></svg></span></div>",
+        "</span><svg width=\"10\" height=\"6\" viewBox=\"0 0 10 6\"><path \
+         d=\"M1 1.17l4 3.67 4-3.67\" fill=\"none\" stroke=\"currentColor\" \
+         stroke-width=\"1.3\"/></svg></span></div>",
     );
 }
 

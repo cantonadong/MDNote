@@ -24,7 +24,14 @@ html, body { height: auto; overflow: visible; }
 .editor-scroll { overflow: visible; }
 .tiptap { outline: none; white-space: pre-wrap; }
 .tiptap .code-language-select { display: flex; align-items: center; white-space: nowrap; }
-.tiptap .code-language-select svg { position: absolute; right: 8px; top: 10px; }
+/* Chromium menulist internals (measured from the old app): 4px inner start padding, the widest
+   option sets the width, and an inner end area holding the chevron 9px from the outer edge. */
+.tiptap .mdnote-select-value { display: grid; padding-left: 4px; padding-right: 15.33px; }
+.tiptap .mdnote-select-value > span { grid-area: 1 / 1; visibility: hidden; }
+.tiptap .mdnote-select-value > span.mdnote-selected { visibility: visible; }
+.tiptap .code-language-select svg { position: absolute; right: 3px; top: 8.67px; }
+/* The old app shows no Cascadia Code ligatures in code blocks (checked side by side). */
+.tiptap pre { font-variant-ligatures: none; }
 ";
 
 pub struct Caret {

@@ -12,6 +12,7 @@ struct State {
     focus: Option<(NodeId, usize)>,
     dragging: bool,
     label: String,
+    dumped: Option<(f32, f32)>,
 }
 
 fn refresh(ui: &BlitzWindow, state: &mut State) {
@@ -19,7 +20,13 @@ fn refresh(ui: &BlitzWindow, state: &mut State) {
     let frame = state.view.render();
     let elapsed = started.elapsed();
     if let Ok(path) = std::env::var("MDNOTE_BLITZ_FULL") {
-        state.view.dump_full(&path);
+        // Once per scale/content height: the dump's own viewport change requests a redraw,
+        // which would otherwise loop here forever and starve the event loop.
+        let key = (ui.window().scale_factor(), state.view.content_height());
+        if state.dumped != Some(key) {
+            state.dumped = Some(key);
+            state.view.dump_full(&path);
+        }
     }
     if let Ok(path) = std::env::var("MDNOTE_BLITZ_LAYOUT") {
         let selector = std::env::var("MDNOTE_BLITZ_SELECTOR")
@@ -73,6 +80,7 @@ pub fn run(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         focus: None,
         dragging: false,
         label: path.display().to_string(),
+        dumped: None,
     }));
 
     let weak = ui.as_weak();
@@ -155,6 +163,22 @@ pub fn run(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
             ui.invoke_resized();
         }
     });
+    // A DPI change keeps the logical size, so `resized` does not fire; re-layout on scale change.
+    let weak = ui.as_weak();
+    let last_scale = std::cell::Cell::new(0.0f32);
+    let scale_timer = slint::Timer::default();
+    scale_timer.start(
+        slint::TimerMode::Repeated,
+        std::time::Duration::from_millis(250),
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                let scale = ui.window().scale_factor();
+                if scale != last_scale.replace(scale) {
+                    ui.invoke_resized();
+                }
+            }
+        },
+    );
     ui.run()?;
     Ok(())
 }
