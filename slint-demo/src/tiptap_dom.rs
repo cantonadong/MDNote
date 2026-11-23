@@ -265,11 +265,10 @@ fn list(out: &mut String, element: ElementRef<'_>) {
                     ("data-type", "taskItem".into()),
                 ],
             );
-            out.push_str("<label><input type=\"checkbox\"");
-            if checked {
-                out.push_str(" checked=\"\"");
-            }
-            out.push_str("><span></span></label><div>");
+            // Same slot as Tiptap's <input type=checkbox>; build.rs retargets its CSS.
+            out.push_str(&format!(
+                "<label><span class=\"mdnote-checkbox\" role=\"checkbox\" data-checked=\"{checked}\"></span><span></span></label><div>"
+            ));
             // Same content minus the checkbox marker.
             let content = item.html().replacen(&checkbox.html(), "", 1);
             let inner = Html::parse_fragment(&content);

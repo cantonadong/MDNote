@@ -199,6 +199,27 @@ impl BlitzView {
         true
     }
 
+    /// Debug aid: rasterize the whole document (viewport = content height) to raw RGBA, for
+    /// pixel comparison against screenshots of the old app.
+    pub fn dump_full(&mut self, path: &str) {
+        let (width, height, scale, scroll) = (self.width, self.height, self.scale, self.scroll_y);
+        let content = self.content_height().ceil();
+        self.doc.set_viewport_scroll(Point { x: 0., y: 0. });
+        self.set_viewport(width, content, scale);
+        let (w, h) = self.physical();
+        let mut renderer = VelloCpuImageRenderer::new(w, h);
+        let mut buffer = Vec::new();
+        let doc = &mut *self.doc;
+        renderer.render_to_vec(
+            |scene| blitz_paint::paint_scene(scene, doc, scale as f64, w, h, 0, 0),
+            &mut buffer,
+        );
+        let _ = std::fs::write(format!("{path}.{w}x{h}.rgba"), &buffer);
+        self.set_viewport(width, height, scale);
+        self.scroll_y = scroll;
+        self.scroll_by(0.);
+    }
+
     pub fn render(&mut self) -> Image {
         self.doc.resolve(self.started.elapsed().as_secs_f64());
         if self.mark_invalid_images() {

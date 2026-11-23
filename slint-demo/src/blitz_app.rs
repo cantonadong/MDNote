@@ -18,6 +18,9 @@ fn refresh(ui: &BlitzWindow, state: &mut State) {
     let started = Instant::now();
     let frame = state.view.render();
     let elapsed = started.elapsed();
+    if let Ok(path) = std::env::var("MDNOTE_BLITZ_FULL") {
+        state.view.dump_full(&path);
+    }
     if let Ok(path) = std::env::var("MDNOTE_BLITZ_LAYOUT") {
         let selector = std::env::var("MDNOTE_BLITZ_SELECTOR")
             .unwrap_or_else(|_| ".tiptap > *, .tiptap table, .tiptap td, .tiptap th".into());
@@ -126,6 +129,16 @@ pub fn run(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         state.view.select(anchor, position);
         refresh(&ui, &mut state);
     });
+
+    // Debug aid: match the old app's editor pane size ("771x661") for side-by-side checks.
+    if let Some((w, h)) = std::env::var("MDNOTE_BLITZ_AREA")
+        .ok()
+        .and_then(|v| v.split_once('x').map(|(w, h)| (w.parse::<f32>(), h.parse::<f32>())))
+        .and_then(|(w, h)| Some((w.ok()?, h.ok()?)))
+    {
+        ui.window()
+            .set_size(slint::LogicalSize::new(w, h + 33.));
+    }
 
     // Loaded images (from the loader thread) repaint the page.
     let weak = ui.as_weak();

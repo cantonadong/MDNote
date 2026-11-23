@@ -52,7 +52,15 @@ fn main() {
     let mut css = fs::read_to_string(&app_css).expect("read frontend/src/app.css");
     css.push('\n');
     let editor = fs::read_to_string(&editor).expect("read Editor.svelte");
-    css.push_str(&unwrap_global(style_block(&editor)));
+    // Task checkboxes are spans in the Blitz DOM (Stylo's servo build leaves `appearance`
+    // unimplemented, so a real <input> always paints natively). Point the rules at them.
+    let editor_css = unwrap_global(style_block(&editor))
+        .replace(
+            "input[type=\"checkbox\"]:checked",
+            ".mdnote-checkbox[data-checked=\"true\"]",
+        )
+        .replace("input[type=\"checkbox\"]", ".mdnote-checkbox");
+    css.push_str(&editor_css);
     let out = Path::new(&env::var("OUT_DIR").unwrap()).join("editor.css");
     fs::write(out, css).unwrap();
 }

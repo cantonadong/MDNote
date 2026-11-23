@@ -30,3 +30,8 @@ slint-build = "=1.18.1"
 
 [profile.release]
 strip = true
+
+# Local fixes to Blitz for parity with the old Chromium rendering (see vendor/README.md).
+[patch.crates-io]
+blitz-paint = { path = "vendor/blitz-paint" }
+fontique = { path = "vendor/fontique" }
