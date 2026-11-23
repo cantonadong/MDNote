@@ -295,6 +295,10 @@ pub struct Section {
 }
 
 impl Section {
+    pub fn markup(&self) -> &str {
+        &self.markup
+    }
+
     fn new(prefix: String, original: String, markup: String) -> Self {
         let html = Html::parse_fragment(&markup);
         let elements: Vec<_> = html

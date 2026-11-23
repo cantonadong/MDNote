@@ -81,4 +81,5 @@ Files: `slint-demo/src/sync.rs`, `slint-demo/src/export.rs`, `slint-demo/src/upd
 - 文本位图按可见区加预取范围生成，离屏释放像素，失效块移出缓存；历史上限为 256 组或约 8 MiB（包含文字与样式估算）。尚未进行内存/CPU 长时间验证，不宣称性能目标已达成。
 - 目前构建：Release 编译成功，无编译警告；同一 EXE 已启动并直接查看了首屏及滚动后的格式。运行默认使用 `build/slint-workspace/format.md` 副本，没有改写 `D:\MDNote\format.md`。未运行任何测试。
 - **仍在 Task 1 / Task 2 交界，不能标记全量完成**：需要继续核对真实中文 IME、所有跨结构编辑语义（标题结束换段、列表/表格边界等）及源格式往返；补齐表格合并/行列操作、图片、交互菜单、块拖拽、富文本/图片剪贴板、待办交互、折叠状态持久化。现有原版应用外壳、设置、文件树/多标签、搜索/拼写、Windows 前台模式、同步、导出和更新均尚未正式迁移。
+- 2026-11-23：用户要求极简内存/CPU + 功能体验 100% 还原，确认改为 **Blitz + Slint**。新增 `blitz_view.rs`（Blitz 文档、CPU 栅格化、命中、选区、Parley 光标几何）、`blitz_app.rs`（`--blitz` 只读验证入口）、`ui/blitz.slint`；`build.rs` 从旧前端提取 CSS。Slint 改用 software 渲染器（`MDNOTE_RENDERER` 可切换对比）。依赖固定 blitz-* 0.3.0-beta.4、anyrender 0.14、anyrender_vello_cpu 0.18、parley 0.12。启动核对数据见 spec。下一步：生成与 Tiptap 相同的 DOM（任务列表、表格、图片、折叠等）；把文档模型改为驱动 Blitz DOM 并做增量更新；接入 IME/键盘编辑；移除旧 DirectWrite 绘制路径和 scraper/html5gum 重复依赖。
 - **100% 视觉和行为验收尚未完成**：目前仍为原生编辑内核开发界面，不能称为原版 UI 的完整还原，也不能以已接受的只读 demo 代替正式验收。下一阶段继续这些既有授权事项，无需重新批准重写。

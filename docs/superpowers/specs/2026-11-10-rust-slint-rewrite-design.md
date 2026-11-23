@@ -12,7 +12,11 @@
 
 ## 已决定的实现方式
 
-采用纯 Rust 业务逻辑、Slint 原生界面和编辑展示，不使用 WebView、HTML 浏览器渲染、JavaScript 或后台 Go 服务。Markdown 文件中保留 HTML 片段属于现有存储格式，不意味着使用浏览器。
+> **2026-11-23 变更（用户确认 Blitz + Slint）**：目标为极简内存/CPU，且功能与体验 100% 还原。文档区改由 Blitz（DioxusLabs，Stylo + Taffy + Parley，无 JS）负责样式、排版、命中、选区绘制，经 anyrender_vello_cpu 栅格化后显示在 Slint 中；Slint 负责应用外壳、光标、浮层与输入事件，渲染器使用 Slint software（CPU）。旧 Editor.svelte / app.css 样式在构建时提取并直接复用，正式版需生成与 Tiptap 相同的 DOM 结构以保证视觉一致。编辑内核仍为 Rust 文档模型，Blitz DOM 只是它的展示；Blitz 不支持 contenteditable，也不运行 Tiptap。下文“排版与绘制”中的 DirectWrite 方案由此替代。
+>
+> 首轮验证（`--blitz`，format.md 副本，1.5 DPI，1000×700）：私有内存约 25 MB、工作集约 45 MB（femtovg 版约 98/142 MB）；空闲 10 秒 CPU 低于计时精度；整页 CPU 渲染约 3 ms；中文、标题、提示块、分栏、代码块、各类下划线、颜色、链接卡片直接沿用旧样式；点击定位光标、跨段拖选已可用。待办列表与表格因 DOM 结构未对齐 Tiptap 而显示不一致。以上为启动核对，不是性能或长期稳定测试。
+
+采用纯 Rust 业务逻辑，不使用 WebView、JavaScript 或后台 Go 服务。Markdown 文件中保留 HTML 片段属于现有存储格式，不意味着使用浏览器。
 
 已考虑的方式：
 

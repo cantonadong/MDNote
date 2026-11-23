@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-slint = { version = "=1.18.1", default-features = false, features = ["std", "backend-winit", "renderer-femtovg", "compat-1-18", "unstable-winit-030"] }
+slint = { version = "=1.18.1", default-features = false, features = ["std", "backend-winit", "renderer-femtovg", "renderer-software","compat-1-18", "unstable-winit-030"] }
 pulldown-cmark = "0.13"
 scraper = "0.24"
 unicode-segmentation = "1.13"
@@ -12,6 +12,13 @@ html5gum = "0.8"
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_DirectWrite", "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Imaging", "Win32_System_Com", "Win32_Storage_FileSystem", "Win32_UI_Input_KeyboardAndMouse"] }
 windows-numerics = "0.3"
 arboard = "3.7"
+blitz-dom = { version = "=0.3.0-beta.4", default-features = false, features = ["system-fonts", "svg", "complex-scripts"] }
+blitz-html = "=0.3.0-beta.4"
+blitz-paint = "=0.3.0-beta.4"
+blitz-traits = "=0.3.0-beta.4"
+anyrender_vello_cpu = "0.18"
+anyrender = "0.14"
+parley = { version = "0.12", default-features = false }
 
 [build-dependencies]
 slint-build = "=1.18.1"

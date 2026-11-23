@@ -7,6 +7,8 @@ use std::collections::{HashMap, HashSet};
 use text::{TextEngine, TextLayout};
 
 mod app;
+mod blitz_app;
+mod blitz_view;
 mod document;
 mod storage;
 mod text;
@@ -824,5 +826,13 @@ impl<'a> Layout<'a> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some("--blitz") {
+        let path = args.next().map(std::path::PathBuf::from).unwrap_or_else(|| {
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../build/slint-workspace/format.md")
+        });
+        return blitz_app::run(path);
+    }
     app::run()
 }

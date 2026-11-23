@@ -1,0 +1,92 @@
+// Blitz rendering check window: the document area is an image painted by Blitz;
+// caret and scrollbar are drawn by Slint so blinking/scroll feedback does not repaint the page.
+export component BlitzWindow inherits Window {
+    title: root.window-title;
+    in property <string> window-title: "MDNote · Blitz 渲染验证";
+    preferred-width: 1000px;
+    preferred-height: 700px;
+    min-width: 640px;
+    min-height: 400px;
+    background: white;
+    default-font-family: "Segoe UI";
+    in property <image> frame;
+    in property <float> content-height;
+    in property <float> scroll-y;
+    in property <float> caret-x;
+    in property <float> caret-y;
+    in property <float> caret-height;
+    in property <bool> has-caret;
+    in-out property <bool> blink: true;
+    in-out property <string> status;
+    out property <float> area-width: area.width / 1px;
+    out property <float> area-height: area.height / 1px;
+    callback resized();
+    callback scrolled(float);
+    callback pointer(float, float, int, bool);
+    Timer {
+        interval: 500ms;
+        running: root.has-caret;
+        triggered => { root.blink = !root.blink; }
+    }
+    VerticalLayout {
+        spacing: 0px;
+        area := Rectangle {
+            vertical-stretch: 1;
+            changed width => { root.resized(); }
+            changed height => { root.resized(); }
+            Image {
+                source: root.frame;
+                width: parent.width;
+                height: parent.height;
+                image-fit: fill;
+            }
+            TouchArea {
+                mouse-cursor: text;
+                scroll-event(event) => {
+                    root.scrolled(-event.delta-y / 1px);
+                    accept
+                }
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                        root.pointer(self.mouse-x / 1px, self.mouse-y / 1px, 0, event.modifiers.shift);
+                    } else if event.kind == PointerEventKind.up {
+                        root.pointer(self.mouse-x / 1px, self.mouse-y / 1px, 2, false);
+                    }
+                }
+                moved => {
+                    if self.pressed { root.pointer(self.mouse-x / 1px, self.mouse-y / 1px, 1, false); }
+                }
+            }
+            if root.has-caret && root.blink: Rectangle {
+                x: root.caret-x * 1px;
+                y: root.caret-y * 1px;
+                width: 1px;
+                height: root.caret-height * 1px;
+                background: #37352f;
+            }
+            if root.content-height > area.height / 1px: Rectangle {
+                x: parent.width - 8px;
+                width: 6px;
+                height: max(24px, parent.height * (parent.height / 1px) / root.content-height);
+                y: (parent.height - self.height) * root.scroll-y / max(1, root.content-height - parent.height / 1px);
+                border-radius: 3px;
+                background: #37352f33;
+            }
+        }
+        Rectangle { height: 1px; background: #e9e9e7; }
+        Rectangle {
+            height: 32px;
+            background: #fbfbfa;
+            Text {
+                x: 20px;
+                width: parent.width - 40px;
+                height: parent.height;
+                vertical-alignment: center;
+                text: root.status;
+                color: #8a8a86;
+                font-size: 12px;
+                overflow: elide;
+            }
+        }
+    }
+}
