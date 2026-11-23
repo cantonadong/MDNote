@@ -89,7 +89,7 @@ Files: `slint-demo/src/sync.rs`, `slint-demo/src/export.rs`, `slint-demo/src/upd
 - 2026-11-24 旧版逐屏对照（方法）：复制 `build\bin\MDNote.exe` 为 `MDNoteRef.exe` 放到临时目录（WebView2 数据目录随 exe 名隔离），字节替换单实例端口 57391→57392，config.ini 指向副本工作区、关闭同步、`LastUpdateCheckDate` 设为当天（不联网检查更新）；设 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--disable-features=CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows` 避免被遮挡时停止重绘；PrintWindow 截图、PostMessage 滚轮滚动，不抢焦点。Blitz 侧用 `MDNOTE_BLITZ_FULL` 导出整页，自动对齐后出差异图。
 - 对照后已修：行内元素左右 padding/边框/外边距占位（vendor blitz-dom）；代码块关闭 Cascadia 连字；语言选择框按 Chromium menulist 定宽（最宽选项 + 内部留白、未知语言显示空白、箭头位置）；波浪线改为 Blink 式三次曲线（周期、振幅、线宽按像素拟合，从起点开始、下移“线宽+1px”、裁剪到装饰范围）；实线/双线/虚线/波浪线从取整后的基线按整像素偏移；auto 下划线位置按 Blink 截断为整数；DPI 变化时重新排版；调试导出不再死循环。format.md 全文、code.md、lig.md 除下列项外对齐到 1px 以内。
 - 对照发现、尚未处理：
-  1. 文字抗锯齿：旧版 WebView2 为 ClearType 子像素（彩色边缘），Vello CPU 为灰度；需决定是否实现子像素渲染。
+  1. 文字抗锯齿：旧版 WebView2 为 ClearType 子像素（彩色边缘），Vello CPU 为灰度。用户 2026-11-24 决定：保持灰度，作为已知差异记录，以后需要时再做。
   2. 滚动条：旧版 `overflow: auto` 容器（表格 tableWrapper、长行代码块）溢出时显示 Chromium Fluent 滚动条并占布局空间，编辑区竖向滚动条同款；Blitz 无滚动条绘制与占位。外壳的编辑区宽度也要在溢出时扣除滚动条宽度。
   3. 行基线小数位：Blink 在 Windows 上取整 ascent/descent 计算行盒，Parley 用浮点；字形取整后一致，但波浪线在个别行差 1px。
   4. 行内占位盒是断行机会（Chromium 的 padding 不是）。
