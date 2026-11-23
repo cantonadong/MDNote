@@ -348,8 +348,16 @@ fn code_block(out: &mut String, element: ElementRef<'_>) {
     let text = text.strip_suffix('\n').unwrap_or(&text);
     out.push_str("<div class=\"code-block-shell\"><pre>");
     open_tag(out, "code", &[("class", format!("language-{language}"))]);
-    // TODO(highlight): lowlight token spans for sql/java come with the editing core.
-    escape_text(text, out);
+    // Same token spans as the old lowlight decorations (one span per classed text leaf).
+    for (token, classes) in crate::highlight::tokens(&language, text) {
+        if classes.is_empty() {
+            escape_text(&token, out);
+        } else {
+            open_tag(out, "span", &[("class", classes.join(" "))]);
+            escape_text(&token, out);
+            out.push_str("</span>");
+        }
+    }
     // Blitz does not paint <select>; a span with the same class shows the closed picker, and the
     // option list is a Slint popup.
     let label = CODE_LANGUAGES

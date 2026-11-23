@@ -23,6 +23,7 @@ ego-tree = "0.10"
 base64 = "0.23"
 percent-encoding = "2"
 url = "2"
+fancy-regex = "0.14"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 
 [build-dependencies]

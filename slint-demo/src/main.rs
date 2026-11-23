@@ -10,6 +10,7 @@ mod app;
 mod blitz_app;
 mod blitz_view;
 mod document;
+mod highlight;
 mod image_net;
 mod storage;
 mod text;
@@ -829,7 +830,13 @@ impl<'a> Layout<'a> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    if args.next().as_deref() == Some("--blitz") {
+    let first = args.next();
+    if first.as_deref() == Some("--hl-dump") {
+        let mut arg = || args.next().unwrap_or_default();
+        let (language, input, output) = (arg(), arg(), arg());
+        return Ok(highlight::dump(&language, &input, &output)?);
+    }
+    if first.as_deref() == Some("--blitz") {
         let path = args.next().map(std::path::PathBuf::from).unwrap_or_else(|| {
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("../build/slint-workspace/format.md")
