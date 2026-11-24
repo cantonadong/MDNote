@@ -23,7 +23,8 @@ export component BlitzWindow inherits Window {
     out property <float> area-width: area.width / 1px;
     out property <float> area-height: area.height / 1px;
     callback resized();
-    callback scrolled(float);
+    // (x, y, dx, dy): pointer position and content scroll deltas, logical px.
+    callback scrolled(float, float, float, float);
     callback pointer(float, float, int, bool);
     Timer {
         interval: 500ms;
@@ -50,7 +51,12 @@ export component BlitzWindow inherits Window {
                 changed mouse-y => { if !self.pressed && self.has-hover { root.pointer(self.mouse-x / 1px, self.mouse-y / 1px, 3, false); } }
                 changed has-hover => { if !self.has-hover { root.pointer(-1, -1, 4, false); } }
                 scroll-event(event) => {
-                    root.scrolled(-event.delta-y / 1px);
+                    // Shift + wheel scrolls horizontally, as in Chromium on Windows.
+                    if event.modifiers.shift && event.delta-x == 0 {
+                        root.scrolled(self.mouse-x / 1px, self.mouse-y / 1px, -event.delta-y / 1px, 0);
+                    } else {
+                        root.scrolled(self.mouse-x / 1px, self.mouse-y / 1px, -event.delta-x / 1px, -event.delta-y / 1px);
+                    }
                     accept
                 }
                 pointer-event(event) => {

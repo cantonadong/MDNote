@@ -11,12 +11,19 @@
 //!   `ceil(thickness * 9 / 15)`, centred in the button and pushed `round(thickness / 15)`
 //!   towards the outer end; x is subpixel, the baseline is rounded to a whole pixel (Skia);
 //! - colours: thumb and arrows `#8B8B8B` on a `#FCFCFC` track, or the `scrollbar-color` pair;
-//!   the hovered part alone (one arrow, or the thumb) turns `#636363`; pressing or dragging
-//!   shows the normal colour (measured in WebView2).
+//! - the active part (the pressed one, else the hovered one; one arrow, or the thumb) turns
+//!   `#636363`. With author colours the thumb never changes and an active arrow takes the
+//!   thumb colour made opaque and blended 48/255 towards white (dark thumb) or black;
+//! - a pressed arrow is drawn at font size `round(thickness * 8 / 15)`, same centre;
+//! - track presses change nothing (all measured in WebView2, hovering before pressing).
 
+use std::cell::Cell;
 use std::sync::OnceLock;
 
+use crate::color::ToColorColor;
 use anyrender::PaintScene;
+use blitz_dom::node::ScrollbarColor;
+use blitz_dom::{BaseDocument, Node, NodeId};
 use kurbo::{Affine, BezPath, Rect, RoundedRect};
 use peniko::{Color, Fill};
 
@@ -25,6 +32,7 @@ const BUTTON_LENGTH: f64 = 18.0;
 const THUMB_THICKNESS: f64 = 9.0;
 const MIN_THUMB_LENGTH: f64 = 17.0;
 const ARROW_RATIO: f64 = 9.0 / 15.0;
+const PRESSED_ARROW_RATIO: f64 = 8.0 / 15.0;
 
 pub(crate) const DEFAULT_THUMB: Color = Color::from_rgb8(0x8b, 0x8b, 0x8b);
 pub(crate) const DEFAULT_TRACK: Color = Color::from_rgb8(0xfc, 0xfc, 0xfc);
@@ -179,6 +187,23 @@ pub(crate) fn thickness_px(scale: f64) -> f64 {
     (THICKNESS * scale).round()
 }
 
+/// Interaction state of one bar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BarState {
+    pub hovered: Option<ScrollbarPart>,
+    pub pressed: Option<ScrollbarPart>,
+}
+
+impl BarState {
+    /// While a part is pressed, only it is active (others show no hover).
+    fn active(&self, part: ScrollbarPart) -> bool {
+        match self.pressed {
+            Some(p) => p == part,
+            None => self.hovered == Some(part),
+        }
+    }
+}
+
 /// A viewport-level vertical scrollbar (the old app's `.editor-scroll` bar) for hosts that
 /// scroll the document themselves. `rect` (x0, y0, x1, y1) is in device pixels; lengths are
 /// CSS px.
@@ -189,12 +214,23 @@ pub fn paint_vertical_scrollbar(
     visible: f64,
     extent: f64,
     offset: f64,
-    hovered: Option<ScrollbarPart>,
+    state: BarState,
 ) {
     let rect = Rect::new(rect.0, rect.1, rect.2, rect.3);
     let bar = Bar { vertical: true, rect, visible, extent, offset };
-    let colors = PartColors::new(DEFAULT_THUMB, DEFAULT_TRACK, Some(DEFAULT_HOVER), hovered);
+    let colors = PartColors::new(&ScrollbarColor::Auto, state);
     draw_bar(scene, Affine::IDENTITY, scale, &bar, colors);
+}
+
+/// Chromium's hovered/pressed arrow colour for an author thumb colour: opaque, then blended
+/// 48/255 towards white (dark colours) or black (measured: rgba(55,53,47,.28) -> #5D5B56).
+fn contrasting(thumb: Color) -> Color {
+    let [r, g, b, _] = thumb.to_rgba8().to_u8_array();
+    let luma = 0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64;
+    let target = if luma < 128.0 { 255.0 } else { 0.0 };
+    let k = 48.0 / 255.0;
+    let mix = |c: u8| (c as f64 + (target - c as f64) * k).round() as u8;
+    Color::from_rgb8(mix(r), mix(g), mix(b))
 }
 
 /// Per-part colours for one paint.
@@ -204,26 +240,215 @@ pub(crate) struct PartColors {
     pub back: Color,
     pub forward: Color,
     pub thumb: Color,
+    pub back_pressed: bool,
+    pub forward_pressed: bool,
 }
 
 impl PartColors {
-    pub(crate) fn new(
-        thumb: Color,
-        track: Color,
-        hover: Option<Color>,
-        hovered: Option<ScrollbarPart>,
-    ) -> Self {
-        let pick = |part| match (hover, hovered) {
-            (Some(h), Some(p)) if p == part => h,
-            _ => thumb,
+    pub(crate) fn new(palette: &ScrollbarColor, state: BarState) -> Self {
+        let (thumb, track, arrow_active, thumb_active) = match palette {
+            ScrollbarColor::Auto => (DEFAULT_THUMB, DEFAULT_TRACK, DEFAULT_HOVER, DEFAULT_HOVER),
+            ScrollbarColor::Colors { thumb, track } => {
+                let thumb = thumb.as_srgb_color();
+                (thumb, track.as_srgb_color(), contrasting(thumb), thumb)
+            }
         };
+        let arrow = |part| if state.active(part) { arrow_active } else { thumb };
         Self {
             track,
-            back: pick(ScrollbarPart::BackButton),
-            forward: pick(ScrollbarPart::ForwardButton),
-            thumb: pick(ScrollbarPart::Thumb),
+            back: arrow(ScrollbarPart::BackButton),
+            forward: arrow(ScrollbarPart::ForwardButton),
+            thumb: if state.active(ScrollbarPart::Thumb) { thumb_active } else { thumb },
+            back_pressed: state.pressed == Some(ScrollbarPart::BackButton),
+            forward_pressed: state.pressed == Some(ScrollbarPart::ForwardButton),
         }
     }
+}
+
+thread_local! {
+    /// The in-document bar the host is interacting with (node, vertical, state).
+    static DOCUMENT_BAR: Cell<Option<(NodeId, bool, BarState)>> = const { Cell::new(None) };
+}
+
+/// Sets the hovered/pressed state of one in-document scrollbar (others paint at rest).
+pub fn set_document_scrollbar_state(state: Option<(NodeId, bool, BarState)>) {
+    DOCUMENT_BAR.with(|c| c.set(state));
+}
+
+fn document_bar_state(node: NodeId, vertical: bool) -> BarState {
+    match DOCUMENT_BAR.with(Cell::get) {
+        Some((n, v, s)) if n == node && v == vertical => s,
+        _ => BarState::default(),
+    }
+}
+
+/// The bars of one scroll container, in absolute device pixels.
+pub(crate) struct NodeBars {
+    pub horizontal: Option<Bar>,
+    pub vertical: Option<Bar>,
+    pub corner: Option<Rect>,
+}
+
+/// Bar rects for `node`, whose border box starts at device translation `t`: the padding box
+/// edges snapped to device pixels, gutters from layout (`Layout::scrollbar_size`).
+pub(crate) fn node_bars(node: &Node, t: (f64, f64), s: f64) -> NodeBars {
+    let mut out = NodeBars { horizontal: None, vertical: None, corner: None };
+    let layout = node.final_layout();
+    let gutter = layout.scrollbar_size;
+    if gutter.width <= 0.0 && gutter.height <= 0.0 {
+        return out;
+    }
+    let snap_x = |v: f64| (t.0 + v * s).round();
+    let snap_y = |v: f64| (t.1 + v * s).round();
+    let b = layout.border;
+    let (w, h) = (layout.size.width as f64, layout.size.height as f64);
+    let thick = thickness_px(s);
+    let pad_x0 = snap_x(b.left as f64);
+    let pad_y0 = snap_y(b.top as f64);
+    let pad_x1 = snap_x(w - b.right as f64);
+    let pad_y1 = snap_y(h - b.bottom as f64);
+    let has_v = gutter.width > 0.0;
+    let has_h = gutter.height > 0.0;
+    let offset = node.scroll_offset();
+    if has_h {
+        let x1 = if has_v { pad_x1 - thick } else { pad_x1 };
+        out.horizontal = Some(Bar {
+            vertical: false,
+            rect: Rect::new(pad_x0, pad_y1 - thick, x1, pad_y1),
+            visible: (w - (b.left + b.right) as f64 - gutter.width as f64).max(0.0),
+            extent: layout.scroll_width() as f64,
+            offset: offset.x,
+        });
+    }
+    if has_v {
+        let y1 = if has_h { pad_y1 - thick } else { pad_y1 };
+        out.vertical = Some(Bar {
+            vertical: true,
+            rect: Rect::new(pad_x1 - thick, pad_y0, pad_x1, y1),
+            visible: (h - (b.top + b.bottom) as f64 - gutter.height as f64).max(0.0),
+            extent: layout.scroll_height() as f64,
+            offset: offset.y,
+        });
+    }
+    if has_h && has_v {
+        out.corner = Some(Rect::new(pad_x1 - thick, pad_y1 - thick, pad_x1, pad_y1));
+    }
+    out
+}
+
+/// Paints the bars of `node` (border box at device translation `t`).
+pub(crate) fn draw_node_bars(
+    scene: &mut impl PaintScene,
+    to_scene: Affine,
+    node: &Node,
+    t: (f64, f64),
+    s: f64,
+) {
+    let bars = node_bars(node, t, s);
+    let palette = node.scrollbar_color();
+    let mut track = DEFAULT_TRACK;
+    for bar in [&bars.horizontal, &bars.vertical].into_iter().flatten() {
+        let colors = PartColors::new(&palette, document_bar_state(node.id, bar.vertical));
+        track = colors.track;
+        draw_bar(scene, to_scene, s, bar, colors);
+    }
+    if let Some(corner) = bars.corner
+        && track.components[3] > 0.0
+    {
+        scene.fill(Fill::NonZero, to_scene, track, None, &corner);
+    }
+}
+
+/// One in-document scrollbar as the host sees it (device px, CSS px lengths).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DocumentScrollbar {
+    pub node: NodeId,
+    pub vertical: bool,
+    /// The bar's along-axis span and cross-axis span, device px.
+    pub start: f64,
+    pub end: f64,
+    pub cross0: f64,
+    pub cross1: f64,
+    pub visible: f64,
+    pub extent: f64,
+    pub offset: f64,
+    pub geometry: AxisGeometry,
+}
+
+/// The device translation of `node`'s border box as painted: layout locations, minus the
+/// scroll offsets of its scrolling ancestors and the viewport.
+fn device_origin(doc: &BaseDocument, node: &Node, s: f64) -> (f64, f64) {
+    let (mut x, mut y) = (0.0, 0.0);
+    let mut cur = node;
+    loop {
+        let l = cur.final_layout().location;
+        x += l.x as f64 * s;
+        y += l.y as f64 * s;
+        let Some(parent) = cur.layout_parent.get().and_then(|p| doc.get_node(p)) else {
+            break;
+        };
+        x -= parent.scroll_offset().x * s;
+        y -= parent.scroll_offset().y * s;
+        cur = parent;
+    }
+    let v = doc.viewport_scroll();
+    (x - v.x * s, y - v.y * s)
+}
+
+fn describe(scale: f64, node: NodeId, bar: &Bar) -> DocumentScrollbar {
+    let r = bar.rect;
+    let (start, end, cross0, cross1) =
+        if bar.vertical { (r.y0, r.y1, r.x0, r.x1) } else { (r.x0, r.x1, r.y0, r.y1) };
+    DocumentScrollbar {
+        node,
+        vertical: bar.vertical,
+        start,
+        end,
+        cross0,
+        cross1,
+        visible: bar.visible,
+        extent: bar.extent,
+        offset: bar.offset,
+        geometry: axis_geometry(scale, start, end, bar.visible, bar.extent, bar.offset),
+    }
+}
+
+/// The current geometry of one in-document scrollbar.
+pub fn document_scrollbar(
+    doc: &BaseDocument,
+    scale: f64,
+    node: NodeId,
+    vertical: bool,
+) -> Option<DocumentScrollbar> {
+    let n = doc.get_node(node)?;
+    let bars = node_bars(n, device_origin(doc, n, scale), scale);
+    let bar = if vertical { bars.vertical } else { bars.horizontal }?;
+    Some(describe(scale, node, &bar))
+}
+
+/// The in-document scrollbar part at device coordinates (`x`, `y`) of the viewport.
+pub fn document_scrollbar_at(
+    doc: &BaseDocument,
+    scale: f64,
+    x: f64,
+    y: f64,
+) -> Option<(DocumentScrollbar, ScrollbarPart)> {
+    // `hit` takes document (scrolled) coordinates.
+    let v = doc.viewport_scroll();
+    let hit = doc.hit((x / scale + v.x) as f32, (y / scale + v.y) as f32)?;
+    let mut id = Some(hit.node_id);
+    while let Some(node) = id.and_then(|i| doc.get_node(i)) {
+        let bars = node_bars(node, device_origin(doc, node, scale), scale);
+        for bar in [bars.horizontal, bars.vertical].into_iter().flatten() {
+            if bar.rect.contains(kurbo::Point::new(x, y)) {
+                let d = describe(scale, node.id, &bar);
+                let along = if bar.vertical { y } else { x };
+                return d.geometry.part_at(d.start, d.end, along).map(|p| (d, p));
+            }
+        }
+        id = node.layout_parent.get().or(node.parent);
+    }
+    None
 }
 
 /// Device-pixel thickness of a classic scrollbar at `scale`.
@@ -290,13 +515,20 @@ pub(crate) fn draw_bar(
     let button = g.button;
 
     if button > 0.0 {
-        let side = (thick * ARROW_RATIO).ceil();
         let shift = (thick / THICKNESS).round();
-        let along_a = start + (button - side) / 2.0 - shift;
-        let along_b = end - button + (button - side) / 2.0 + shift;
-        let across = cross0 + (thick - side) / 2.0;
         let (a, b) = if bar.vertical { (Arrow::Up, Arrow::Down) } else { (Arrow::Left, Arrow::Right) };
-        for (arrow, along, color) in [(a, along_a, colors.back), (b, along_b, colors.forward)] {
+        let arrows = [
+            (a, start - shift, colors.back, colors.back_pressed),
+            (b, end - button + shift, colors.forward, colors.forward_pressed),
+        ];
+        for (arrow, button_start, color, pressed) in arrows {
+            let side = if pressed {
+                (thick * PRESSED_ARROW_RATIO).round()
+            } else {
+                (thick * ARROW_RATIO).ceil()
+            };
+            let along = button_start + (button - side) / 2.0;
+            let across = cross0 + (thick - side) / 2.0;
             let (x, y) = if bar.vertical { (across, along) } else { (along, across) };
             draw_arrow(scene, transform, arrow, x, y, side, color);
         }

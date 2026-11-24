@@ -5,7 +5,30 @@
 
 use anyrender::ImageRenderer;
 use anyrender_vello_cpu::VelloCpuImageRenderer;
-pub use blitz_paint::ScrollbarPart;
+pub use blitz_paint::{BarState, ScrollbarPart};
+
+/// A scrollbar the pointer can act on: the editor pane's, or one inside the document
+/// (scroll container node, vertical?).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarTarget {
+    Pane,
+    Node(NodeId, bool),
+}
+
+impl BarTarget {
+    pub fn vertical(self) -> bool {
+        match self {
+            BarTarget::Pane => true,
+            BarTarget::Node(_, vertical) => vertical,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BarHit {
+    pub target: BarTarget,
+    pub part: ScrollbarPart,
+}
 use crate::image_net::{ImageLoader, RedrawShell};
 use blitz_dom::{DocumentConfig, LocalName, NodeId, Point, QualName, ns};
 use blitz_html::HtmlDocument;
@@ -57,8 +80,9 @@ pub struct BlitzView {
     scale: f32,
     /// Whether the pane shows its vertical scrollbar (content taller than the pane).
     bar: bool,
-    /// The scrollbar part under the pointer (painted in the hover colour).
-    bar_hover: Option<ScrollbarPart>,
+    /// The scrollbar part under the pointer and the one being pressed (painted active).
+    bar_hover: Option<BarHit>,
+    bar_pressed: Option<BarHit>,
     scroll_y: f32,
     started: Instant,
 }
@@ -97,6 +121,7 @@ impl BlitzView {
             scale: 1.,
             bar: false,
             bar_hover: None,
+            bar_pressed: None,
             // Debug aid for checking later sections without driving the mouse wheel.
             scroll_y: std::env::var("MDNOTE_BLITZ_SCROLL")
                 .ok()
@@ -218,56 +243,139 @@ impl BlitzView {
     pub const LINE_STEP: f32 = 40.;
 
     /// Chromium's page step for track clicks: 87.5% of the scrollport.
-    pub fn page_step(&self) -> f32 {
-        (self.height * 0.875).max(1.)
+    pub fn page_step(&self, target: BarTarget) -> f32 {
+        let visible = match target {
+            BarTarget::Pane => self.height,
+            BarTarget::Node(..) => self.bar_info(target).map_or(0., |(_, (v, _), _)| v as f32),
+        };
+        (visible * 0.875).max(1.)
     }
 
-    /// The vertical bar's along-axis geometry in device px (spans the whole pane height).
-    fn bar_geometry(&self) -> Option<(blitz_paint::AxisGeometry, f64)> {
-        if !self.bar {
-            return None;
+    /// Along-axis geometry (device px) of a bar, with (visible, extent) in CSS px.
+    fn bar_info(&self, target: BarTarget) -> Option<(blitz_paint::AxisGeometry, (f64, f64), f64)> {
+        let scale = self.scale as f64;
+        match target {
+            BarTarget::Pane => {
+                if !self.bar {
+                    return None;
+                }
+                let (_, h) = self.physical();
+                let visible = self.height as f64;
+                let extent = (self.content_height() - self.height).max(0.) as f64;
+                let g = blitz_paint::axis_geometry(scale, 0., h as f64, visible, extent, self.scroll_y as f64);
+                Some((g, (visible, extent), h as f64))
+            }
+            BarTarget::Node(node, vertical) => {
+                let d = blitz_paint::document_scrollbar(&self.doc, scale, node, vertical)?;
+                Some((d.geometry, (d.visible, d.extent), d.end))
+            }
         }
-        let (_, h) = self.physical();
-        let g = blitz_paint::axis_geometry(
-            self.scale as f64,
-            0.,
-            h as f64,
-            self.height as f64,
-            (self.content_height() - self.height).max(0.) as f64,
-            self.scroll_y as f64,
+    }
+
+    /// The scrollbar part at view coordinates (logical px): the pane bar, else a bar inside
+    /// the document.
+    pub fn bar_at(&self, x: f32, y: f32) -> Option<BarHit> {
+        let (px, py) = ((x * self.scale) as f64, (y * self.scale) as f64);
+        if self.bar {
+            let (doc_w, _) = self.doc_physical();
+            let (w, h) = self.physical();
+            if px >= doc_w as f64 && px < w as f64 {
+                let (g, ..) = self.bar_info(BarTarget::Pane)?;
+                let part = g.part_at(0., h as f64, py)?;
+                return Some(BarHit { target: BarTarget::Pane, part });
+            }
+        }
+        let (d, part) = blitz_paint::document_scrollbar_at(&self.doc, self.scale as f64, px, py)?;
+        Some(BarHit { target: BarTarget::Node(d.node, d.vertical), part })
+    }
+
+    /// Sets the hovered and pressed parts; returns whether anything changed (needs a repaint).
+    pub fn set_bar_state(&mut self, hover: Option<BarHit>, pressed: Option<BarHit>) -> bool {
+        if (self.bar_hover, self.bar_pressed) == (hover, pressed) {
+            return false;
+        }
+        (self.bar_hover, self.bar_pressed) = (hover, pressed);
+        let node = [pressed, hover].into_iter().flatten().find_map(|h| match h.target {
+            BarTarget::Node(n, v) => Some((n, v)),
+            BarTarget::Pane => None,
+        });
+        blitz_paint::set_document_scrollbar_state(
+            node.map(|(n, v)| (n, v, self.bar_state(BarTarget::Node(n, v)))),
         );
-        Some((g, h as f64))
+        true
     }
 
-    /// The scrollbar part at view coordinates (logical px), if the pointer is over the bar.
-    pub fn scrollbar_part(&self, x: f32, y: f32) -> Option<ScrollbarPart> {
-        let (g, h) = self.bar_geometry()?;
-        let (doc_w, _) = self.doc_physical();
-        let (w, _) = self.physical();
-        let px = (x * self.scale) as f64;
-        if px < doc_w as f64 || px >= w as f64 {
-            return None;
+    fn bar_state(&self, target: BarTarget) -> BarState {
+        let part = |h: Option<BarHit>| h.filter(|h| h.target == target).map(|h| h.part);
+        BarState { hovered: part(self.bar_hover), pressed: part(self.bar_pressed) }
+    }
+
+    /// The scroll offset (CSS px) a bar controls.
+    pub fn bar_offset(&self, target: BarTarget) -> f32 {
+        match target {
+            BarTarget::Pane => self.scroll_y,
+            BarTarget::Node(node, vertical) => self.doc.get_node(node).map_or(0., |n| {
+                let o = n.scroll_offset();
+                (if vertical { o.y } else { o.x }) as f32
+            }),
         }
-        g.part_at(0., h, (y * self.scale) as f64)
     }
 
-    /// Sets the hovered part; returns whether it changed (needs a repaint).
-    pub fn set_scrollbar_hover(&mut self, part: Option<ScrollbarPart>) -> bool {
-        std::mem::replace(&mut self.bar_hover, part) != part
+    /// Scrolls what a bar controls by `delta` CSS px; returns whether the offset changed.
+    pub fn scroll_bar_by(&mut self, target: BarTarget, delta: f32) -> bool {
+        let before = self.bar_offset(target);
+        match target {
+            BarTarget::Pane => self.scroll_by(delta),
+            BarTarget::Node(node, vertical) => {
+                let Some(n) = self.doc.get_node_mut(node) else { return false };
+                let layout = n.final_layout();
+                let max = if vertical { layout.scroll_height() } else { layout.scroll_width() };
+                let o = n.scroll_offset_mut();
+                let v = if vertical { &mut o.y } else { &mut o.x };
+                *v = (*v + delta as f64).clamp(0., max.max(0.) as f64);
+            }
+        }
+        self.bar_offset(target) != before
     }
 
-    /// Thumb drag: the scroll offset for a pointer moved `dy` logical px since the drag began
-    /// at offset `start` (content moves by the thumb's travel ratio, as in Chromium).
-    pub fn drag_thumb(&mut self, start: f32, dy: f32) {
-        let Some((g, _)) = self.bar_geometry() else { return };
-        let Some((_, len)) = g.thumb else { return };
+    /// Content CSS px per logical px of thumb drag (Chromium moves content by the thumb's
+    /// travel ratio).
+    pub fn drag_ratio(&self, target: BarTarget) -> f32 {
+        let Some((g, (_, extent), _)) = self.bar_info(target) else { return 0. };
+        let Some((_, len)) = g.thumb else { return 0. };
         let travel = g.track_len - len;
         if travel <= 0. {
-            return;
+            return 0.;
         }
-        let extent = (self.content_height() - self.height).max(0.) as f64;
-        let target = start as f64 + (dy * self.scale) as f64 * extent / travel;
-        self.scroll_by(target as f32 - self.scroll_y);
+        (extent / travel) as f32 * self.scale
+    }
+
+    /// Wheel / touchpad scrolling at view coordinates (logical px): horizontal deltas go to
+    /// the innermost horizontally scrollable container under the pointer, vertical ones to
+    /// the pane (nothing in the document scrolls vertically yet). Returns whether anything
+    /// moved.
+    pub fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32) -> bool {
+        let mut moved = false;
+        if dx != 0. {
+            // `hit` takes document (scrolled) coordinates.
+            let mut id = self.doc.hit(x, y + self.scroll_y).map(|h| h.node_id);
+            while let Some(node) = id.and_then(|i| self.doc.get_node(i)) {
+                let next = node.layout_parent.get().or(node.parent);
+                if node.final_layout().scrollbar_size.height > 0.
+                    && self.scroll_bar_by(BarTarget::Node(node.id, false), dx)
+                {
+                    moved = true;
+                    break;
+                }
+                id = next;
+            }
+        }
+        if dy != 0. {
+            let before = self.scroll_y;
+            self.scroll_by(dy);
+            moved |= self.scroll_y != before;
+        }
+        moved
     }
 
     pub fn scroll_by(&mut self, delta: f32) {
@@ -372,7 +480,7 @@ impl BlitzView {
                 self.scroll_y as f64,
             )
         });
-        let hover = self.bar_hover;
+        let pane_state = self.bar_state(BarTarget::Pane);
         let renderer = match &mut self.renderer {
             Some((renderer, rw, rh)) if (*rw, *rh) == (w, h) => renderer,
             slot => &mut slot.insert((VelloCpuImageRenderer::new(w, h), w, h)).0,
@@ -383,7 +491,7 @@ impl BlitzView {
                 blitz_paint::paint_scene(scene, doc, scale, doc_w, h, 0, 0);
                 if let Some((rect, visible, extent, offset)) = bar {
                     blitz_paint::paint_vertical_scrollbar(
-                        scene, scale, rect, visible, extent, offset, hover,
+                        scene, scale, rect, visible, extent, offset, pane_state,
                     );
                 }
             },
@@ -395,6 +503,13 @@ impl BlitzView {
         let mut pixels = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
         pixels.make_mut_bytes().copy_from_slice(&self.buffer);
         Image::from_rgba8(pixels)
+    }
+
+    /// Debug aid: writes the last rendered frame as raw RGBA (`<path>.<w>x<h>.rgba`).
+    pub fn dump_frame(&self, path: &str) {
+        if let Some((_, w, h)) = &self.renderer {
+            let _ = std::fs::write(format!("{path}.{w}x{h}.rgba"), &self.buffer);
+        }
     }
 
     /// Viewport coordinates -> (inline root, byte offset in its laid-out text).

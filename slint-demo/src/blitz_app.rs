@@ -3,7 +3,7 @@
 
 use crate::{
     BlitzWindow,
-    blitz_view::{BlitzView, ScrollbarPart},
+    blitz_view::{BarHit, BlitzView, ScrollbarPart},
     document::Document,
     storage,
 };
@@ -18,31 +18,88 @@ struct State {
     dragging: bool,
     label: String,
     dumped: Option<(f32, f32)>,
-    /// The editor pane scrollbar part being pressed, with the pointer y and scroll offset at
-    /// press time (thumb drags are relative to them).
-    bar_press: Option<(ScrollbarPart, f32, f32)>,
+    /// The scrollbar part being pressed (editor pane or in-document).
+    bar_press: Option<BarPress>,
     pointer: (f32, f32),
     /// Chromium's press-and-hold auto-repeat for arrows and track (250 ms, then every 50 ms).
     repeat: slint::Timer,
 }
 
-/// One arrow/track step for a press on `part`; track paging only continues while the pointer
-/// is still over the same side of the thumb (Chromium stops once the thumb reaches it).
-fn bar_step(state: &mut State, part: ScrollbarPart) -> bool {
+#[derive(Clone, Copy)]
+struct BarPress {
+    hit: BarHit,
+    /// Pointer position along the bar's axis and the scroll offset at press time, and the
+    /// content px per pointer px (thumb drags are relative to them).
+    start_along: f32,
+    start_offset: f32,
+    ratio: f32,
+}
+
+fn along(hit: BarHit, (x, y): (f32, f32)) -> f32 {
+    if hit.target.vertical() { y } else { x }
+}
+
+/// One arrow/track step for a press on `hit`; it only continues while the pointer is still
+/// over the same part (track paging stops once the thumb reaches the pointer, as in Chromium).
+fn bar_step(state: &mut State, hit: BarHit) -> bool {
     let (x, y) = state.pointer;
-    if state.view.scrollbar_part(x, y) != Some(part) {
+    if state.view.bar_at(x, y) != Some(hit) {
         return false;
     }
-    let delta = match part {
+    let delta = match hit.part {
         ScrollbarPart::BackButton => -BlitzView::LINE_STEP,
         ScrollbarPart::ForwardButton => BlitzView::LINE_STEP,
-        ScrollbarPart::BackTrack => -state.view.page_step(),
-        ScrollbarPart::ForwardTrack => state.view.page_step(),
+        ScrollbarPart::BackTrack => -state.view.page_step(hit.target),
+        ScrollbarPart::ForwardTrack => state.view.page_step(hit.target),
         ScrollbarPart::Thumb => return false,
     };
-    let before = state.view.scroll_y();
-    state.view.scroll_by(delta);
-    state.view.scroll_y() != before
+    state.view.scroll_bar_by(hit.target, delta)
+}
+
+/// Pointer over a bar: arrow cursor and hover state.
+fn hover_bar(ui: &BlitzWindow, state: &mut State, hit: Option<BarHit>) -> bool {
+    ui.set_over_bar(hit.is_some());
+    state.view.set_bar_state(hit, None)
+}
+
+/// Runs scripted input step `i` after `delay_ms`, through the same callbacks as real input.
+/// Steps (logical px): `move|down|drag|up X Y`, `leave`, `wheel X Y DX DY`, `wait MS`,
+/// `dump PATH` (last frame as raw RGBA), `quit`. Steps are 100 ms apart unless `wait`ed.
+fn run_script(
+    weak: slint::Weak<BlitzWindow>,
+    state: Rc<RefCell<State>>,
+    steps: Rc<Vec<String>>,
+    i: usize,
+    delay_ms: u64,
+) {
+    slint::Timer::single_shot(std::time::Duration::from_millis(delay_ms), move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let Some(step) = steps.get(i) else { return };
+        let words: Vec<&str> = step.split_whitespace().collect();
+        let num = |k: usize| words.get(k).and_then(|w| w.parse::<f32>().ok()).unwrap_or(0.);
+        let mut next = 100;
+        match words.first().copied() {
+            Some("move") => ui.invoke_pointer(num(1), num(2), 3, false),
+            Some("down") => ui.invoke_pointer(num(1), num(2), 0, false),
+            Some("drag") => ui.invoke_pointer(num(1), num(2), 1, false),
+            Some("up") => ui.invoke_pointer(num(1), num(2), 2, false),
+            Some("leave") => ui.invoke_pointer(-1., -1., 4, false),
+            Some("wheel") => ui.invoke_scrolled(num(1), num(2), num(3), num(4)),
+            Some("wait") => next = num(1) as u64,
+            Some("dump") => {
+                if let (Some(path), Ok(state)) = (words.get(1), state.try_borrow()) {
+                    state.view.dump_frame(path);
+                }
+                next = 0;
+            }
+            Some("quit") => {
+                let _ = slint::quit_event_loop();
+                return;
+            }
+            _ => {}
+        }
+        run_script(weak, state, steps, i + 1, next);
+    });
 }
 
 fn refresh(ui: &BlitzWindow, state: &mut State) {
@@ -142,12 +199,15 @@ pub fn run(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
 
     let weak = ui.as_weak();
     let data = state.clone();
-    ui.on_scrolled(move |delta| {
+    ui.on_scrolled(move |x, y, dx, dy| {
         let Some(ui) = weak.upgrade() else { return };
         let mut state = data.borrow_mut();
-        let before = state.view.scroll_y();
-        state.view.scroll_by(delta);
-        if state.view.scroll_y() != before {
+        if state.view.wheel(x, y, dx, dy) {
+            // Content moved under the pointer: re-hit the bars.
+            if state.bar_press.is_none() {
+                let hit = state.view.bar_at(x, y);
+                hover_bar(&ui, &mut state, hit);
+            }
             refresh(&ui, &mut state);
         }
     });
@@ -162,37 +222,46 @@ pub fn run(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         if let Ok(path) = std::env::var("MDNOTE_DEBUG_POINTER") {
             use std::io::Write;
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-                let _ = writeln!(f, "{kind} {x} {y} {:?}", state.view.scrollbar_part(x, y));
+                let _ = writeln!(f, "{kind} {x} {y} {:?}", state.view.bar_at(x, y));
             }
         }
 
-        // Editor pane scrollbar: press, drag, release and hover.
-        if let Some((part, start_y, start_scroll)) = state.bar_press {
+        // Scrollbars (editor pane and in-document): press, drag, release and hover.
+        if let Some(press) = state.bar_press {
             match kind {
-                1 if part == ScrollbarPart::Thumb => {
-                    state.view.drag_thumb(start_scroll, y - start_y);
-                    refresh(&ui, &mut state);
+                1 if press.hit.part == ScrollbarPart::Thumb => {
+                    let target = press.start_offset
+                        + (along(press.hit, (x, y)) - press.start_along) * press.ratio;
+                    let current = state.view.bar_offset(press.hit.target);
+                    if state.view.scroll_bar_by(press.hit.target, target - current) {
+                        refresh(&ui, &mut state);
+                    }
                 }
                 2 => {
                     state.bar_press = None;
                     state.repeat.stop();
                     // Released over a part: it shows the hover colour again.
-                    let hover = state.view.scrollbar_part(x, y);
-                    state.view.set_scrollbar_hover(hover);
+                    let hit = state.view.bar_at(x, y);
+                    hover_bar(&ui, &mut state, hit);
                     refresh(&ui, &mut state);
                 }
                 _ => {}
             }
             return;
         }
-        let part = state.view.scrollbar_part(x, y);
+        let hit = state.view.bar_at(x, y);
         if kind == 0 {
-            if let Some(part) = part {
-                state.bar_press = Some((part, y, state.view.scroll_y()));
-                // Pressed parts show the normal colour (measured in WebView2).
-                state.view.set_scrollbar_hover(None);
-                if part != ScrollbarPart::Thumb {
-                    bar_step(&mut state, part);
+            if let Some(hit) = hit {
+                state.bar_press = Some(BarPress {
+                    hit,
+                    start_along: along(hit, (x, y)),
+                    start_offset: state.view.bar_offset(hit.target),
+                    ratio: state.view.drag_ratio(hit.target),
+                });
+                // The pressed part alone is active (hover colour; arrows also shrink).
+                state.view.set_bar_state(Some(hit), Some(hit));
+                if hit.part != ScrollbarPart::Thumb {
+                    bar_step(&mut state, hit);
                     let weak = ui.as_weak();
                     let data = data_for_repeat.clone();
                     let first = std::time::Duration::from_millis(250);
@@ -210,8 +279,8 @@ pub fn run(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
                                     else {
                                         return;
                                     };
-                                    if let Some((part, _, _)) = s.bar_press {
-                                        if bar_step(&mut s, part) {
+                                    if let Some(press) = s.bar_press {
+                                        if bar_step(&mut s, press.hit) {
                                             refresh(&ui, &mut s);
                                         }
                                     }
@@ -225,14 +294,13 @@ pub fn run(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         if kind == 3 || kind == 4 {
-            let part = if kind == 4 { None } else { part };
-            ui.set_over_bar(part.is_some());
-            if state.view.set_scrollbar_hover(part) {
+            let hit = if kind == 4 { None } else { hit };
+            if hover_bar(&ui, &mut state, hit) {
                 refresh(&ui, &mut state);
             }
             return;
         }
-        if part.is_some() && !state.dragging {
+        if hit.is_some() && !state.dragging {
             return;
         }
         match kind {
@@ -281,6 +349,26 @@ pub fn run(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
             ui.invoke_resized();
         }
     });
+
+    // Debug aids for checks that must not depend on (or disturb) the real mouse: put the
+    // window somewhere (MDNOTE_BLITZ_POS="x,y", physical px, e.g. off-screen) and drive it
+    // with scripted input (MDNOTE_BLITZ_SCRIPT, see `run_script`).
+    if let Some((x, y)) = std::env::var("MDNOTE_BLITZ_POS").ok().and_then(|v| {
+        let (x, y) = v.split_once(',')?;
+        Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+    }) {
+        ui.window().set_position(slint::PhysicalPosition::new(x, y));
+    }
+    if let Ok(script) = std::env::var("MDNOTE_BLITZ_SCRIPT") {
+        let steps: Rc<Vec<String>> = Rc::new(
+            script
+                .split(';')
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        );
+        run_script(ui.as_weak(), state.clone(), steps, 0, 500);
+    }
     // A DPI change keeps the logical size, so `resized` does not fire; re-layout on scale change.
     let weak = ui.as_weak();
     let last_scale = std::cell::Cell::new(0.0f32);

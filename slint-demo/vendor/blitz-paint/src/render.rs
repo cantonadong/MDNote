@@ -729,68 +729,10 @@ impl ElementCx<'_, '_> {
     /// MDNote patch: paint Chromium's classic Fluent scrollbars into the gutters that layout
     /// reserved (`Layout::scrollbar_size`), snapped to device pixels.
     fn draw_classic_scrollbars(&self, scene: &mut impl PaintScene) {
-        use crate::fluent_scrollbar::{
-            Bar, DEFAULT_HOVER, DEFAULT_THUMB, DEFAULT_TRACK, PartColors, draw_bar, thickness_px,
-        };
-        use blitz_dom::node::ScrollbarColor;
-        let layout = self.node.final_layout();
-        let gutter = layout.scrollbar_size;
-        if gutter.width <= 0.0 && gutter.height <= 0.0 {
-            return;
-        }
-        // In-document bars: hover is not tracked yet (author `scrollbar-color` hover colours are
-        // still to be measured), so they paint in the resting state.
-        let (thumb, track, hover) = match self.node.scrollbar_color() {
-            ScrollbarColor::Auto => (DEFAULT_THUMB, DEFAULT_TRACK, Some(DEFAULT_HOVER)),
-            ScrollbarColor::Colors { thumb, track } => {
-                (thumb.as_srgb_color(), track.as_srgb_color(), None)
-            }
-        };
-        let colors = PartColors::new(thumb, track, hover, None);
-        let s = self.scale;
         let t = self.transform.translation();
         // Absolute device coordinates, mapped back through the element's transform.
         let to_scene = self.transform * Affine::translate(-t);
-        let snap_x = |v: f64| (t.x + v * s).round();
-        let snap_y = |v: f64| (t.y + v * s).round();
-        let b = layout.border;
-        let (w, h) = (layout.size.width as f64, layout.size.height as f64);
-        let thick = thickness_px(s);
-        let pad_x0 = snap_x(b.left as f64);
-        let pad_y0 = snap_y(b.top as f64);
-        let pad_x1 = snap_x(w - b.right as f64);
-        let pad_y1 = snap_y(h - b.bottom as f64);
-        let has_v = gutter.width > 0.0;
-        let has_h = gutter.height > 0.0;
-        let offset = self.node.scroll_offset();
-        if has_h {
-            let x1 = if has_v { pad_x1 - thick } else { pad_x1 };
-            let visible = (w - (b.left + b.right) as f64 - gutter.width as f64).max(0.0);
-            let bar = Bar {
-                vertical: false,
-                rect: Rect::new(pad_x0, pad_y1 - thick, x1, pad_y1),
-                visible,
-                extent: layout.scroll_width() as f64,
-                offset: offset.x,
-            };
-            draw_bar(scene, to_scene, s, &bar, colors);
-        }
-        if has_v {
-            let y1 = if has_h { pad_y1 - thick } else { pad_y1 };
-            let visible = (h - (b.top + b.bottom) as f64 - gutter.height as f64).max(0.0);
-            let bar = Bar {
-                vertical: true,
-                rect: Rect::new(pad_x1 - thick, pad_y0, pad_x1, y1),
-                visible,
-                extent: layout.scroll_height() as f64,
-                offset: offset.y,
-            };
-            draw_bar(scene, to_scene, s, &bar, colors);
-        }
-        if has_h && has_v && track.components[3] > 0.0 {
-            let corner = Rect::new(pad_x1 - thick, pad_y1 - thick, pad_x1, pad_y1);
-            scene.fill(Fill::NonZero, to_scene, track, None, &corner);
-        }
+        crate::fluent_scrollbar::draw_node_bars(scene, to_scene, self.node, (t.x, t.y), self.scale);
     }
 
     /// Paint overlay scrollbar thumbs for scroll containers: `overflow:

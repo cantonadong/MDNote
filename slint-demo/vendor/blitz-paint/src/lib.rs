@@ -8,7 +8,9 @@ mod debug_overlay;
 mod filters;
 mod fluent_scrollbar;
 pub use fluent_scrollbar::{
-    AxisGeometry, ScrollbarPart, axis_geometry, paint_vertical_scrollbar, scrollbar_thickness_px,
+    AxisGeometry, BarState, DocumentScrollbar, ScrollbarPart, axis_geometry, document_scrollbar,
+    document_scrollbar_at, paint_vertical_scrollbar, scrollbar_thickness_px,
+    set_document_scrollbar_state,
 };
 mod gradient;
 mod kurbo_css;
