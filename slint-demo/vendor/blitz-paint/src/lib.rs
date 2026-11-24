@@ -6,6 +6,8 @@
 mod color;
 mod debug_overlay;
 mod filters;
+mod fluent_scrollbar;
+pub use fluent_scrollbar::{paint_vertical_scrollbar, scrollbar_thickness_px};
 mod gradient;
 mod kurbo_css;
 mod layers;

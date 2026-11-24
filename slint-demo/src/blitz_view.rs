@@ -32,6 +32,9 @@ html, body { height: auto; overflow: visible; }
 .tiptap .code-language-select svg { position: absolute; right: 3px; top: 8.67px; }
 /* The old app shows no Cascadia Code ligatures in code blocks (checked side by side). */
 .tiptap pre { font-variant-ligatures: none; }
+/* `30vh` there is 30% of the whole WebView (everything below the window title bar), not of
+   the editor pane that is this document's viewport; the host sets the variable. */
+.editor-content-col-wrapper { padding-bottom: var(--mdnote-30vh, 30vh); }
 ";
 
 pub struct Caret {
@@ -46,9 +49,13 @@ pub struct BlitzView {
     delivered_images: Arc<Mutex<Vec<String>>>,
     renderer: Option<(VelloCpuImageRenderer, u32, u32)>,
     buffer: Vec<u8>,
+    /// The editor pane (`.editor-scroll`) in logical px; the document gets this minus the
+    /// vertical scrollbar while it overflows.
     width: f32,
     height: f32,
     scale: f32,
+    /// Whether the pane shows its vertical scrollbar (content taller than the pane).
+    bar: bool,
     scroll_y: f32,
     started: Instant,
 }
@@ -85,6 +92,7 @@ impl BlitzView {
             width: 0.,
             height: 0.,
             scale: 1.,
+            bar: false,
             // Debug aid for checking later sections without driving the mouse wheel.
             scroll_y: std::env::var("MDNOTE_BLITZ_SCROLL")
                 .ok()
@@ -94,6 +102,7 @@ impl BlitzView {
         }
     }
 
+    /// The pane in device pixels (the rendered frame).
     fn physical(&self) -> (u32, u32) {
         (
             (self.width * self.scale).round().max(1.) as u32,
@@ -101,15 +110,68 @@ impl BlitzView {
         )
     }
 
+    fn bar_px(&self) -> u32 {
+        if self.bar { blitz_paint::scrollbar_thickness_px(self.scale as f64) } else { 0 }
+    }
+
+    /// The document viewport in device pixels: the pane minus the scrollbar, whose thickness
+    /// is whole device pixels as in Chromium (1179 - 23 = 1156 at 150%).
+    fn doc_physical(&self) -> (u32, u32) {
+        let (w, h) = self.physical();
+        (w.saturating_sub(self.bar_px()).max(1), h)
+    }
+
+    fn apply_viewport(&mut self) {
+        let (w, h) = self.doc_physical();
+        self.doc
+            .set_viewport(Viewport::new(w, h, self.scale, ColorScheme::Light));
+        self.doc.resolve(self.started.elapsed().as_secs_f64());
+    }
+
+    /// Shows the scrollbar when the content overflows the pane (Chromium's `overflow-y: auto`:
+    /// lay out without it, and again narrower once it is needed).
+    fn fit_scrollbar(&mut self) -> bool {
+        let wanted = self.content_height() > self.height + 0.01;
+        if wanted == self.bar {
+            return false;
+        }
+        self.bar = wanted;
+        self.apply_viewport();
+        true
+    }
+
+    /// The old app's CSS viewport height (logical px): its WebView covered the whole window
+    /// below the title bar, so `vh` units resolve against that rather than the editor pane.
+    pub fn set_css_viewport_height(&mut self, height: f32) {
+        let Some(html) = self.doc.query_selector("html").ok().flatten() else {
+            return;
+        };
+        let value = format!("--mdnote-30vh: {}px", height * 0.3);
+        let current = self
+            .doc
+            .get_node(html)
+            .and_then(|n| n.attr(LocalName::from("style")).map(str::to_owned));
+        if current.as_deref() == Some(value.as_str()) {
+            return;
+        }
+        self.doc.mutate().set_attribute(
+            html,
+            QualName::new(None, ns!(), LocalName::from("style")),
+            &value,
+        );
+        self.doc.resolve(self.started.elapsed().as_secs_f64());
+        if self.fit_scrollbar() {
+            self.scroll_by(0.);
+        }
+    }
+
     pub fn set_viewport(&mut self, width: f32, height: f32, scale: f32) {
         if (self.width, self.height, self.scale) == (width, height, scale) {
             return;
         }
         (self.width, self.height, self.scale) = (width, height, scale);
-        let (w, h) = self.physical();
-        self.doc
-            .set_viewport(Viewport::new(w, h, scale, ColorScheme::Light));
-        self.doc.resolve(self.started.elapsed().as_secs_f64());
+        self.apply_viewport();
+        self.fit_scrollbar();
         self.scroll_by(0.);
     }
 
@@ -209,11 +271,13 @@ impl BlitzView {
     /// Debug aid: rasterize the whole document (viewport = content height) to raw RGBA, for
     /// pixel comparison against screenshots of the old app.
     pub fn dump_full(&mut self, path: &str) {
-        let (width, height, scale, scroll) = (self.width, self.height, self.scale, self.scroll_y);
-        let content = self.content_height().ceil();
+        // The document keeps its current width (scrollbar state unchanged); only the viewport
+        // grows to the content height.
+        let (height, scale, scroll) = (self.height, self.scale, self.scroll_y);
         self.doc.set_viewport_scroll(Point { x: 0., y: 0. });
-        self.set_viewport(width, content, scale);
-        let (w, h) = self.physical();
+        self.height = self.content_height().ceil();
+        self.apply_viewport();
+        let (w, h) = self.doc_physical();
         let mut renderer = VelloCpuImageRenderer::new(w, h);
         let mut buffer = Vec::new();
         let doc = &mut *self.doc;
@@ -222,7 +286,8 @@ impl BlitzView {
             &mut buffer,
         );
         let _ = std::fs::write(format!("{path}.{w}x{h}.rgba"), &buffer);
-        self.set_viewport(width, height, scale);
+        self.height = height;
+        self.apply_viewport();
         self.scroll_y = scroll;
         self.scroll_by(0.);
     }
@@ -232,15 +297,33 @@ impl BlitzView {
         if self.mark_invalid_images() {
             self.doc.resolve(self.started.elapsed().as_secs_f64());
         }
+        // Content height can change after loads/edits.
+        if self.fit_scrollbar() {
+            self.scroll_by(0.);
+        }
         let (w, h) = self.physical();
+        let (doc_w, _) = self.doc_physical();
+        let scale = self.scale as f64;
+        let bar = self.bar.then(|| {
+            (
+                (doc_w as f64, 0., w as f64, h as f64),
+                self.height as f64,
+                (self.content_height() - self.height).max(0.) as f64,
+                self.scroll_y as f64,
+            )
+        });
         let renderer = match &mut self.renderer {
             Some((renderer, rw, rh)) if (*rw, *rh) == (w, h) => renderer,
             slot => &mut slot.insert((VelloCpuImageRenderer::new(w, h), w, h)).0,
         };
         let doc = &mut *self.doc;
-        let scale = self.scale as f64;
         renderer.render_to_vec(
-            |scene| blitz_paint::paint_scene(scene, doc, scale, w, h, 0, 0),
+            |scene| {
+                blitz_paint::paint_scene(scene, doc, scale, doc_w, h, 0, 0);
+                if let Some((rect, visible, extent, offset)) = bar {
+                    blitz_paint::paint_vertical_scrollbar(scene, scale, rect, visible, extent, offset);
+                }
+            },
             &mut self.buffer,
         );
         if let Ok(path) = std::env::var("MDNOTE_BLITZ_DUMP") {

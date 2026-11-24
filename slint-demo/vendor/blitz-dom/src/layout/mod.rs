@@ -158,7 +158,7 @@ impl LayoutPassState<'_> {
     fn node_from_id(&self, node_id: taffy::prelude::NodeId) -> &Node {
         &self.nodes[dom_node_id(node_id)]
     }
-    fn node_from_id_mut(&mut self, node_id: taffy::prelude::NodeId) -> &mut Node {
+    pub(crate) fn node_from_id_mut(&mut self, node_id: taffy::prelude::NodeId) -> &mut Node {
         &mut self.nodes[dom_node_id(node_id)]
     }
 }

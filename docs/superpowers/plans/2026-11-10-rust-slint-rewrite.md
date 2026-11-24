@@ -90,9 +90,11 @@ Files: `slint-demo/src/sync.rs`, `slint-demo/src/export.rs`, `slint-demo/src/upd
 - 对照后已修：行内元素左右 padding/边框/外边距占位（vendor blitz-dom）；代码块关闭 Cascadia 连字；语言选择框按 Chromium menulist 定宽（最宽选项 + 内部留白、未知语言显示空白、箭头位置）；波浪线改为 Blink 式三次曲线（周期、振幅、线宽按像素拟合，从起点开始、下移“线宽+1px”、裁剪到装饰范围）；实线/双线/虚线/波浪线从取整后的基线按整像素偏移；auto 下划线位置按 Blink 截断为整数；DPI 变化时重新排版；调试导出不再死循环。format.md 全文、code.md、lig.md 除下列项外对齐到 1px 以内。
 - 对照发现、尚未处理：
   1. 文字抗锯齿：旧版 WebView2 为 ClearType 子像素（彩色边缘），Vello CPU 为灰度。用户 2026-11-24 决定：保持灰度，作为已知差异记录，以后需要时再做。
-  2. 滚动条：旧版 `overflow: auto` 容器（表格 tableWrapper、长行代码块）溢出时显示 Chromium Fluent 滚动条并占布局空间，编辑区竖向滚动条同款；Blitz 无滚动条绘制与占位。外壳的编辑区宽度也要在溢出时扣除滚动条宽度。
+  2. ~~滚动条~~ 2026-11-24 已做（绘制与占位）：溢出的 `overflow: auto` 容器在布局里预留 `round(15×dpr)` 物理像素的滚动条空间（多轮布局直至稳定），按 Chromium Fluent 绘制（轨道 #FCFCFC、滑块/箭头 #8B8B8B 或 `scrollbar-color`，箭头用 Segoe Fluent Icons U+EDD9–EDDC，几何按 WebView2 像素测得）。编辑区竖向滚动条由 BlitzView 画在同一帧，内容溢出时正文宽度扣掉 23 物理像素（150%）。表格、代码块文档、format.md 各屏的滑块、箭头、轨道与旧版逐行一致。**尚缺交互**：拖动滑块、点箭头/轨道滚动、悬停变色。
+  - 同轮修正：合并边框表格的单元格边框被重复计算（行高多约 2px）；布局取整从整 CSS 像素改为物理像素（按 LayoutUnit 1/64 截断后四舍五入），1px 细线不再跨两行发虚，文字仍按亚像素位置绘制；缩放比变化时重新层叠（边框宽度按物理像素取整）；合并边框线按表格未取整位置逐条取整；旧版 `30vh` 底部留白按整个 WebView 高度（标题栏以下）计算，新增 `set_css_viewport_height`（正式外壳需传入窗口标题栏以下的高度，验证入口用 `MDNOTE_BLITZ_VH`）；补上 Tiptap 3 TrailingNode（末块不是段落时补空段落）。
   3. 行基线小数位：Blink 在 Windows 上取整 ascent/descent 计算行盒，Parley 用浮点；字形取整后一致，但波浪线在个别行差 1px。
   4. 行内占位盒是断行机会（Chromium 的 padding 不是）。
   5. 链接卡片尺寸差约 1px。
-- 第 1 步剩余：网络图片、avif、块菜单/拖拽手柄等交互装饰、上述对照问题。
+  6. 个别分栏边线/文字在 .5 像素边界处与旧版差 1px（Chromium 全程用 LayoutUnit 定点运算，Taffy 为 f32）。
+- 第 1 步剩余：网络图片、avif、块菜单/拖拽手柄等交互装饰、滚动条交互、上述对照问题。
 - **100% 视觉和行为验收尚未完成**：目前仍为原生编辑内核开发界面，不能称为原版 UI 的完整还原，也不能以已接受的只读 demo 代替正式验收。下一阶段继续这些既有授权事项，无需重新批准重写。

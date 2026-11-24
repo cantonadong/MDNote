@@ -97,6 +97,13 @@ pub fn run(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         state
             .view
             .set_viewport(width, height, ui.window().scale_factor());
+        // `vh` base: the old WebView height. This harness has no title bar or panels, so the
+        // window height stands in unless overridden (MDNOTE_BLITZ_VH, logical px).
+        let vh = std::env::var("MDNOTE_BLITZ_VH")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| ui.window().size().to_logical(ui.window().scale_factor()).height);
+        state.view.set_css_viewport_height(vh);
         refresh(&ui, &mut state);
     });
 

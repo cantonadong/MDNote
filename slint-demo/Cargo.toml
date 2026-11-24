@@ -37,3 +37,4 @@ strip = true
 blitz-dom = { path = "vendor/blitz-dom" }
 blitz-paint = { path = "vendor/blitz-paint" }
 fontique = { path = "vendor/fontique" }
+stylo_taffy = { path = "vendor/stylo_taffy" }

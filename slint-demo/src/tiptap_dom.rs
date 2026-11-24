@@ -20,6 +20,13 @@ pub fn render(markup: &str) -> String {
     let fragment = Html::parse_fragment(markup);
     let mut out = String::with_capacity(markup.len() * 2);
     blocks(&mut out, fragment.root_element());
+    // Tiptap 3's StarterKit TrailingNode: a document whose last block is not a paragraph (or
+    // an empty one) gets an empty paragraph appended, which the old app shows and scrolls.
+    if !out.ends_with("</p>") {
+        out.push_str("<p>");
+        out.push_str(TRAILING_BREAK);
+        out.push_str("</p>");
+    }
     out
 }
 

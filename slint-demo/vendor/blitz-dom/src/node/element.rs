@@ -129,6 +129,15 @@ pub struct LayoutData {
     pub final_layout: Layout,
     pub scroll_offset: crate::Point<f64>,
     pub scrollable_overflow: KurboRect,
+    /// MDNote patch: which axes of an `overflow: auto` box show a classic scrollbar (and so
+    /// reserve its gutter), as `stylo_taffy::StyleFlags::SCROLLBAR_X | SCROLLBAR_Y` bits.
+    /// Updated after each layout pass by `BaseDocument::resolve_layout`.
+    pub scrollbars: stylo_taffy::StyleFlags,
+    /// MDNote patch: unrounded minus device-pixel-rounded content-box origin (CSS px). Boxes
+    /// paint snapped, but text is drawn at its subpixel position, as in Chromium.
+    pub subpixel_offset: (f32, f32),
+    /// MDNote patch: the same for the border-box origin.
+    pub subpixel_origin: (f32, f32),
     /// The writing mode this node's layout algorithm ran in (the root takes it from `<body>`),
     /// recorded by the layout pass for CSSOM geometry lookups.
     #[cfg(feature = "writing-mode")]
@@ -143,6 +152,9 @@ impl LayoutData {
             final_layout: Layout::new(),
             scroll_offset: crate::Point::ZERO,
             scrollable_overflow: KurboRect::ZERO,
+            scrollbars: stylo_taffy::StyleFlags::empty(),
+            subpixel_offset: (0.0, 0.0),
+            subpixel_origin: (0.0, 0.0),
             #[cfg(feature = "writing-mode")]
             writing_mode: stylo_taffy::WritingMode::empty(),
         }

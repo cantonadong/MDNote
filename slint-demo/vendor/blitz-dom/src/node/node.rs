@@ -1134,6 +1134,16 @@ impl Node {
             if let Some(inline_layout) = el.inline_layout_data.as_deref() {
                 flags |= inline_layout.span_cb_flags;
             }
+            // MDNote patch: classic scrollbar gutters found by the previous layout pass.
+            flags |= el.layout_data().scrollbars;
+            // MDNote patch: collapsed table cells (`border-collapse` is inherited from the
+            // table), whose borders the table lays out as gutters.
+            if styles.clone_display().inside() == style::values::specified::box_::DisplayInside::TableCell
+                && styles.clone_border_collapse()
+                    == style::computed_values::border_collapse::T::Collapse
+            {
+                flags |= stylo_taffy::StyleFlags::COLLAPSED_CELL;
+            }
         }
 
         #[cfg(feature = "writing-mode")]

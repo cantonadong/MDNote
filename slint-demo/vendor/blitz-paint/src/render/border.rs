@@ -556,8 +556,28 @@ impl ElementCx<'_, '_> {
         let top = rows.origin() as f64 - border_width.height;
         let bottom = (rows.origin() + rows.span()) as f64 + border_width.height;
 
+        // MDNote patch: snap each border segment to device pixels (the grid track positions
+        // are unrounded), keeping at least one pixel, as Chromium paints collapsed borders.
+        // Lines snap from the table's unrounded position, as Chromium snaps each one from
+        // LayoutUnit coordinates rather than from an already-snapped table origin.
+        let t = self.transform.translation();
+        let (ox, oy) = self.node.layout_data().subpixel_origin;
+        let snap = |v: f64, o: f64| (v * self.scale + o + 1e-3).round() - o;
         let mut fill = |x0: f64, y0: f64, x1: f64, y1: f64| {
-            let shape = Rect::new(x0, y0, x1, y1).scale_from_origin(self.scale);
+            if x1 <= x0 || y1 <= y0 {
+                return;
+            }
+            let (x0, x1) = (x0 + ox as f64, x1 + ox as f64);
+            let (y0, y1) = (y0 + oy as f64, y1 + oy as f64);
+            let (sx0, sy0) = (snap(x0, t.x), snap(y0, t.y));
+            let (mut sx1, mut sy1) = (snap(x1, t.x), snap(y1, t.y));
+            if sx1 <= sx0 {
+                sx1 = sx0 + 1.0;
+            }
+            if sy1 <= sy0 {
+                sy1 = sy0 + 1.0;
+            }
+            let shape = Rect::new(sx0, sy0, sx1, sy1);
             scene.fill(Fill::NonZero, self.transform, border_color, None, &shape);
         };
 

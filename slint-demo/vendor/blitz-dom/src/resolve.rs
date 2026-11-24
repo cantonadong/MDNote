@@ -431,6 +431,60 @@ impl BaseDocument {
     /// TODO: update taffy to use an associated type instead of slab key
     /// TODO: update taffy to support traited styles so we don't even need to rely on taffy for storage
     pub fn resolve_layout(&mut self) {
+        // MDNote patch: Chromium's classic scrollbars. An `overflow: auto` box only gets a
+        // scrollbar (and its layout gutter) once its content is found to overflow, which needs
+        // another layout pass; a gutter can in turn create overflow in the other axis.
+        for _ in 0..3 {
+            self.resolve_layout_once();
+            if !self.update_classic_scrollbars() {
+                break;
+            }
+        }
+    }
+
+    /// MDNote patch: recompute which `overflow: auto` axes overflow. Returns whether any changed
+    /// (their layout caches and their ancestors' are then cleared for another pass).
+    fn update_classic_scrollbars(&mut self) -> bool {
+        use style::properties::generated::longhands::scrollbar_width::computed_value::T as Sw;
+        use style::values::computed::Overflow;
+        use stylo_taffy::StyleFlags;
+        let mut changed = Vec::new();
+        for (id, node) in self.nodes.iter() {
+            let Some(el) = node.data.downcast_element() else { continue };
+            let Some(style) = node.primary_styles() else { continue };
+            let current = el.layout_data().scrollbars;
+            let mut wanted = StyleFlags::empty();
+            if style.clone_scrollbar_width() != Sw::None {
+                let layout = &el.layout_data().unrounded_layout;
+                if style.clone_overflow_x() == Overflow::Auto && layout.scroll_width() > 0.01 {
+                    wanted |= StyleFlags::SCROLLBAR_X;
+                }
+                if style.clone_overflow_y() == Overflow::Auto && layout.scroll_height() > 0.01 {
+                    wanted |= StyleFlags::SCROLLBAR_Y;
+                }
+            }
+            if wanted != current {
+                changed.push((id, wanted));
+            }
+        }
+        for &(id, wanted) in &changed {
+            self.nodes[id]
+                .data
+                .downcast_element_mut()
+                .unwrap()
+                .layout_data_mut()
+                .scrollbars = wanted;
+            let mut cur = Some(id);
+            while let Some(n) = cur {
+                let node = &mut self.nodes[n];
+                node.clear_layout_cache();
+                cur = node.layout_parent.get().or(node.parent);
+            }
+        }
+        !changed.is_empty()
+    }
+
+    fn resolve_layout_once(&mut self) {
         let size = self.stylist.device().au_viewport_size();
 
         let available_space = taffy::Size {
@@ -442,6 +496,8 @@ impl BaseDocument {
 
         // println!("\n\nRESOLVE LAYOUT\n===========\n");
 
+        let dpr = self.stylist.device().device_pixel_ratio().get();
+        stylo_taffy::set_device_pixel_ratio(dpr);
         let mut state = LayoutPassState::new(self);
         #[cfg(feature = "writing-mode")]
         let available_space = {
@@ -456,9 +512,74 @@ impl BaseDocument {
         #[cfg(feature = "writing-mode")]
         state.physicalise_and_round_layout(root_element_id);
         #[cfg(not(feature = "writing-mode"))]
-        taffy::round_layout(&mut state, root_element_id);
+        round_layout_to_device_pixels(&mut state, root_element_id, dpr);
 
         // println!("\n\n");
         // taffy::print_tree(self, root_node_id)
     }
+}
+
+/// MDNote patch: `taffy::round_layout`, but snapping to the device pixel grid (Chromium snaps
+/// boxes to device pixels at paint) instead of whole CSS px, and rounding absolute rather than
+/// parent-relative positions, so a 1-device-px border lands on exactly one pixel row at 150%.
+#[cfg(not(feature = "writing-mode"))]
+fn round_layout_to_device_pixels(tree: &mut LayoutPassState<'_>, root: taffy::NodeId, dpr: f32) {
+    use taffy::{RoundTree as _, TraversePartialTree as _};
+    fn inner(
+        tree: &mut LayoutPassState<'_>,
+        node: taffy::NodeId,
+        dpr: f32,
+        parent: (f32, f32),
+        rounded_parent: (f32, f32),
+    ) {
+        // Chromium positions are LayoutUnits (1/64 px, truncated), snapped half-up to device
+        // pixels: 464.333 is 464.328 there, so at 150% it snaps down to 696 rather than 697.
+        // The small epsilon keeps f32 error just below a 1/64 step from truncating a step.
+        let r = |v: f32| {
+            let layout_unit = (v * 64.0 + 1e-2).floor() / 64.0;
+            (layout_unit * dpr).round() / dpr
+        };
+        let u = tree.get_unrounded_layout(node);
+        let mut l = u;
+        let x = parent.0 + u.location.x;
+        let y = parent.1 + u.location.y;
+        let (rx, ry) = (r(x), r(y));
+        let (ex, ey) = (r(x + u.size.width), r(y + u.size.height));
+        l.location.x = rx - rounded_parent.0;
+        l.location.y = ry - rounded_parent.1;
+        l.size.width = ex - rx;
+        l.size.height = ey - ry;
+        l.scrollbar_size.width = r(u.scrollbar_size.width);
+        l.scrollbar_size.height = r(u.scrollbar_size.height);
+        l.border.left = r(x + u.border.left) - rx;
+        l.border.right = ex - r(x + u.size.width - u.border.right);
+        l.border.top = r(y + u.border.top) - ry;
+        l.border.bottom = ey - r(y + u.size.height - u.border.bottom);
+        l.padding.left = r(x + u.padding.left) - rx;
+        l.padding.right = ex - r(x + u.size.width - u.padding.right);
+        l.padding.top = r(y + u.padding.top) - ry;
+        l.padding.bottom = ey - r(y + u.size.height - u.padding.bottom);
+        let o = u.scrollable_overflow_rect;
+        l.scrollable_overflow_rect = taffy::Rect {
+            left: r(x + o.left) - rx,
+            right: r(x + o.right) - rx,
+            top: r(y + o.top) - ry,
+            bottom: r(y + o.bottom) - ry,
+        };
+        tree.set_final_layout(node, &l);
+        let subpixel = (
+            (x + u.border.left + u.padding.left) - (rx + l.border.left + l.padding.left),
+            (y + u.border.top + u.padding.top) - (ry + l.border.top + l.padding.top),
+        );
+        let dom_node = tree.node_from_id_mut(node);
+        if let Some(data) = dom_node.try_layout_data_mut() {
+            data.subpixel_offset = subpixel;
+            data.subpixel_origin = (x - rx, y - ry);
+        }
+        for index in 0..tree.child_count(node) {
+            let child = tree.get_child_id(node, index);
+            inner(tree, child, dpr, (x, y), (rx, ry));
+        }
+    }
+    inner(tree, root, dpr, (0.0, 0.0), (0.0, 0.0));
 }
