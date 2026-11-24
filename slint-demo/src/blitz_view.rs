@@ -5,6 +5,7 @@
 
 use anyrender::ImageRenderer;
 use anyrender_vello_cpu::VelloCpuImageRenderer;
+pub use blitz_paint::ScrollbarPart;
 use crate::image_net::{ImageLoader, RedrawShell};
 use blitz_dom::{DocumentConfig, LocalName, NodeId, Point, QualName, ns};
 use blitz_html::HtmlDocument;
@@ -56,6 +57,8 @@ pub struct BlitzView {
     scale: f32,
     /// Whether the pane shows its vertical scrollbar (content taller than the pane).
     bar: bool,
+    /// The scrollbar part under the pointer (painted in the hover colour).
+    bar_hover: Option<ScrollbarPart>,
     scroll_y: f32,
     started: Instant,
 }
@@ -93,6 +96,7 @@ impl BlitzView {
             height: 0.,
             scale: 1.,
             bar: false,
+            bar_hover: None,
             // Debug aid for checking later sections without driving the mouse wheel.
             scroll_y: std::env::var("MDNOTE_BLITZ_SCROLL")
                 .ok()
@@ -210,6 +214,62 @@ impl BlitzView {
         self.scroll_y
     }
 
+    /// Chromium's line step for scrollbar arrows (`kPixelsPerLineStep`), CSS px.
+    pub const LINE_STEP: f32 = 40.;
+
+    /// Chromium's page step for track clicks: 87.5% of the scrollport.
+    pub fn page_step(&self) -> f32 {
+        (self.height * 0.875).max(1.)
+    }
+
+    /// The vertical bar's along-axis geometry in device px (spans the whole pane height).
+    fn bar_geometry(&self) -> Option<(blitz_paint::AxisGeometry, f64)> {
+        if !self.bar {
+            return None;
+        }
+        let (_, h) = self.physical();
+        let g = blitz_paint::axis_geometry(
+            self.scale as f64,
+            0.,
+            h as f64,
+            self.height as f64,
+            (self.content_height() - self.height).max(0.) as f64,
+            self.scroll_y as f64,
+        );
+        Some((g, h as f64))
+    }
+
+    /// The scrollbar part at view coordinates (logical px), if the pointer is over the bar.
+    pub fn scrollbar_part(&self, x: f32, y: f32) -> Option<ScrollbarPart> {
+        let (g, h) = self.bar_geometry()?;
+        let (doc_w, _) = self.doc_physical();
+        let (w, _) = self.physical();
+        let px = (x * self.scale) as f64;
+        if px < doc_w as f64 || px >= w as f64 {
+            return None;
+        }
+        g.part_at(0., h, (y * self.scale) as f64)
+    }
+
+    /// Sets the hovered part; returns whether it changed (needs a repaint).
+    pub fn set_scrollbar_hover(&mut self, part: Option<ScrollbarPart>) -> bool {
+        std::mem::replace(&mut self.bar_hover, part) != part
+    }
+
+    /// Thumb drag: the scroll offset for a pointer moved `dy` logical px since the drag began
+    /// at offset `start` (content moves by the thumb's travel ratio, as in Chromium).
+    pub fn drag_thumb(&mut self, start: f32, dy: f32) {
+        let Some((g, _)) = self.bar_geometry() else { return };
+        let Some((_, len)) = g.thumb else { return };
+        let travel = g.track_len - len;
+        if travel <= 0. {
+            return;
+        }
+        let extent = (self.content_height() - self.height).max(0.) as f64;
+        let target = start as f64 + (dy * self.scale) as f64 * extent / travel;
+        self.scroll_by(target as f32 - self.scroll_y);
+    }
+
     pub fn scroll_by(&mut self, delta: f32) {
         let max = (self.content_height() - self.height).max(0.);
         self.scroll_y = (self.scroll_y + delta).clamp(0., max);
@@ -312,6 +372,7 @@ impl BlitzView {
                 self.scroll_y as f64,
             )
         });
+        let hover = self.bar_hover;
         let renderer = match &mut self.renderer {
             Some((renderer, rw, rh)) if (*rw, *rh) == (w, h) => renderer,
             slot => &mut slot.insert((VelloCpuImageRenderer::new(w, h), w, h)).0,
@@ -321,7 +382,9 @@ impl BlitzView {
             |scene| {
                 blitz_paint::paint_scene(scene, doc, scale, doc_w, h, 0, 0);
                 if let Some((rect, visible, extent, offset)) = bar {
-                    blitz_paint::paint_vertical_scrollbar(scene, scale, rect, visible, extent, offset);
+                    blitz_paint::paint_vertical_scrollbar(
+                        scene, scale, rect, visible, extent, offset, hover,
+                    );
                 }
             },
             &mut self.buffer,

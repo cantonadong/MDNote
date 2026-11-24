@@ -10,7 +10,9 @@
 //! - arrows are the Segoe Fluent Icons caret glyphs (U+EDD9..U+EDDC) at font size
 //!   `ceil(thickness * 9 / 15)`, centred in the button and pushed `round(thickness / 15)`
 //!   towards the outer end; x is subpixel, the baseline is rounded to a whole pixel (Skia);
-//! - colours: thumb and arrows `#8B8B8B` on a `#FCFCFC` track, or the `scrollbar-color` pair.
+//! - colours: thumb and arrows `#8B8B8B` on a `#FCFCFC` track, or the `scrollbar-color` pair;
+//!   the hovered part alone (one arrow, or the thumb) turns `#636363`; pressing or dragging
+//!   shows the normal colour (measured in WebView2).
 
 use std::sync::OnceLock;
 
@@ -26,6 +28,42 @@ const ARROW_RATIO: f64 = 9.0 / 15.0;
 
 pub(crate) const DEFAULT_THUMB: Color = Color::from_rgb8(0x8b, 0x8b, 0x8b);
 pub(crate) const DEFAULT_TRACK: Color = Color::from_rgb8(0xfc, 0xfc, 0xfc);
+pub(crate) const DEFAULT_HOVER: Color = Color::from_rgb8(0x63, 0x63, 0x63);
+
+/// A hit-testable part of a scrollbar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollbarPart {
+    /// Up / left arrow button.
+    BackButton,
+    /// Down / right arrow button.
+    ForwardButton,
+    /// Track before the thumb.
+    BackTrack,
+    /// Track after the thumb.
+    ForwardTrack,
+    Thumb,
+}
+
+impl AxisGeometry {
+    /// The part at `along` (device px on the bar's axis), if inside `start..end`.
+    pub fn part_at(&self, start: f64, end: f64, along: f64) -> Option<ScrollbarPart> {
+        if along < start || along >= end {
+            return None;
+        }
+        if along < self.track_start {
+            return Some(ScrollbarPart::BackButton);
+        }
+        if along >= self.track_start + self.track_len {
+            return Some(ScrollbarPart::ForwardButton);
+        }
+        match self.thumb {
+            Some((pos, _)) if along < pos => Some(ScrollbarPart::BackTrack),
+            Some((pos, len)) if along < pos + len => Some(ScrollbarPart::Thumb),
+            Some(_) => Some(ScrollbarPart::ForwardTrack),
+            None => Some(ScrollbarPart::ForwardTrack),
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Arrow {
@@ -151,15 +189,83 @@ pub fn paint_vertical_scrollbar(
     visible: f64,
     extent: f64,
     offset: f64,
+    hovered: Option<ScrollbarPart>,
 ) {
     let rect = Rect::new(rect.0, rect.1, rect.2, rect.3);
     let bar = Bar { vertical: true, rect, visible, extent, offset };
-    draw_bar(scene, Affine::IDENTITY, scale, &bar, DEFAULT_THUMB, DEFAULT_TRACK);
+    let colors = PartColors::new(DEFAULT_THUMB, DEFAULT_TRACK, Some(DEFAULT_HOVER), hovered);
+    draw_bar(scene, Affine::IDENTITY, scale, &bar, colors);
+}
+
+/// Per-part colours for one paint.
+#[derive(Clone, Copy)]
+pub(crate) struct PartColors {
+    pub track: Color,
+    pub back: Color,
+    pub forward: Color,
+    pub thumb: Color,
+}
+
+impl PartColors {
+    pub(crate) fn new(
+        thumb: Color,
+        track: Color,
+        hover: Option<Color>,
+        hovered: Option<ScrollbarPart>,
+    ) -> Self {
+        let pick = |part| match (hover, hovered) {
+            (Some(h), Some(p)) if p == part => h,
+            _ => thumb,
+        };
+        Self {
+            track,
+            back: pick(ScrollbarPart::BackButton),
+            forward: pick(ScrollbarPart::ForwardButton),
+            thumb: pick(ScrollbarPart::Thumb),
+        }
+    }
 }
 
 /// Device-pixel thickness of a classic scrollbar at `scale`.
 pub fn scrollbar_thickness_px(scale: f64) -> u32 {
     thickness_px(scale) as u32
+}
+
+/// Along-axis layout of a scrollbar in device pixels, shared by painting and hit testing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AxisGeometry {
+    /// Length of each arrow button (0 when the bar is too short for buttons).
+    pub button: f64,
+    pub track_start: f64,
+    pub track_len: f64,
+    /// Thumb start and length, if there is anything to scroll.
+    pub thumb: Option<(f64, f64)>,
+}
+
+/// Geometry of a bar spanning `start..end` (device px) for a scrollport of `visible` CSS px
+/// with `extent` CSS px of overflow scrolled by `offset`.
+pub fn axis_geometry(
+    scale: f64,
+    start: f64,
+    end: f64,
+    visible: f64,
+    extent: f64,
+    offset: f64,
+) -> AxisGeometry {
+    let mut button = (BUTTON_LENGTH * scale).round();
+    if end - start < 2.0 * button {
+        button = 0.0;
+    }
+    let track_start = start + button;
+    let track_len = end - start - 2.0 * button;
+    let total = visible + extent;
+    let thumb = (extent > 0.0 && total > 0.0 && track_len > 0.0).then(|| {
+        let min_len = (MIN_THUMB_LENGTH * scale).round().min(track_len);
+        let len = (track_len * visible / total).round().max(min_len);
+        let progress = (offset / extent).clamp(0.0, 1.0);
+        (track_start + ((track_len - len) * progress).round(), len)
+    });
+    AxisGeometry { button, track_start, track_len, thumb }
 }
 
 /// Paints `bar` with `transform` mapping absolute device pixels to the scene.
@@ -168,12 +274,11 @@ pub(crate) fn draw_bar(
     transform: Affine,
     scale: f64,
     bar: &Bar,
-    thumb: Color,
-    track: Color,
+    colors: PartColors,
 ) {
     let r = bar.rect;
-    if track.components[3] > 0.0 {
-        scene.fill(Fill::NonZero, transform, track, None, &r);
+    if colors.track.components[3] > 0.0 {
+        scene.fill(Fill::NonZero, transform, colors.track, None, &r);
     }
     let (start, end, cross0, cross1) = if bar.vertical {
         (r.y0, r.y1, r.x0, r.x1)
@@ -181,10 +286,8 @@ pub(crate) fn draw_bar(
         (r.x0, r.x1, r.y0, r.y1)
     };
     let thick = cross1 - cross0;
-    let mut button = (BUTTON_LENGTH * scale).round();
-    if end - start < 2.0 * button {
-        button = 0.0;
-    }
+    let g = axis_geometry(scale, start, end, bar.visible, bar.extent, bar.offset);
+    let button = g.button;
 
     if button > 0.0 {
         let side = (thick * ARROW_RATIO).ceil();
@@ -193,23 +296,16 @@ pub(crate) fn draw_bar(
         let along_b = end - button + (button - side) / 2.0 + shift;
         let across = cross0 + (thick - side) / 2.0;
         let (a, b) = if bar.vertical { (Arrow::Up, Arrow::Down) } else { (Arrow::Left, Arrow::Right) };
-        for (arrow, along) in [(a, along_a), (b, along_b)] {
+        for (arrow, along, color) in [(a, along_a, colors.back), (b, along_b, colors.forward)] {
             let (x, y) = if bar.vertical { (across, along) } else { (along, across) };
-            draw_arrow(scene, transform, arrow, x, y, side, thumb);
+            draw_arrow(scene, transform, arrow, x, y, side, color);
         }
     }
 
     // Thumb.
-    let track_start = start + button;
-    let track_len = end - start - 2.0 * button;
-    let total = bar.visible + bar.extent;
-    if bar.extent <= 0.0 || total <= 0.0 || track_len <= 0.0 {
+    let Some((pos, len)) = g.thumb else {
         return;
-    }
-    let min_len = (MIN_THUMB_LENGTH * scale).round().min(track_len);
-    let len = (track_len * bar.visible / total).round().max(min_len);
-    let progress = (bar.offset / bar.extent).clamp(0.0, 1.0);
-    let pos = track_start + ((track_len - len) * progress).round();
+    };
     let inset = ((thick - THUMB_THICKNESS * scale) / 2.0).round();
     let (t0, t1) = (cross0 + inset, cross1 - inset);
     let rect = if bar.vertical {
@@ -218,7 +314,7 @@ pub(crate) fn draw_bar(
         Rect::new(pos, t0, pos + len, t1)
     };
     let radius = (t1 - t0) / 2.0;
-    scene.fill(Fill::NonZero, transform, thumb, None, &RoundedRect::from_rect(rect, radius));
+    scene.fill(Fill::NonZero, transform, colors.thumb, None, &RoundedRect::from_rect(rect, radius));
 }
 
 /// The caret glyph with its em box at (`x`, `y`) .. +`side`.
