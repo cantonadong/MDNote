@@ -1,5 +1,6 @@
 import { Extension } from "@tiptap/core";
 import { Plugin, PluginKey } from "@tiptap/pm/state";
+import { canSplit } from "@tiptap/pm/transform";
 import { slashMenuState } from "../slashMenu.svelte";
 
 // Registered *before* StarterKit in Editor.svelte's extensions list so this
@@ -76,6 +77,20 @@ export const SlashTrigger = Extension.create({
               if (event.key === "Escape") {
                 slashMenuState.close();
                 return true;
+              }
+            }
+
+            if (event.key === "Enter" && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
+              const { selection, schema, doc, tr } = view.state;
+              const { $from } = selection;
+              if (selection.empty && $from.parent.type === schema.nodes.heading &&
+                  $from.parentOffset > 0 && $from.parentOffset < $from.parent.content.size) {
+                const types = [{ type: schema.nodes.paragraph }];
+                if (canSplit(doc, $from.pos, 1, types)) {
+                  const marks = view.state.storedMarks ?? $from.marks();
+                  view.dispatch(tr.split($from.pos, 1, types).ensureMarks(marks).scrollIntoView());
+                  return true;
+                }
               }
             }
 

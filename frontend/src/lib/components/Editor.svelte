@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy } from "svelte";
   import { Editor } from "@tiptap/core";
+  import { EventsEmit, EventsOn } from "$lib/wailsjs/wailsjs/runtime/runtime";
   import { clipboardText } from "$lib/editor/clipboardText";
   import { NodeSelection, TextSelection } from "@tiptap/pm/state";
   import { CellSelection, TableMap, deleteCellSelection } from "@tiptap/pm/tables";
@@ -2105,7 +2106,7 @@
     if (onImageResizePointerDown(e)) return;
     const target = e.target as HTMLElement | null;
     const figure = target?.closest?.('figure[data-type="mdnote-image"]');
-    if (e.button === 0 && figure && editor) {
+    if (e.button === 0 && figure && !figure.closest("td, th") && editor) {
       const pos = editor.view.posAtDOM(figure, 0);
       if (editor.state.doc.nodeAt(pos)?.type.name === "mdImage") {
         e.preventDefault();
@@ -2785,34 +2786,8 @@
       .replace(/\r?\n|\t/g, " ")
       .trim();
     const text = rows.map((row) => row.cells.map(cleanText).join("\t")).join("\r\n");
-    const table = document.createElement("table");
-    const tbody = document.createElement("tbody");
-    for (const row of rows) {
-      const tr = document.createElement("tr");
-      for (const cell of row.cells) {
-        const cleanCell = document.createElement(cell.tagName.toLowerCase());
-        for (const attr of ["rowspan", "colspan"]) {
-          const value = cell.getAttribute(attr);
-          if (value) cleanCell.setAttribute(attr, value);
-        }
-        cleanCell.textContent = cleanText(cell);
-        tr.append(cleanCell);
-      }
-      tbody.append(tr);
-    }
-    table.append(tbody);
-    return { text, html: excelClipboardHTML(table) };
-  }
-
-  // Spreadsheet-aware editors distinguish an Excel range from an ordinary
-  // web table using these Office markers. Without them ChatGPT renders the
-  // HTML table directly and squeezes every column to the composer width;
-  // with them it follows its spreadsheet/TSV paste path, like real Excel.
-  function excelClipboardHTML(table: HTMLTableElement): string {
-    table.setAttribute("border", "0");
-    table.setAttribute("cellpadding", "0");
-    table.setAttribute("cellspacing", "0");
-    return `<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel" xmlns="http://www.w3.org/TR/REC-html40"><head><meta charset="utf-8"><meta name="ProgId" content="Excel.Sheet"><style>td,th{white-space:nowrap}</style></head><body><!--StartFragment-->${table.outerHTML}<!--EndFragment--></body></html>`;
+    const { dom } = editor.view.serializeForClipboard(editor.state.selection.content());
+    return { text, html: dom.innerHTML };
   }
 
   function wholeTableClipboard(): { text: string; html: string } | null {
@@ -2840,27 +2815,21 @@
         .map((cell) => (cell.innerText || cell.textContent || "").replace(/\r?\n|\t/g, " ").trim())
         .join("\t"))
       .join("\r\n");
-    // Keep the HTML deliberately as flat as Excel's clipboard table. Rich
-    // editors such as ChatGPT prefer text/html over text/plain; leaving
-    // ProseMirror's <p> wrappers inside cells makes those editors interpret
-    // every cell as an unrelated paragraph instead of a table row.
-    const cleanTable = document.createElement("table");
-    const tbody = document.createElement("tbody");
-    for (const sourceRow of Array.from(sourceTable.rows)) {
-      const tr = document.createElement("tr");
-      for (const sourceCell of Array.from(sourceRow.cells)) {
-        const cell = document.createElement(sourceCell.tagName.toLowerCase());
-        for (const attr of ["rowspan", "colspan"]) {
-          const value = sourceCell.getAttribute(attr);
-          if (value) cell.setAttribute(attr, value);
+    const { dom } = editor.view.serializeForClipboard(editor.state.selection.content());
+    return { text, html: dom.innerHTML };
+  }
+
+  function selectionClipboardSlice() {
+    const { doc, selection } = editor!.state;
+    const { $from: start, $to: end } = selection;
+    if (!(start.parent.isTextblock && start.sameParent(end))) {
+      for (let depth = start.sharedDepth(end.pos); depth > 0; depth--) {
+        if (["orderedList", "bulletList", "taskList"].includes(start.node(depth).type.name)) {
+          return doc.slice(selection.from, selection.to, true);
         }
-        cell.textContent = (sourceCell.innerText || sourceCell.textContent || "").replace(/\r?\n|\t/g, " ").trim();
-        tr.append(cell);
       }
-      tbody.append(tr);
     }
-    cleanTable.append(tbody);
-    return { text, html: excelClipboardHTML(cleanTable) };
+    return selection.content();
   }
 
   function onEditorCopy(event: ClipboardEvent) {
@@ -2882,13 +2851,16 @@
       // squeeze the table into their composer. Expose TSV to other apps, while
       // retaining rich table data in an MDNote-only clipboard flavor.
       event.clipboardData.setData("application/x-mdnote-table", data.html);
+      if (data.html.includes('data-type="mdnote-image"')) {
+        event.clipboardData.setData("text/html", data.html);
+      }
     } else {
       // Chromium's default copy can silently leave the system clipboard
       // unchanged for a ProseMirror selection created immediately before
       // execCommand (notably whole blocks and margin-drag multi-selections).
       // Serialize and populate both representations synchronously while the
       // trusted copy event is active instead of relying on that default path.
-      const serialized = editor.view.serializeForClipboard(blockSlice ?? editor.state.selection.content());
+      const serialized = editor.view.serializeForClipboard(blockSlice ?? selectionClipboardSlice());
       event.clipboardData.setData("text/plain", serialized.text);
       event.clipboardData.setData("text/html", serialized.dom.innerHTML);
     }
@@ -4094,7 +4066,7 @@
       : null;
     const tableData = blockSlice ? null : selectedTableClipboard() ?? wholeTableClipboard();
     const expectedText = tableData?.text
-      ?? editor.view.serializeForClipboard(blockSlice ?? editor.state.selection.content()).text;
+      ?? editor.view.serializeForClipboard(blockSlice ?? selectionClipboardSlice()).text;
     const copied = document.execCommand("copy");
 
     // WebView2 can report success from execCommand even though the system
@@ -4102,7 +4074,7 @@
     // clipboard bridge as a dependable plain-text fallback. When the native
     // copy did work, its rich HTML representation is left intact.
     try {
-      if ((await ClipboardGetText()) === expectedText) return true;
+      if ((await ClipboardGetText()).replace(/\r\n/g, "\n") === expectedText.replace(/\r\n/g, "\n")) return true;
       return await ClipboardSetText(expectedText);
     } catch {
       try {
@@ -4367,6 +4339,36 @@
     editorBridge.canRedo = editor.can().redo();
   }
 
+  function lookupTextAtPoint(x: number, y: number) {
+    const view = editor?.view;
+    const hit = document.elementFromPoint(x, y);
+    if (!view || !hit || !view.dom.contains(hit)) return {};
+    const caret = document.caretRangeFromPoint(x, y);
+    if (!caret || caret.startContainer.nodeType !== Node.TEXT_NODE ||
+        !view.dom.contains(caret.startContainer)) return {};
+    const position = view.posAtDOM(caret.startContainer, caret.startOffset);
+    const at = view.state.doc.resolve(position);
+    if (!at.parent.isTextblock) return {};
+    const text = at.parent.textBetween(0, at.parent.content.size, "\n", "\ufffc");
+    for (const match of text.matchAll(/[A-Za-z]+(?:['’\-][A-Za-z]+)*/g)) {
+      const start = match.index!;
+      const end = start + match[0].length;
+      if (at.parentOffset < start || at.parentOffset > end) continue;
+      const from = view.domAtPos(at.start() + start);
+      const to = view.domAtPos(at.start() + end);
+      const range = document.createRange();
+      range.setStart(from.node, from.offset);
+      range.setEnd(to.node, to.offset);
+      if (![...range.getClientRects()].some(rect =>
+        x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom
+      )) continue;
+      const sentence = Array.from(new Intl.Segmenter("en", { granularity: "sentence" }).segment(text))
+        .find(part => start >= part.index && start < part.index + part.segment.length);
+      return { text: match[0], context: (sentence?.segment ?? text).trim().slice(0, 1200) };
+    }
+    return {};
+  }
+
   onMount(() => {
     slashMenuState.onSelect = () => {
       const item = slashItems[slashMenuState.highlight];
@@ -4376,9 +4378,8 @@
     editor = new Editor({
       element,
       editorProps: {
-        // Separate actual text blocks, not every enclosing list/item node.
-        // Serialize the supplied slice so block-menu ranges are also respected.
-        clipboardTextSerializer: (slice) => clipboardText(slice.content),
+        clipboardTextSerializer: (slice, view) => clipboardText(slice,
+          view.state.doc.resolve(multiSelectRange?.from ?? view.state.selection.from)),
       },
       extensions: [
         SlashTrigger,
@@ -4497,6 +4498,25 @@
     scrollEl?.addEventListener("scroll", onEditorScroll, { passive: true });
     window.addEventListener("resize", queueTableWrapperSync);
     window.addEventListener("mousemove", onWindowTableSelectionMouseMove, true);
+    const editorDom = editor.view.dom;
+    let pointer: { x: number; y: number } | undefined;
+    const rememberPointer = (event: PointerEvent) => {
+      pointer = { x: event.clientX, y: event.clientY };
+    };
+    const clearPointer = () => { pointer = undefined; };
+    editorDom.addEventListener("pointermove", rememberPointer);
+    editorDom.addEventListener("pointerdown", rememberPointer);
+    editorDom.addEventListener("pointerleave", clearPointer);
+    const off = EventsOn("touchdict:position", (id: string) => {
+      const selection = pointer ? lookupTextAtPoint(pointer.x, pointer.y) : {};
+      EventsEmit("touchdict:selection", id, JSON.stringify(selection));
+    });
+    return () => {
+      off();
+      editorDom.removeEventListener("pointermove", rememberPointer);
+      editorDom.removeEventListener("pointerdown", rememberPointer);
+      editorDom.removeEventListener("pointerleave", clearPointer);
+    };
   });
 
   onDestroy(() => {
@@ -6126,7 +6146,8 @@
   /* Set only after a click actually fails to find the target (see
      linkKey/invalidLinksKey in links.ts) — never assumed just because a
      path looks suspicious, and cleared again the moment a click succeeds. */
-  .editor-content-col :global(.tiptap a.link-chip-invalid) {
+  .editor-content-col :global(.tiptap a.link-chip-invalid),
+  .editor-content-col :global(.tiptap .link-path-invalid) {
     background: rgba(224, 62, 62, 0.12);
     border-color: rgba(224, 62, 62, 0.35);
   }

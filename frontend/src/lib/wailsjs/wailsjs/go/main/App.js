@@ -18,6 +18,10 @@ export function Basename(arg1) {
   return window['go']['main']['App']['Basename'](arg1);
 }
 
+export function CancelClose() {
+  return window['go']['main']['App']['CancelClose']();
+}
+
 export function CleanupUnusedImages(arg1) {
   return window['go']['main']['App']['CleanupUnusedImages'](arg1);
 }
@@ -98,12 +102,20 @@ export function OpenWithDefaultApp(arg1) {
   return window['go']['main']['App']['OpenWithDefaultApp'](arg1);
 }
 
+export function QuitAfterSave() {
+  return window['go']['main']['App']['QuitAfterSave']();
+}
+
 export function ReadFile(arg1) {
   return window['go']['main']['App']['ReadFile'](arg1);
 }
 
 export function RenameEntry(arg1, arg2) {
   return window['go']['main']['App']['RenameEntry'](arg1, arg2);
+}
+
+export function ResolveFileLink(arg1, arg2) {
+  return window['go']['main']['App']['ResolveFileLink'](arg1, arg2);
 }
 
 export function ResolveLinkID(arg1) {

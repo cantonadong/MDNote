@@ -269,12 +269,30 @@ function cellPointerSelectionPlugin(): Plugin {
       // for every cell mousedown, even though its mousedown callback returns
       // no handled flag, so plugin-prop ordering alone cannot prevent it.
       const captureMouseDown = (event: MouseEvent) => {
+        if (event.button === 0 && (event.target as HTMLElement)?.closest?.("td .mdnote-image, th .mdnote-image")) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          return;
+        }
         if (startMouseGesture(view, event)) event.stopImmediatePropagation();
       };
+      const selectCellText = (event: MouseEvent) => {
+        if ((event.target as HTMLElement)?.closest?.(".mdnote-image, a")) return;
+        const target = cellAtPoint(view, event.clientX, event.clientY);
+        if (!target) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        const range = CellSelection.create(view.state.doc, target.pos);
+        const selection = TextSelection.between(range.$from, range.$to, 1);
+        const insideCell = !selection.empty && selection.from >= range.from && selection.to <= range.to;
+        view.dispatch(view.state.tr.setSelection(insideCell ? selection : range));
+      };
       view.dom.addEventListener("mousedown", captureMouseDown, true);
+      view.dom.addEventListener("dblclick", selectCellText, true);
       return {
         destroy() {
           view.dom.removeEventListener("mousedown", captureMouseDown, true);
+          view.dom.removeEventListener("dblclick", selectCellText, true);
           gesture = null;
           textGesture = null;
           ownerView?.dom.classList.remove("cell-selection-dragging");

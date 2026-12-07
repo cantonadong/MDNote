@@ -10,6 +10,8 @@ export function ApplyUpdate():Promise<void>;
 
 export function Basename(arg1:string):Promise<string>;
 
+export function CancelClose():Promise<void>;
+
 export function CleanupUnusedImages(arg1:Array<string>):Promise<void>;
 
 export function CreateEntry(arg1:string,arg2:string,arg3:boolean):Promise<main.FileEntry>;
@@ -50,9 +52,13 @@ export function OpenURL(arg1:string):Promise<void>;
 
 export function OpenWithDefaultApp(arg1:string):Promise<void>;
 
+export function QuitAfterSave():Promise<void>;
+
 export function ReadFile(arg1:string):Promise<string>;
 
 export function RenameEntry(arg1:string,arg2:string):Promise<string>;
+
+export function ResolveFileLink(arg1:string,arg2:string):Promise<string>;
 
 export function ResolveLinkID(arg1:string):Promise<string>;
 

@@ -129,6 +129,12 @@ func walkRemote(client *gowebdav.Client, root string) (map[string]time.Time, err
 	var walk func(p string) error
 	walk = func(p string) error {
 		entries, err := client.ReadDir(p)
+		if p == root && gowebdav.IsErrNotFound(err) {
+			if err := client.MkdirAll(root, 0o755); err != nil {
+				return err
+			}
+			entries, err = client.ReadDir(p)
+		}
 		if err != nil {
 			return err
 		}
@@ -169,30 +175,34 @@ func removeRemoteChecked(client *gowebdav.Client, remotePath string, expected []
 	if !bytes.Equal(data, expected) {
 		return fmt.Errorf("cloud file changed during sync; deletion skipped")
 	}
+	relPath := strings.TrimPrefix(remotePath, remoteSyncRoot+"/")
+	if err := saveHistory(relPath, expected, "cloud-before-delete"); err != nil {
+		return fmt.Errorf("keep local history copy: %w", err)
+	}
 	client.SetInterceptor(func(method string, req *http.Request) {
 		if method == "DELETE" {
 			req.Header.Set("If-Match", f.ETag())
 		}
 	})
 	defer client.SetInterceptor(nil)
-	return client.Remove(remotePath)
+	if err := client.Remove(remotePath); err != nil {
+		return err
+	}
+	logSync("delete-cloud", relPath, expected, nil, "")
+	return nil
 }
 
-func uploadFileChecked(client *gowebdav.Client, localPath, remotePath string, manifest syncManifest, relPath string, expected []byte) error {
+func uploadFileChecked(client *gowebdav.Client, remotePath string, manifest syncManifest, relPath string, data, expected []byte) error {
 	etag := ""
 	if expected == nil {
 		remoteData, readErr := client.Read(remotePath)
 		if readErr == nil {
-			localData, err := os.ReadFile(localPath)
-			if err != nil {
-				return err
-			}
-			if bytes.Equal(localData, remoteData) {
+			if bytes.Equal(data, remoteData) {
 				info, err := client.Stat(remotePath)
 				if err != nil {
 					return err
 				}
-				manifest[relPath] = ManifestEntry{SyncedModTime: info.ModTime().UTC().Format(time.RFC3339), SyncedHash: contentHash(localData)}
+				manifest[relPath] = ManifestEntry{SyncedModTime: info.ModTime().UTC().Format(time.RFC3339), SyncedHash: contentHash(data)}
 				return nil
 			}
 		}
@@ -215,6 +225,10 @@ func uploadFileChecked(client *gowebdav.Client, localPath, remotePath string, ma
 		if etag == "" || strings.HasPrefix(etag, "W/") {
 			return fmt.Errorf("cloud server did not provide a strong ETag; upload skipped to protect cloud content")
 		}
+		// The cloud version is about to be replaced: keep it on this machine.
+		if err := saveHistory(relPath, expected, "cloud-before-upload"); err != nil {
+			return fmt.Errorf("keep local history copy: %w", err)
+		}
 	}
 	client.SetInterceptor(func(method string, req *http.Request) {
 		if method == "PUT" {
@@ -226,15 +240,7 @@ func uploadFileChecked(client *gowebdav.Client, localPath, remotePath string, ma
 		}
 	})
 	defer client.SetInterceptor(nil)
-	return uploadFile(client, localPath, remotePath, manifest, relPath)
-}
-
-func uploadFile(client *gowebdav.Client, localPath, remotePath string, manifest syncManifest, relPath string) error {
-	data, err := os.ReadFile(localPath)
-	if err != nil {
-		return err
-	}
-	if dir := path.Dir(remotePath); dir != "." && dir != "/" {
+	if dir := path.Dir(remotePath); dir != remoteSyncRoot && dir != "." && dir != "/" {
 		if err := client.MkdirAll(dir, 0o755); err != nil {
 			return err
 		}
@@ -249,17 +255,43 @@ func uploadFile(client *gowebdav.Client, localPath, remotePath string, manifest 
 		return err
 	}
 	mt := info.ModTime().UTC()
-	if err := os.Chtimes(localPath, mt, mt); err != nil {
-		return err
-	}
 	manifest[relPath] = ManifestEntry{SyncedModTime: mt.Format(time.RFC3339), SyncedHash: contentHash(data)}
+	logSync("upload", relPath, expected, data, "")
 	return nil
 }
 
-func downloadFile(client *gowebdav.Client, localPath, remotePath string, remoteMod time.Time, manifest syncManifest, relPath string) error {
-	data, err := client.Read(remotePath)
-	if err != nil {
+// Hold the editor's file lock only while checking and applying local changes.
+func checkLocalSyncVersion(localPath string, expected []byte) error {
+	data, err := os.ReadFile(localPath)
+	if os.IsNotExist(err) && expected == nil {
+		return nil
+	}
+	if err != nil && !os.IsNotExist(err) {
 		return err
+	}
+	if err != nil || expected == nil || !bytes.Equal(data, expected) {
+		return fmt.Errorf("local file changed during sync; retry sync")
+	}
+	return nil
+}
+
+func readLocalSyncFile(localPath string) ([]byte, error) {
+	noteFilesMu.Lock()
+	defer noteFilesMu.Unlock()
+	return os.ReadFile(localPath)
+}
+
+func downloadFile(localPath string, data, expected []byte, remoteMod time.Time, manifest syncManifest, relPath string) error {
+	noteFilesMu.Lock()
+	defer noteFilesMu.Unlock()
+	if err := checkLocalSyncVersion(localPath, expected); err != nil {
+		return err
+	}
+	// The local version is about to be replaced: keep it on this machine.
+	if expected != nil && !bytes.Equal(expected, data) {
+		if err := saveHistory(relPath, expected, "local-before-download"); err != nil {
+			return fmt.Errorf("keep local history copy: %w", err)
+		}
 	}
 	if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
 		return err
@@ -271,6 +303,7 @@ func downloadFile(client *gowebdav.Client, localPath, remotePath string, remoteM
 		return err
 	}
 	manifest[relPath] = ManifestEntry{SyncedModTime: remoteMod.Format(time.RFC3339), SyncedHash: contentHash(data)}
+	logSync("download", relPath, expected, data, "")
 	return nil
 }
 
@@ -298,8 +331,6 @@ type SyncResult struct {
 //   - Present on neither side, but still in the manifest → stale entry,
 //     drop it.
 func performSync(s Settings) SyncResult {
-	noteFilesMu.Lock()
-	defer noteFilesMu.Unlock()
 	root := effectiveRoot(s)
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		return SyncResult{Success: false, Message: err.Error()}
@@ -307,9 +338,6 @@ func performSync(s Settings) SyncResult {
 
 	client := gowebdav.NewClient(s.SyncURL, s.SyncUsername, s.SyncPassword)
 	client.SetTimeout(30 * time.Second)
-	if err := client.MkdirAll(remoteSyncRoot, 0o755); err != nil {
-		return SyncResult{Success: false, Message: fmt.Sprintf(localized("无法访问云端目录：%v", "Cannot access cloud folder: %v"), err)}
-	}
 
 	manifest, err := loadManifest()
 	if err != nil {
@@ -340,28 +368,25 @@ func performSync(s Settings) SyncResult {
 	synced := 0
 
 	for relPath := range paths {
-		localMod, hasLocal := localFiles[relPath]
+		_, hasLocal := localFiles[relPath]
 		remoteMod, hasRemote := remoteFiles[relPath]
 		manifestEntry, hasManifest := manifest[relPath]
-		var manifestMod time.Time
-		if hasManifest {
-			manifestMod, _ = time.Parse(time.RFC3339, manifestEntry.SyncedModTime)
-		}
 
 		localPath := filepath.Join(root, filepath.FromSlash(relPath))
 		remotePath := remoteSyncRoot + "/" + relPath
 
-		switch {
-		case hasLocal && hasRemote:
-			// No rounding tolerance needed here: downloadFile/uploadFile
-			// always os.Chtimes the local file to exactly the mtime
-			// recorded in the manifest, so "unchanged since last sync"
-			// compares as true equality, not a near-miss.
-			localData, readErr := os.ReadFile(localPath)
-			if readErr != nil {
-				errs = append(errs, fmt.Sprintf("%s: %v", relPath, readErr))
+		var localData []byte
+		if hasLocal {
+			var err error
+			localData, err = readLocalSyncFile(localPath)
+			if err != nil {
+				errs = append(errs, fmt.Sprintf("%s: %v", relPath, err))
 				continue
 			}
+		}
+
+		switch {
+		case hasLocal && hasRemote:
 			remoteData, readErr := client.Read(remotePath)
 			if readErr != nil {
 				errs = append(errs, fmt.Sprintf("%s: %v", relPath, readErr))
@@ -371,25 +396,19 @@ func performSync(s Settings) SyncResult {
 				manifest[relPath] = ManifestEntry{SyncedModTime: remoteMod.Format(time.RFC3339), SyncedHash: contentHash(localData)}
 				continue
 			}
-			localChanged := !hasManifest || !localMod.Equal(manifestMod)
-			remoteChanged := !hasManifest || !remoteMod.Equal(manifestMod)
-			if manifestEntry.SyncedHash != "" {
-				localChanged = contentHash(localData) != manifestEntry.SyncedHash
-				remoteChanged = contentHash(remoteData) != manifestEntry.SyncedHash
-			} else {
-				// A legacy timestamp cannot prove content is unchanged. Preserve
-				// both versions during the first migration instead of guessing.
-				localChanged, remoteChanged = true, true
-			}
+			// A legacy timestamp cannot prove content is unchanged. Keep both versions.
+			localChanged := contentHash(localData) != manifestEntry.SyncedHash
+			remoteChanged := contentHash(remoteData) != manifestEntry.SyncedHash
 			var opErr error
 			switch {
 			case !localChanged && !remoteChanged:
 				// already in sync, nothing to do
 			case localChanged && !remoteChanged:
-				opErr = uploadFileChecked(client, localPath, remotePath, manifest, relPath, remoteData)
+				opErr = uploadFileChecked(client, remotePath, manifest, relPath, localData, remoteData)
 			case !localChanged && remoteChanged:
-				opErr = downloadFile(client, localPath, remotePath, remoteMod, manifest, relPath)
+				opErr = downloadFile(localPath, remoteData, localData, remoteMod, manifest, relPath)
 			default: // Preserve local edits, then accept the cloud version.
+				logSync("conflict", relPath, localData, remoteData, "local kept as conflict copy, cloud version downloaded")
 				var copyPath string
 				copyPath, opErr = conflictCopy(localPath, localData)
 				if opErr == nil {
@@ -398,11 +417,11 @@ func performSync(s Settings) SyncResult {
 						opErr = err
 					} else {
 						copyRel = filepath.ToSlash(copyRel)
-						opErr = uploadFileChecked(client, copyPath, remoteSyncRoot+"/"+copyRel, manifest, copyRel, nil)
+						opErr = uploadFileChecked(client, remoteSyncRoot+"/"+copyRel, manifest, copyRel, localData, nil)
 					}
 				}
 				if opErr == nil {
-					opErr = downloadFile(client, localPath, remotePath, remoteMod, manifest, relPath)
+					opErr = downloadFile(localPath, remoteData, localData, remoteMod, manifest, relPath)
 				}
 			}
 			if opErr != nil {
@@ -413,15 +432,10 @@ func performSync(s Settings) SyncResult {
 
 		case hasLocal && !hasRemote:
 			if hasManifest {
-				data, err := os.ReadFile(localPath)
-				if err != nil {
-					errs = append(errs, fmt.Sprintf("%s: %v", relPath, err))
-					continue
-				}
-				if manifestEntry.SyncedHash == "" || contentHash(data) != manifestEntry.SyncedHash {
+				if manifestEntry.SyncedHash == "" || contentHash(localData) != manifestEntry.SyncedHash {
 					// Cloud deletion conflicts with local edits: retain a separate
 					// copy instead of destroying edits or resurrecting the original.
-					copyPath, err := conflictCopy(localPath, data)
+					copyPath, err := conflictCopy(localPath, localData)
 					if err != nil {
 						errs = append(errs, fmt.Sprintf("%s: %v", relPath, err))
 						continue
@@ -432,50 +446,55 @@ func performSync(s Settings) SyncResult {
 						continue
 					}
 					copyRel = filepath.ToSlash(copyRel)
-					if err := uploadFileChecked(client, copyPath, remoteSyncRoot+"/"+copyRel, manifest, copyRel, nil); err != nil {
+					if err := uploadFileChecked(client, remoteSyncRoot+"/"+copyRel, manifest, copyRel, localData, nil); err != nil {
 						errs = append(errs, fmt.Sprintf("%s: %v", relPath, err))
 						continue
 					}
 				}
-				if err := os.Remove(localPath); err != nil && !os.IsNotExist(err) {
+				noteFilesMu.Lock()
+				err := checkLocalSyncVersion(localPath, localData)
+				if err == nil {
+					err = saveHistory(relPath, localData, "local-before-delete")
+				}
+				if err == nil {
+					err = os.Remove(localPath)
+				}
+				noteFilesMu.Unlock()
+				if err == nil {
+					logSync("delete-local", relPath, localData, nil, "deleted in cloud")
+				}
+				if err != nil {
 					errs = append(errs, fmt.Sprintf(localized("删除本地 %s 失败：%v", "Failed to delete local %s: %v"), relPath, err))
 				} else {
 					delete(manifest, relPath)
 					synced++
 				}
-			} else if err := uploadFileChecked(client, localPath, remotePath, manifest, relPath, nil); err != nil {
+			} else if err := uploadFileChecked(client, remotePath, manifest, relPath, localData, nil); err != nil {
 				errs = append(errs, fmt.Sprintf(localized("上传 %s 失败：%v", "Failed to upload %s: %v"), relPath, err))
 			} else {
 				synced++
 			}
 
 		case !hasLocal && hasRemote:
-			if hasManifest {
-				data, err := client.Read(remotePath)
-				if err != nil {
+			data, err := client.Read(remotePath)
+			if err != nil {
+				errs = append(errs, fmt.Sprintf("%s: %v", relPath, err))
+				continue
+			}
+			if hasManifest && contentHash(data) == manifestEntry.SyncedHash {
+				if err := removeRemoteChecked(client, remotePath, data); err != nil {
 					errs = append(errs, fmt.Sprintf("%s: %v", relPath, err))
 					continue
 				}
-				if manifestEntry.SyncedHash == "" || contentHash(data) != manifestEntry.SyncedHash {
-					// A local deletion cannot destroy a cloud edit.
-					if err := downloadFile(client, localPath, remotePath, remoteMod, manifest, relPath); err != nil {
-						errs = append(errs, fmt.Sprintf("%s: %v", relPath, err))
-					} else {
-						synced++
-					}
+				delete(manifest, relPath)
+			} else {
+				// A local deletion cannot destroy a cloud edit.
+				if err := downloadFile(localPath, data, nil, remoteMod, manifest, relPath); err != nil {
+					errs = append(errs, fmt.Sprintf("%s: %v", relPath, err))
 					continue
 				}
-				if err := removeRemoteChecked(client, remotePath, data); err != nil {
-					errs = append(errs, fmt.Sprintf(localized("删除云端 %s 失败：%v", "Failed to delete cloud %s: %v"), relPath, err))
-				} else {
-					delete(manifest, relPath)
-					synced++
-				}
-			} else if err := downloadFile(client, localPath, remotePath, remoteMod, manifest, relPath); err != nil {
-				errs = append(errs, fmt.Sprintf(localized("下载 %s 失败：%v", "Failed to download %s: %v"), relPath, err))
-			} else {
-				synced++
 			}
+			synced++
 
 		default: // gone from both sides — stale manifest entry
 			delete(manifest, relPath)

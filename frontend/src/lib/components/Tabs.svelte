@@ -290,6 +290,18 @@
         </span>
       </div>
     {/if}
+    {#if !foregroundMode}
+    <button
+      class="new-tab-btn"
+      title={t("tabs.newTab")}
+      aria-label={t("tabs.newTab")}
+      ondragover={onEndDragOver}
+      ondrop={onEndDrop}
+      onclick={() => appState.newTab()}
+    >
+      <Icon name="plus" size={15} />
+    </button>
+    {/if}
     <div
       class="tabs-end-spacer"
       class:drag-over={dragOverEnd}
@@ -303,18 +315,6 @@
   {/if}
   {#if canScrollRight && !foregroundMode}
     <span class="tabs-overflow-indicator" aria-hidden="true"></span>
-  {/if}
-  {#if !foregroundMode}
-  <button
-    class="new-tab-btn"
-    title={t("tabs.newTab")}
-    aria-label={t("tabs.newTab")}
-    ondragover={onEndDragOver}
-    ondrop={onEndDrop}
-    onclick={() => appState.newTab()}
-  >
-    <Icon name="plus" size={15} />
-  </button>
   {/if}
   <button
     class="foreground-btn"
@@ -484,6 +484,9 @@
     border-radius: 5px;
     cursor: pointer;
     flex-shrink: 0;
+  }
+  .new-tab-btn {
+    align-self: center;
   }
   .new-tab-btn:hover {
     background: var(--hover-bg);

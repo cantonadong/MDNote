@@ -117,6 +117,10 @@ function buildInvalidLinkDecorations(doc: ProseMirrorNode, invalid: Set<string>)
   if (invalid.size === 0) return DecorationSet.empty;
   const decos: Decoration[] = [];
   doc.descendants((node, pos) => {
+    const link = node.isInline && node.marks.find((mark) => mark.type.name === "link");
+    if (link && invalid.has(plainLinkKey(link.attrs.href))) {
+      decos.push(Decoration.inline(pos, pos + node.nodeSize, { class: "link-path-invalid" }));
+    }
     if (node.type.name !== "pageLink" && node.type.name !== "fileLink") return;
     const key = linkKey(node);
     if (key && invalid.has(key)) {
@@ -124,6 +128,22 @@ function buildInvalidLinkDecorations(doc: ProseMirrorNode, invalid: Set<string>)
     }
   });
   return DecorationSet.create(doc, decos);
+}
+
+function plainLinkKey(href: string): string {
+  return JSON.stringify([appState.activeTab?.id, href]);
+}
+
+async function openLocalLink(documentPath: string, target: string, inEditor: boolean): Promise<boolean> {
+  try {
+    const resolved = await api.resolveFileLink(documentPath, target);
+    if (!(await api.fileExists(resolved))) return false;
+    if (inEditor) return await appState.openPath(resolved, { silent: true });
+    await api.openWithDefaultApp(resolved);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export const LinkClickHandler = Extension.create({
@@ -157,6 +177,8 @@ export const LinkClickHandler = Extension.create({
             const id = node.attrs.id as string | null | undefined;
             if (node.type.name !== "pageLink" && node.type.name !== "fileLink") return false;
             event.preventDefault();
+            const documentPath = appState.activeTab?.path ?? "";
+            const sourceDoc = view.state.doc;
             void (async () => {
               // Prefer the id-registry's current path over the stored one —
               // it's authoritative even if this file was closed (so never
@@ -168,7 +190,7 @@ export const LinkClickHandler = Extension.create({
                 try {
                   const resolved = await api.resolveLinkID(id);
                   if (resolved) {
-                    if (resolved !== path) {
+                    if (resolved !== path && view.state.doc === sourceDoc) {
                       // Self-heal: fix the stored path so it renders
                       // correctly and stays correct even if this chip's id
                       // can't be resolved on some future click (e.g. the
@@ -182,27 +204,11 @@ export const LinkClickHandler = Extension.create({
                 }
               }
               if (!targetPath) return;
-              // Checked explicitly rather than just letting the open call
-              // fail: a missing-target link is common enough (the file got
-              // deleted or moved outside the app) to deserve its own clear
-              // message instead of whatever raw error readFile/ShellExecute
-              // happens to surface.
-              const exists = await api.fileExists(targetPath).catch(() => true);
-              // Marks every chip pointing at this same target (by id, or by
-              // path once resolved above) as broken/healthy — only ever
-              // written here, right after an actual click proves the
-              // current state, never assumed up front.
-              const key = id || targetPath;
-              view.dispatch(view.state.tr.setMeta(invalidLinksKey, { key, invalid: !exists }));
-              if (!exists) {
-                appState.showToast(t("toast.fileNotFound"));
-                return;
+              const opened = await openLocalLink(documentPath, targetPath, node.type.name === "pageLink");
+              if (!view.isDestroyed) {
+                view.dispatch(view.state.tr.setMeta(invalidLinksKey, { key: id || targetPath, invalid: !opened }));
               }
-              if (node.type.name === "pageLink") {
-                void appState.openPath(targetPath);
-              } else {
-                api.openWithDefaultApp(targetPath).catch((e) => appState.showToast(`${t("toast.openFailed")}: ${e}`));
-              }
+              if (!opened) appState.showToast(t("toast.openFailed"));
             })();
             return true;
           },
@@ -217,12 +223,31 @@ export const LinkClickHandler = Extension.create({
           // metacharacters common in URL query strings, which was mangling
           // some URLs into a bogus "file not found" cmd popup.
           handleDOMEvents: {
-            click(_view, event) {
+            click(view, event) {
               const target = (event.target as HTMLElement | null)?.closest?.("a");
               if (!target || target.classList.contains("link-chip")) return false;
               const href = target.getAttribute("href");
               if (!href || href === "#") return false;
               event.preventDefault();
+              if (href.startsWith("#")) return true;
+              if (!/^[a-z][a-z0-9+.-]*:/i.test(href) || /^[a-z]:[\\/]/i.test(href)) {
+                if (href.startsWith("//")) {
+                  api.openURL(`https:${href}`);
+                  return true;
+                }
+                const documentPath = appState.activeTab?.path ?? "";
+                const key = plainLinkKey(href);
+                void (async () => {
+                  let target = href.split(/[?#]/, 1)[0];
+                  try { target = decodeURIComponent(target); } catch {}
+                  const opened = await openLocalLink(documentPath, target, /\.(md|txt)$/i.test(target));
+                  if (!view.isDestroyed) {
+                    view.dispatch(view.state.tr.setMeta(invalidLinksKey, { key, invalid: !opened }));
+                  }
+                  if (!opened) appState.showToast(t("toast.openFailed"));
+                })();
+                return true;
+              }
               api.openURL(href);
               return true;
             },

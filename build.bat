@@ -44,8 +44,12 @@ if not defined WAILS (
 echo Using Wails: %WAILS%
 
 echo [1/2] Closing running MDNote instances...
+rem Ask politely first: a normal close makes MDNote save every unsaved tab
+rem before it exits. Force-killing straight away discarded unsaved edits.
+rem Force is only the fallback for an instance that did not exit in time.
+taskkill /IM MDNote.exe >nul 2>nul
+powershell.exe -NoProfile -Command "$p=Get-Process MDNote -ErrorAction SilentlyContinue; if($p){ $p | Wait-Process -Timeout 15 -ErrorAction SilentlyContinue }"
 taskkill /F /IM MDNote.exe >nul 2>nul
-taskkill /F /IM mdnote.exe >nul 2>nul
 
 echo [2/2] Building build\bin\MDNote.exe...
 rem Do not add -clean: build\bin may contain the user's mdnote.ini settings.

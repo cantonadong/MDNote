@@ -106,6 +106,7 @@ export const api = {
   // instance on the Go side — no print preview/print dialog ever appears.
   exportPdf: (html: string, path: string): Promise<void> => goApp().ExportPdf(html, path),
   exportHtml: (html: string, path: string): Promise<void> => goApp().ExportHtml(html, path),
+  resolveFileLink: (documentPath: string, target: string): Promise<string> => goApp().ResolveFileLink(documentPath, target),
   basename: (path: string): Promise<string> => goApp().Basename(path),
   fileExists: (path: string): Promise<boolean> => goApp().FileExists(path),
   openWithDefaultApp: (path: string): Promise<void> => goApp().OpenWithDefaultApp(path),
@@ -161,4 +162,11 @@ export const api = {
   onSyncStatus: (handler: (status: SyncStatus) => void): void => {
     (window as any).runtime?.EventsOn?.("sync-status", handler);
   },
+  // Closing the window waits for unsaved tabs to be written (app.go's
+  // onBeforeClose); the page answers with quitAfterSave or cancelClose.
+  onCloseRequested: (handler: () => void): void => {
+    (window as any).runtime?.EventsOn?.("app-close-requested", handler);
+  },
+  quitAfterSave: (): Promise<void> => goApp().QuitAfterSave(),
+  cancelClose: (): Promise<void> => goApp().CancelClose(),
 };

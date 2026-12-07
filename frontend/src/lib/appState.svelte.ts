@@ -201,6 +201,7 @@ class AppState {
         this.runPendingSaveSync();
       }
     });
+    api.onCloseRequested(() => void this.saveAllAndQuit());
     this.updateStatus = await api.getUpdateStatus();
     api.onUpdateStatus((status) => {
       this.updateStatus = status;
@@ -406,7 +407,7 @@ class AppState {
     if (existing) {
       this.activeTabId = existing.id;
       if (opts.persist !== false) this.persistOpenTabs();
-      return;
+      return true;
     }
     const staleTabId = this.isPristineTab(this.activeTab) ? this.activeTab!.id : null;
     try {
@@ -431,8 +432,10 @@ class AppState {
       this.activeTabId = tab.id;
       if (staleTabId) this.closeTabImmediately(staleTabId);
       if (opts.persist !== false) this.persistOpenTabs();
+      return true;
     } catch (e) {
       if (!opts.silent) this.showToast(`${t("toast.openFailed")}: ${e}`);
+      return false;
     }
   }
 
@@ -456,6 +459,51 @@ class AppState {
       if (tab.savedDocument === null) tab.savedDocument = document;
       tab.dirty = document !== tab.savedDocument;
     }
+    if (tab.dirty) this.scheduleAutosave(tab);
+  }
+
+  // Edits reach disk shortly after typing pauses, so a crash, power loss or
+  // forced kill loses at most the last moment of typing. Saves go through
+  // writeFileChecked, so a note changed by sync becomes a conflict copy
+  // instead of being overwritten.
+  private autosaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  private scheduleAutosave(tab: Tab) {
+    if (!tab.path) return;
+    const previous = this.autosaveTimers.get(tab.id);
+    if (previous) clearTimeout(previous);
+    this.autosaveTimers.set(tab.id, setTimeout(() => {
+      this.autosaveTimers.delete(tab.id);
+      if (!this.tabs.includes(tab) || !tab.path || tab.missing || !isDirty(tab)) return;
+      void this.saveTab(tab);
+    }, 1500));
+  }
+
+  private closing = false;
+
+  // Answer to the window's close request: write every unsaved tab first.
+  private async saveAllAndQuit() {
+    if (this.closing) return;
+    this.closing = true;
+    try {
+      this.flushActiveEditorContent();
+      await Promise.all([...this.tabSaves.values()]);
+      let ok = true;
+      for (const tab of [...this.tabs]) {
+        if (!tab.path || !isDirty(tab)) continue;
+        if (tab.missing || !(await this.saveTab(tab))) ok = false;
+      }
+      if (ok) {
+        await api.quitAfterSave();
+        return;
+      }
+      await api.cancelClose();
+      this.showToast(i18n.locale === "zh" ? "有内容未能保存，窗口没有关闭。" : "Some changes could not be saved, so the window stayed open.");
+    } catch (e) {
+      await api.cancelClose().catch(() => {});
+      this.showToast(`${t("toast.saveFailed")}: ${e}`);
+    }
+    this.closing = false;
   }
 
   ensureActiveDocumentBaseline(document: string) {
@@ -782,7 +830,8 @@ class AppState {
       pending.resolve(null);
       return;
     }
-    const normalized = /^[a-z][a-z0-9+.-]*:/i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    const explicitPath = /^(?:[.]{1,2}[\\/]|[\\/])/.test(trimmed);
+    const normalized = explicitPath || /^[a-z][a-z0-9+.-]*:/i.test(trimmed) ? trimmed : `https://${trimmed}`;
     pending.resolve({ path: normalized, title: text.trim() || normalized });
   }
 

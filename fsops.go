@@ -114,6 +114,11 @@ func (a *App) WriteFile(path string, content string) error {
 	if err := trackExternalImageDocument(path); err != nil {
 		return err
 	}
+	if current, err := os.ReadFile(path); err == nil && string(current) != content {
+		if err := snapshotBeforeSave(path, current); err != nil {
+			return fmt.Errorf("keep local history copy: %w", err)
+		}
+	}
 	return os.WriteFile(path, []byte(content), 0o644)
 }
 
@@ -164,6 +169,9 @@ func (a *App) WriteFileChecked(filePath, content, expected string) (string, erro
 	}
 	if current == content {
 		return filePath, nil
+	}
+	if err := snapshotBeforeSave(filePath, data); err != nil {
+		return "", fmt.Errorf("keep local history copy: %w", err)
 	}
 	return filePath, os.WriteFile(filePath, []byte(content), 0o644)
 }

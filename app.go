@@ -8,7 +8,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 	"golang.org/x/sys/windows"
@@ -29,6 +31,11 @@ type App struct {
 	updateStatus     UpdateStatus
 	updateStagedPath string
 	updateCleanup    *updateCleanup
+	// Closing waits for the frontend to save every unsaved tab: closeAllowed
+	// is set once it has (QuitAfterSave). closeRequestedAt lets a second close
+	// through if the page never answers, so a hung page cannot trap the window.
+	closeAllowed     atomic.Bool
+	closeRequestedAt atomic.Int64
 }
 
 func NewApp() *App {
@@ -40,6 +47,7 @@ func (a *App) startup(ctx context.Context) {
 	syncCtx, cancel := context.WithCancel(ctx)
 	a.syncCancel = cancel
 	go a.runSyncLoop(syncCtx)
+	go serveTouchDict(ctx)
 	go a.checkForUpdatesDaily(ctx)
 	go cleanupUpdateFiles(a.updateCleanup)
 }
@@ -246,11 +254,26 @@ func (a *App) MigrateRootDir() (Settings, error) {
 	return s, nil
 }
 
-// onBeforeClose persists the window's maximized state right before the app
-// closes, so the next launch can restore it (see main.go's WindowStartState
-// wiring) instead of always reopening at the default size. Never prevents
-// the close.
+// closeSaveTimeout is how long a close waits for the page to save before a
+// repeated close request goes through without it.
+const closeSaveTimeout = 8 * time.Second
+
+// onBeforeClose first holds the close so the frontend can save every unsaved
+// tab (it answers with QuitAfterSave). Once allowed, it persists the
+// window's maximized state so the next launch can restore it (see main.go's
+// WindowStartState wiring).
 func (a *App) onBeforeClose(ctx context.Context) bool {
+	if !a.closeAllowed.Load() {
+		now := time.Now().UnixNano()
+		first := a.closeRequestedAt.Load()
+		if first == 0 || time.Duration(now-first) < closeSaveTimeout {
+			if first == 0 {
+				a.closeRequestedAt.Store(now)
+			}
+			runtime.EventsEmit(ctx, "app-close-requested")
+			return true
+		}
+	}
 	if a.syncCancel != nil {
 		a.syncCancel()
 	}
@@ -260,6 +283,19 @@ func (a *App) onBeforeClose(ctx context.Context) bool {
 		saveSettings(s)
 	}
 	return false
+}
+
+// QuitAfterSave is the frontend's answer to "app-close-requested" once every
+// unsaved tab is on disk.
+func (a *App) QuitAfterSave() {
+	a.closeAllowed.Store(true)
+	go runtime.Quit(a.ctx)
+}
+
+// CancelClose forgets a close request the frontend could not complete, so
+// the next close asks it to save again instead of going straight through.
+func (a *App) CancelClose() {
+	a.closeRequestedAt.Store(0)
 }
 
 // OpenFileDialog lets the user pick an arbitrary markdown file (not limited
@@ -307,6 +343,16 @@ func (a *App) OpenAnyFileDialog() (string, error) {
 	return runtime.OpenFileDialog(a.ctx, runtime.OpenDialogOptions{
 		Title: localized("选择文件", "Select file"),
 	})
+}
+
+func (a *App) ResolveFileLink(documentPath, target string) (string, error) {
+	if !filepath.IsAbs(target) {
+		if target == "" || !filepath.IsAbs(documentPath) || filepath.VolumeName(target) != "" {
+			return "", fmt.Errorf("relative link requires a saved document")
+		}
+		target = filepath.Join(filepath.Dir(documentPath), target)
+	}
+	return filepath.Clean(target), nil
 }
 
 // Basename exposes filepath.Base to the frontend for tab-title rendering.

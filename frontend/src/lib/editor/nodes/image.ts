@@ -88,7 +88,6 @@ export const MdImage = Node.create({
       const img = document.createElement("img");
       img.alt = node.attrs.alt || "";
       img.draggable = false;
-      img.src = imageDisplaySrc(rawSrc);
 
       const missing = document.createElement("figcaption");
       missing.setAttribute("data-role", "missing");
