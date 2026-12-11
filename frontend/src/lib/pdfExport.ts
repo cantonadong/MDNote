@@ -98,6 +98,16 @@ function buildExportLayoutCss(target: "pdf" | "html"): string {
   background: var(--content-bg) !important;
 }
 body { display: block !important; }
+/* app.css turns native selection off on the app chrome and only opts
+   [contenteditable="true"] back in. The exported snapshot strips
+   contenteditable, so without this the whole document would inherit
+   user-select:none and could not be drag-selected or copied. Elements that
+   set their own user-select (row numbers, images) keep it. */
+html, body, .pdf-export-page {
+  user-select: text !important;
+  -webkit-user-select: text !important;
+  cursor: auto;
+}
 .pdf-export-page {
   width: 100%;
   max-width: 1000px;
