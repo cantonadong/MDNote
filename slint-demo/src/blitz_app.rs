@@ -18,6 +18,7 @@ use crate::{
     typing::Typed,
 };
 use overlay::{Overlay, Unit};
+pub use shell::shrunk;
 use shell::{Shell, with_app};
 use pictures::{Resize, Source};
 use spelling::Spelling;
@@ -1550,7 +1551,7 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
             return EventResult::Propagate;
         };
         let state = &mut *state;
-        let free = !ui.get_confirm_visible() && !ui.get_link_open();
+        let free = !ui.get_confirm_visible() && !ui.get_link_open() && !ui.get_preview_open();
         let active = ui.get_editor_focused() && free && !ui.get_settings_active();
         match event {
             WindowEvent::DroppedFile(path) => pictures::dropped(&ui, path.clone()),

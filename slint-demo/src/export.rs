@@ -936,6 +936,32 @@ impl Printer {
         Ok(Some(Self { dc: dialog.hDC, pages, file: None }))
     }
 
+    /// The one set as the default, for its paper; asks nothing.
+    fn standard() -> Option<Self> {
+        let mut dialog = PRINTDLGW { lStructSize: size_of::<PRINTDLGW>() as u32, Flags: PD_RETURNDC | PD_RETURNDEFAULT, ..Default::default() };
+        unsafe {
+            let found = PrintDlgW(&mut dialog).as_bool();
+            for memory in [dialog.hDevMode, dialog.hDevNames] {
+                if !memory.is_invalid() {
+                    let _ = windows::Win32::Foundation::GlobalFree(Some(memory));
+                }
+            }
+            (found && !dialog.hDC.is_invalid()).then_some(Self { dc: dialog.hDC, pages: None, file: None })
+        }
+    }
+
+    fn caps(&self, index: GET_DEVICE_CAPS_INDEX) -> f32 {
+        unsafe { GetDeviceCaps(Some(self.dc), index) as f32 }
+    }
+
+    /// Dots per inch, the paper, and how large what goes on it is drawn.
+    fn sizes(&self) -> Option<((f32, f32), Paper, f32)> {
+        let (dpi_x, dpi_y) = (self.caps(LOGPIXELSX).max(1.), self.caps(LOGPIXELSY).max(1.));
+        let paper = Paper { width: self.caps(PHYSICALWIDTH) / dpi_x * 96., height: self.caps(PHYSICALHEIGHT) / dpi_y * 96. };
+        // Finer than this is not to be seen, but takes long.
+        (paper.width >= 4. * LEFT && paper.height >= 2. * (TOP + BOTTOM)).then_some(((dpi_x, dpi_y), paper, dpi_x.min(300.) / 96.))
+    }
+
     /// Debug aid: a printer by name, printing to a file.
     pub fn named(name: &str, file: PathBuf) -> Option<Self> {
         let dc = unsafe { CreateDCW(w!("WINSPOOL"), &HSTRING::from(name), PCWSTR::null(), None) };
@@ -944,19 +970,10 @@ impl Printer {
 
     /// Prints the note.
     pub fn print(&self, note: &Note) -> Result<()> {
-        let caps = |index| unsafe { GetDeviceCaps(Some(self.dc), index) } as f32;
-        let (dpi_x, dpi_y) = (caps(LOGPIXELSX).max(1.), caps(LOGPIXELSY).max(1.));
-        let paper = Paper { width: caps(PHYSICALWIDTH) / dpi_x * 96., height: caps(PHYSICALHEIGHT) / dpi_y * 96. };
-        if paper.width < 4. * LEFT || paper.height < 2. * (TOP + BOTTOM) {
-            return Err("the paper is too small".into());
-        }
-        // Finer than this is not to be seen, but takes long.
-        let scale = dpi_x.min(300.) / 96.;
+        let (dpi, paper, scale) = self.sizes().ok_or("the paper is too small")?;
         let mut pages = Pages::new(note, paper, scale);
-        let (shrink, width) = (pages.shrink, pages.width);
-        let room = width * shrink;
         let count = pages.sheets.len();
-        let mut chrome = chrome(note, room, count, scale);
+        let mut chrome = chrome(note, pages.width * pages.shrink, count, scale);
         let (name, file) = (HSTRING::from(note.title.as_str()), self.file.as_ref().map(|f| HSTRING::from(f.as_path())));
         let info = DOCINFOW {
             cbSize: size_of::<DOCINFOW>() as i32,
@@ -973,21 +990,13 @@ impl Printer {
                 return Err(windows::core::Error::from_thread().into());
             }
         }
-        let offset = (caps(PHYSICALOFFSETX), caps(PHYSICALOFFSETY));
+        let offset = (self.caps(PHYSICALOFFSETX), self.caps(PHYSICALOFFSETY));
         let mut print = || -> Result<()> {
             for i in from.max(1) - 1..to.min(count) {
-                let sheet = &pages.sheets[i];
-                let (header, body, at) = (sheet.header.clone(), sheet.body.clone(), sheet.offset());
                 if unsafe { StartPage(self.dc) } <= 0 {
                     return Err(windows::core::Error::from_thread().into());
                 }
-                let foot = (i + 1) as f32 * 16.;
-                let doc = pages.view.document();
-                for (span, y) in [(0.0..16., TOP / 2. - 8.), (foot..foot + 16., paper.height - BOTTOM / 2. - 8.)] {
-                    self.band(&mut chrome, Some(span), (y, room, 1.), scale, (dpi_x, dpi_y), offset)?;
-                }
-                self.band(doc, header, (TOP, width, shrink), scale, (dpi_x, dpi_y), offset)?;
-                self.band(doc, Some(body), (TOP + at * shrink, width, shrink), scale, (dpi_x, dpi_y), offset)?;
+                page(&mut pages, &mut chrome, paper, i, scale, |picture, y, shrink| self.put(picture, y, shrink, scale, dpi, offset))?;
                 if unsafe { EndPage(self.dc) } <= 0 {
                     return Err(windows::core::Error::from_thread().into());
                 }
@@ -1007,29 +1016,9 @@ impl Printer {
         }
     }
 
-    fn band(
-        &self,
-        doc: &mut BaseDocument,
-        span: Option<Span>,
-        (y, width, shrink): (f32, f32, f32),
-        scale: f32,
-        dpi: (f32, f32),
-        offset: (f32, f32),
-    ) -> Result<()> {
-        let Some(span) = span.filter(|s| s.end > s.start) else { return Ok(()) };
-        let height = span.end - span.start;
-        let (w, h) = ((width * scale).ceil() as u32, (height * scale).ceil() as u32);
-        doc.set_viewport_scroll(blitz_dom::Point { x: 0., y: span.start as f64 });
-        let mut pixels = Vec::new();
-        use anyrender::ImageRenderer;
-        anyrender_vello_cpu::VelloCpuImageRenderer::new(w, h)
-            .render_to_vec(|scene| blitz_paint::paint_scene(scene, doc, scale as f64, w, h, 0, 0), &mut pixels);
-        doc.set_viewport_scroll(blitz_dom::Point { x: 0., y: 0. });
-        for px in pixels.chunks_exact_mut(4) {
-            let rest = 255 - px[3];
-            px.swap(0, 2);
-            px[..3].iter_mut().for_each(|c| *c = c.saturating_add(rest));
-        }
+    fn put(&self, (w, h, pixels): (u32, u32, Vec<u8>), y: f32, shrink: f32, scale: f32, dpi: (f32, f32), offset: (f32, f32)) -> Result<()> {
+        let mut pixels = pixels;
+        pixels.chunks_exact_mut(4).for_each(|px| px.swap(0, 2));
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -1057,4 +1046,92 @@ impl Printer {
         }
         Ok(())
     }
+}
+
+/// Hands on the parts of a page: each as pixels on white, where it starts, and how much smaller
+/// than drawn it goes there.
+fn page(
+    pages: &mut Pages,
+    chrome: &mut BaseDocument,
+    paper: Paper,
+    i: usize,
+    scale: f32,
+    mut put: impl FnMut((u32, u32, Vec<u8>), f32, f32) -> Result<()>,
+) -> Result<()> {
+    let (shrink, width, sheet) = (pages.shrink, pages.width, &pages.sheets[i]);
+    let (header, body, at) = (sheet.header.clone(), sheet.body.clone(), sheet.offset());
+    let foot = (i + 1) as f32 * 16.;
+    for (span, y) in [(0.0..16., TOP / 2. - 8.), (foot..foot + 16., paper.height - BOTTOM / 2. - 8.)] {
+        put(drawn(chrome, span, width * shrink, scale), y, 1.)?;
+    }
+    let doc = pages.view.document();
+    for (span, y) in [(header, TOP), (Some(body), TOP + at * shrink)] {
+        if let Some(span) = span.filter(|s| s.end > s.start) {
+            put(drawn(doc, span, width, scale), y, shrink)?;
+        }
+    }
+    Ok(())
+}
+
+/// A stretch of a document on white, RGBA.
+fn drawn(doc: &mut BaseDocument, span: Span, width: f32, scale: f32) -> (u32, u32, Vec<u8>) {
+    use anyrender::ImageRenderer;
+    let (w, h) = ((width * scale).ceil() as u32, ((span.end - span.start) * scale).ceil() as u32);
+    doc.set_viewport_scroll(blitz_dom::Point { x: 0., y: span.start as f64 });
+    let mut pixels = Vec::new();
+    anyrender_vello_cpu::VelloCpuImageRenderer::new(w, h)
+        .render_to_vec(|scene| blitz_paint::paint_scene(scene, doc, scale as f64, w, h, 0, 0), &mut pixels);
+    doc.set_viewport_scroll(blitz_dom::Point { x: 0., y: 0. });
+    for px in pixels.chunks_exact_mut(4) {
+        let rest = 255 - px[3];
+        px[..3].iter_mut().for_each(|c| *c = c.saturating_add(rest));
+        px[3] = 255;
+    }
+    (w, h, pixels)
+}
+
+pub type Pixels = slint::SharedPixelBuffer<slint::Rgba8Pixel>;
+
+pub enum Shown {
+    /// How many pages there are, and how high they are for their width.
+    Pages(usize, f32),
+    Page(usize, Pixels),
+}
+
+/// The pages as the standard printer would get them, `wide` pixels wide, each drawn when its number
+/// is sent. Ends with the sender.
+pub fn preview(note: Note, wide: u32, show: impl Fn(Shown) + Send + 'static) -> std::sync::mpsc::Sender<usize> {
+    let (ask, asked) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (_, paper, scale) = Printer::standard().and_then(|p| p.sizes()).unwrap_or(((300., 300.), LETTER, 300. / 96.));
+        let mut pages = Pages::new(&note, paper, scale);
+        let count = pages.sheets.len();
+        let mut chrome = chrome(&note, pages.width * pages.shrink, count, scale);
+        show(Shown::Pages(count, paper.height / paper.width));
+        let k = wide as f32 / paper.width;
+        for i in asked {
+            if i >= count {
+                continue;
+            }
+            let high = (paper.height * k).round() as u32;
+            let mut sheet = Pixels::new(wide, high);
+            sheet.make_mut_bytes().fill(255);
+            let _ = page(&mut pages, &mut chrome, paper, i, scale, |(w, h, pixels), y, shrink| {
+                let part = slint::Image::from_rgba8_premultiplied(Pixels::clone_from_slice(&pixels, w, h));
+                let small = k / scale * shrink;
+                let part = crate::blitz_app::shrunk(&part, w as f32 * small, h as f32 * small).unwrap_or(part);
+                let Some(part) = part.to_rgba8_premultiplied() else { return Ok(()) };
+                let (left, top) = ((LEFT * k).round() as usize, (y * k).round() as usize);
+                let room = (wide as usize).saturating_sub(left).min(part.width() as usize);
+                let to = sheet.make_mut_slice();
+                for (row, from) in part.as_slice().chunks_exact(part.width() as usize).enumerate().take((high as usize).saturating_sub(top)) {
+                    let at = (top + row) * wide as usize + left;
+                    to[at..at + room].copy_from_slice(&from[..room]);
+                }
+                Ok(())
+            });
+            show(Shown::Page(i, sheet));
+        }
+    });
+    ask
 }

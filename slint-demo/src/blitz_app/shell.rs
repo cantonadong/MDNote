@@ -154,6 +154,7 @@ pub(super) struct Shell {
     feedback: slint::Timer,
     pub spelling: Spelling,
     pub update: Option<mdnote_core::update::ReadyUpdate>,
+    preview: Option<Preview>,
     /// Set to stop the export that is under way.
     unwanted: Arc<std::sync::atomic::AtomicBool>,
     /// Where the pointer is on the page, if it is.
@@ -166,6 +167,15 @@ pub(super) struct Shell {
     shown: Option<(u64, bool, bool, bool, usize)>,
     emoji_target: Option<PathBuf>,
     emoji_images: HashMap<String, slint::Image>,
+}
+
+/// What goes to the printer, looked at before.
+struct Preview {
+    ask: mpsc::Sender<usize>,
+    pages: Rc<VecModel<slint::Image>>,
+    asked: HashSet<usize>,
+    /// Goes with it, so that late pages know.
+    _own: Arc<()>,
 }
 
 fn strip_md(name: &str) -> &str {
@@ -293,6 +303,7 @@ impl Shell {
             feedback: slint::Timer::default(),
             spelling: Spelling::default(),
             update: None,
+            preview: None,
             unwanted: Arc::default(),
             pointed: None,
             shown_tabs: Rc::default(),
@@ -1664,7 +1675,7 @@ impl State {
             "update" => self.apply_update(ui),
             "update-later" => ui.set_update_ready(false),
             "pdf" | "html" => self.export(ui, command == "html"),
-            "print" => self.print(),
+            "print" => self.print(ui),
             "reveal-export" => {
                 if let Err(error) = workspace::reveal_in_explorer(Path::new(ui.get_exported_path().as_str())) {
                     self.shell.fail("toast.openFailed", error);
@@ -1748,8 +1759,64 @@ impl State {
         );
     }
 
-    fn print(&mut self) {
+    /// Shows the pages first, as the old one did.
+    fn print(&mut self, ui: &BlitzWindow) {
         self.cancel_composition();
+        let Some(note) = self.note().filter(|_| self.shell.preview.is_none()) else { return };
+        let wide = (ui.get_preview_width() * ui.window().scale_factor()).round().max(1.) as u32;
+        let pages = Rc::new(VecModel::default());
+        ui.set_preview_pages(ModelRc::from(pages.clone()));
+        ui.set_preview_open(true);
+        let own = Arc::new(());
+        let whose = Arc::downgrade(&own);
+        let ask = export::preview(note, wide, move |shown| {
+            // Not what an earlier preview still sends.
+            if whose.strong_count() == 0 {
+                return;
+            }
+            let whose = whose.clone();
+            on_ui(move |ui, app| {
+                let Some(preview) = app.shell.preview.as_mut().filter(|_| whose.strong_count() > 0) else { return };
+                match shown {
+                    export::Shown::Pages(count, ratio) => {
+                        ui.set_preview_ratio(ratio);
+                        preview.pages.set_vec(vec![slint::Image::default(); count]);
+                        app.preview_seen(0, 1);
+                    }
+                    export::Shown::Page(i, pixels) if preview.asked.contains(&i) => preview.pages.set_row_data(i, slint::Image::from_rgba8_premultiplied(pixels)),
+                    _ => {}
+                }
+            });
+        });
+        self.shell.preview = Some(Preview { ask, pages, asked: HashSet::new(), _own: own });
+    }
+
+    /// Draws the pages that can be seen, and lets go of those far away.
+    fn preview_seen(&mut self, first: i32, last: i32) {
+        let Some(preview) = &mut self.shell.preview else { return };
+        let near = |by: i32| (first - by).max(0) as usize..=(last + by).max(0) as usize;
+        let far: Vec<usize> = preview.asked.iter().copied().filter(|i| !near(4).contains(i)).collect();
+        for i in far {
+            preview.asked.remove(&i);
+            preview.pages.set_row_data(i, slint::Image::default());
+        }
+        for i in near(1).filter(|i| *i < preview.pages.row_count()) {
+            if preview.asked.insert(i) {
+                let _ = preview.ask.send(i);
+            }
+        }
+    }
+
+    fn preview_done(&mut self, ui: &BlitzWindow, print: bool) {
+        self.shell.preview = None;
+        ui.set_preview_open(false);
+        ui.set_preview_pages(ModelRc::default());
+        if print {
+            self.choose_printer();
+        }
+    }
+
+    fn choose_printer(&mut self) {
         let Some(note) = self.note() else { return };
         let failed = |app: &mut State, error: String| {
             let message = app.shell.lang.pick("打印失败", "Printing failed");
@@ -2423,6 +2490,13 @@ pub(super) fn connect(ui: &BlitzWindow, state: &Rc<RefCell<State>>) {
     ui.on_menu_opened(|name, target| with_app(|ui, state| state.menu_opened(ui, &name, &target)));
     ui.on_emoji_picked(|emoji| with_app(|_, state| state.emoji_picked(&emoji)));
     ui.on_emoji_category_picked(|id| with_app(|ui, state| state.emoji_category(ui, &id)));
+    ui.on_preview_seen(|first, last| with_app(|_, state| state.preview_seen(first, last)));
+    ui.on_preview_done(|print| {
+        with_app(|ui, state| {
+            state.preview_done(ui, print);
+            ui.invoke_focus_editor();
+        });
+    });
     ui.on_find_changed(|query| with_app(|_, state| state.find_for(&query, Some(0))));
     ui.on_confirm_action(|choice| {
         with_app(|ui, state| {

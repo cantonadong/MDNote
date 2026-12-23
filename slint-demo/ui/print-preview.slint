@@ -1,0 +1,131 @@
+import { Shadow } from "shadow.slint";
+import { Theme } from "theme.slint";
+import { Texts } from "texts.slint";
+import { Picture } from "picture.slint";
+import { AppButton, ScrollArea } from "controls.slint";
+
+// The pages before they are printed, as the browser behind the old window showed them.
+export component PrintPreview inherits Rectangle {
+    in property <[image]> pages;
+    // Height for width.
+    in property <float> ratio: 1.294;
+    out property <length> page-width: min(640px, dialog.width - 220px - 63px);
+    property <length> step: root.page-width * root.ratio + 16px;
+    // The pages that can be seen.
+    property <int> first: floor(-list.scroll-y / root.step);
+    property <int> last: floor((-list.scroll-y + list.height) / root.step);
+    callback seen(int, int);
+    callback done(bool);
+
+    background: rgba(0, 0, 0, 0.25);
+    init => { keys.focus(); }
+    changed first => { root.seen(root.first, root.last); }
+    changed last => { root.seen(root.first, root.last); }
+
+    TouchArea {}
+    keys := FocusScope {
+        function go(by: length) {
+            list.scroll-y = clamp(list.scroll-y - by, min(0px, list.height - list.content-height), 0px);
+        }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.done(false);
+            } else if event.text == Key.Return {
+                if root.pages.length > 0 { root.done(true); }
+            } else if event.text == Key.DownArrow {
+                self.go(40px);
+            } else if event.text == Key.UpArrow {
+                self.go(-40px);
+            } else if event.text == Key.PageDown {
+                self.go(list.height * 0.875);
+            } else if event.text == Key.PageUp {
+                self.go(-list.height * 0.875);
+            } else if event.text == Key.Home {
+                self.go(-list.content-height);
+            } else if event.text == Key.End {
+                self.go(list.content-height);
+            }
+            return accept;
+        }
+    }
+
+    dialog := Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: min(960px, parent.width - 48px);
+        height: parent.height - 48px;
+        border-radius: 10px;
+        background: Theme.content-bg;
+        Shadow {
+            blur: 40px;
+            down: 10px;
+            strength: 0.25;
+            paper: parent.background;
+            radius: parent.border-radius;
+            line-width: parent.border-width;
+            line: parent.border-color;
+        }
+
+        Rectangle {
+            x: 0px;
+            width: parent.width - 220px;
+            background: #e8eaed;
+            border-top-left-radius: 10px;
+            border-bottom-left-radius: 10px;
+            clip: true;
+            list := ScrollArea {
+                content-height: root.pages.length * root.step + 16px;
+                for page[i] in root.pages: Rectangle {
+                    x: (list.room - self.width) / 2;
+                    y: 16px + i * root.step;
+                    width: root.page-width;
+                    height: root.step - 16px;
+                    background: white;
+                    Picture {
+                        width: 100%;
+                        height: 100%;
+                        original: page;
+                    }
+                }
+            }
+            if root.pages.length == 0: Text {
+                text: Texts.language == 1 ? "Loading preview" : "正在加载预览";
+                color: Theme.text-secondary;
+                font-size: 13px;
+            }
+        }
+        Text {
+            x: parent.width - 200px;
+            y: 20px;
+            text: Texts.language == 1 ? "Print" : "打印";
+            color: Theme.text-primary;
+            font-size: 16px;
+            font-weight: 600;
+        }
+        if root.pages.length > 0: Text {
+            x: parent.width - 200px;
+            y: 50px;
+            text: Texts.language == 1 ? root.pages.length + (root.pages.length == 1 ? " page" : " pages") : "共 " + root.pages.length + " 页";
+            color: Theme.text-secondary;
+            font-size: 13px;
+        }
+        HorizontalLayout {
+            x: parent.width - 220px;
+            y: parent.height - self.height - 20px;
+            width: 200px;
+            height: self.preferred-height;
+            alignment: end;
+            spacing: 8px;
+            AppButton {
+                text: Texts.get("confirm.cancel", Texts.language);
+                clicked => { root.done(false); }
+            }
+            AppButton {
+                text: Texts.language == 1 ? "Print" : "打印";
+                variant: 1;
+                disabled: root.pages.length == 0;
+                clicked => { root.done(true); }
+            }
+        }
+    }
+}

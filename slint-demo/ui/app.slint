@@ -16,6 +16,7 @@ import { SettingsPanel } from "settings.slint";
 import { FindReplace } from "find.slint";
 import { ConfirmDialog } from "confirm.slint";
 import { WebLinkDialog } from "weblink.slint";
+import { PrintPreview } from "print-preview.slint";
 import { ToastBanner, ExportToast, UpdateReadyToast } from "toast.slint";
 import { EmojiPicker, EmojiItem, EmojiCategory } from "emoji.slint";
 import { BlockHandle } from "block-handle.slint";
@@ -314,6 +315,13 @@ export component BlitzWindow inherits Window {
     in property <string> confirm-message;
     // 0 = cancel, 1 = save, 2 = discard, 3 = delete
     callback confirm-action(int);
+    in property <bool> preview-open;
+    in property <[image]> preview-pages;
+    in property <float> preview-ratio: 1.294;
+    // Of a page, in logical pixels; as `page-width` of the preview.
+    out property <float> preview-width: min(640px, min(960px, root.width - 48px) - 283px) / 1px;
+    callback preview-seen(int, int);
+    callback preview-done(bool);
     in property <bool> link-open;
     in property <bool> link-editing;
     in-out property <string> link-url;
@@ -914,6 +922,15 @@ export component BlitzWindow inherits Window {
         cancel => { root.link-action(0); }
         submit => { root.link-action(1); }
         unlink => { root.link-action(2); }
+    }
+
+    if root.preview-open: PrintPreview {
+        width: root.width;
+        height: root.height;
+        pages: root.preview-pages;
+        ratio: root.preview-ratio;
+        seen(first, last) => { root.preview-seen(first, last); }
+        done(print) => { root.preview-done(print); }
     }
 
     // It comes and goes in 0.2 s, and goes with its words.
