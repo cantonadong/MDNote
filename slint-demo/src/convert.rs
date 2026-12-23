@@ -336,17 +336,6 @@ impl Document {
         Ok(draft.finish(selection))
     }
 
-    /// Empties a code block.
-    pub fn clear_code(&self, id: BlockId) -> Edit {
-        let mut draft = Draft::new(self);
-        let path = draft.path(id)?;
-        if !matches!(draft.get(&path).kind, Kind::Code(_)) {
-            return Err(ReadOnly);
-        }
-        draft.edit(&path).text = Rich::default();
-        Ok(draft.caret(Pos { block: id, offset: 0 }))
-    }
-
     /// Deletes the rows from `first` to `last`: one row, or a run of top-level blocks. The user
     /// chose them as a whole, so this may include what cannot be edited.
     pub fn delete_rows(&self, first: BlockId, last: BlockId) -> Edit {
@@ -568,9 +557,6 @@ mod tests {
         let revision = document.clear_row(row(&document, "甲")).unwrap();
         let (tree, ..) = after(&mut document, revision);
         assert!(tree.starts_with("Paragraph 甲⏎乙"), "{tree}");
-        let revision = document.clear_code(leaf(&document, "select")).unwrap();
-        let (_, caret, _) = after(&mut document, revision);
-        assert_eq!(caret, "");
         let id = leaf(&document, "a c");
         let all = Selection { anchor: Pos { block: id, offset: 0 }, focus: Pos { block: id, offset: 3 } };
         let revision = document.clear_marks(all).unwrap();

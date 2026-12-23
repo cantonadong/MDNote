@@ -4,7 +4,9 @@
 mod overlay;
 mod pictures;
 mod shell;
+mod spelling;
 mod tabling;
+mod window;
 
 use crate::{
     BlitzWindow,
@@ -17,7 +19,9 @@ use crate::{
 use overlay::{Overlay, Unit};
 use shell::{Shell, with_app};
 use pictures::{Resize, Source};
+use spelling::Spelling;
 use tabling::Tabling;
+pub use window::prepare_update;
 use blitz_dom::NodeId;
 use slint::{
     ComponentHandle,
@@ -259,6 +263,7 @@ impl State {
         self.replace_cells();
         match self.document.typed(self.document.selection, text, &self.marks()) {
             Some(typed) => self.typed(typed),
+            None if text == " " && self.autocorrect() => {}
             None => self.insert(text, merge),
         }
     }
@@ -978,8 +983,10 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
         .backend_name("winit".into())
         .renderer_name(renderer)
         .select()?;
+    let data = shell::data_dir()?;
+    let Some(_instance) = window::only_instance(&data, path.as_deref())? else { return Ok(()) };
     let ui = BlitzWindow::new()?;
-    let shell = Shell::new(shell::data_dir()?);
+    let shell = Shell::new(data);
     let maximized = shell.settings.window_maximized;
     let document = Document::parse(String::new());
     let state = Rc::new(RefCell::new(State {
@@ -1010,7 +1017,12 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
         repeat: slint::Timer::default(),
     }));
     shell::connect(&ui, &state);
-    with_app(|_, state| state.restore(path.clone()));
+    with_app(|_, state| {
+        state.restore(path.clone());
+        state.plan_spelling();
+        state.look_for_update();
+    });
+    let _dictionary = window::serve_dictionary();
     if let Ok(path) = std::env::var("MDNOTE_BLITZ_DOM") {
         let body: String = state.borrow().document.blocks.iter().map(|b| b.html().0).collect();
         let _ = std::fs::write(path, &body);
@@ -1058,10 +1070,11 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
         let state = &mut *state;
         let (x, y) = if kind == 4 { (x, y) } else { (x / state.zoom(), y / state.zoom()) };
         state.pointer = (x, y);
+        state.shell.pointed = (kind != 4).then_some((x, y));
         if kind == 5 {
             if state.open_picture_menu(&ui, x, y) {
                 refresh(&ui, state);
-            } else {
+            } else if !state.open_word_menu(&ui, x, y) {
                 state.edit_link(&ui, x, y);
             }
             return;
@@ -1326,7 +1339,7 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
                     refresh(&ui, state);
                     return EventResult::PreventDefault;
                 }
-                state.before_exit(ui.window().is_maximized());
+                state.before_exit(&ui);
             }
             WindowEvent::Focused(focused) => {
                 state.dragging = false;
@@ -1367,6 +1380,12 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
                     _ => return EventResult::Propagate,
                 }
                 refresh_caret(&ui, state);
+                return EventResult::PreventDefault;
+            }
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state.is_pressed() && ui.get_foreground() && event.logical_key == Key::Named(NamedKey::Escape) =>
+            {
+                state.toggle_foreground(&ui);
                 return EventResult::PreventDefault;
             }
             WindowEvent::KeyboardInput { event, .. }

@@ -20,6 +20,7 @@ import { SelectionToolbar, HighlightColorPicker } from "selection-toolbar.slint"
 import { DragGhost as BlockGhost, CodeLanguageSelect } from "overlays.slint";
 import { TableCellSelectionToolbar, TableRowMenu, TableColMenu, TableFloatingScrollbar, TableDimensionLabel } from "table-ui.slint";
 import { ImageMenu } from "image-menu.slint";
+import { GrammarMenu } from "grammar-menu.slint";
 
 export { Texts, TreeRow, TabItem, OutlineItem, EmojiItem, EmojiCategory, BlockMenuItem }
 
@@ -102,6 +103,10 @@ export component BlitzWindow inherits Window {
     // (copy | center | reset | save-as | reveal | delete)
     callback image-command(string);
     in property <bool> image-centered;
+    // What a marked word may have meant.
+    in property <[string]> suggestions;
+    callback word-picked(string);
+    callback word-known();
     // Rows or columns, for the menu of one.
     in property <int> table-lines: 1;
     in property <bool> cell-menu;
@@ -384,7 +389,7 @@ export component BlitzWindow inherits Window {
                 settings-open: root.settings-open;
                 settings-active: root.settings-active;
                 foreground-mode: root.foreground;
-                foreground-title: root.note-title;
+                foreground-title: root.settings-active ? Texts.get("settings.tabTitle", Texts.language) : root.note-title;
                 rename-text <=> root.tab-rename-text;
                 select-tab(id) => { root.tab-command("select", id); }
                 close-tab(id) => { root.tab-command("close", id); }
@@ -751,6 +756,13 @@ export component BlitzWindow inherits Window {
         toggle-table-index-column => { root.block-command("index", ""); }
         fit-table-columns => { root.block-command("fit", ""); }
         distribute-table-columns => { root.block-command("distribute", ""); }
+    }
+    if root.popup == "word": GrammarMenu {
+        x: root.on-screen(root.popup-x, self.width, root.width);
+        y: root.on-screen(root.popup-y, self.height, root.height);
+        suggestions: root.suggestions;
+        suggestion-clicked(word) => { root.word-picked(word); }
+        add-to-dictionary-clicked => { root.word-known(); }
     }
     if root.popup == "image": ImageMenu {
         anchor-x: root.popup-x;

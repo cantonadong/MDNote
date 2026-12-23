@@ -1047,18 +1047,6 @@ fn neighbours_of_an_edit_keep_their_bytes() {
 }
 
 #[test]
-fn pasted_text() {
-    let paragraphs = |text: &str| -> Vec<String> {
-        crate::blocks::paragraphs(text, &Marks::default()).iter().map(Rich::text).collect()
-    };
-    assert_eq!(paragraphs("a\r\nb\r\n\r\n\r\nc\r\n"), ["a\nb", "c"]);
-    // Blanks replace the selection too, they do not just delete it.
-    assert_eq!(paragraphs("\r\n"), ["\n"]);
-    assert_eq!(paragraphs("\t"), ["\t"]);
-    assert_eq!(paragraphs(" "), [" "]);
-}
-
-#[test]
 fn a_huge_edit_can_still_be_undone() {
     let mut document = Document::parse("a".into());
     let big = "字".repeat(4 * 1024 * 1024);

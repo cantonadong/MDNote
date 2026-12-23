@@ -193,6 +193,10 @@ impl ImageLoader {
 impl NetProvider for ImageLoader {
     fn fetch(&self, _doc_id: usize, request: Request, handler: Box<dyn NetHandler>) {
         let url = request.url.to_string();
+        // Tests have no pictures and learn so at once: what they compare must not depend on when.
+        if cfg!(test) {
+            return self.failed.lock().unwrap().push(url);
+        }
         if url.starts_with("http://") || url.starts_with("https://") {
             self.fetch_remote(url, handler);
         } else if url.starts_with(SCHEME) || url.starts_with("data:") {

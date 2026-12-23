@@ -26,7 +26,7 @@ thread_local! {
 }
 
 /// Runs `then` on the UI thread, with the window brought up to date afterwards.
-fn on_ui(then: impl FnOnce(&BlitzWindow, &mut State) + Send + 'static) {
+pub(super) fn on_ui(then: impl FnOnce(&BlitzWindow, &mut State) + Send + 'static) {
     let _ = slint::invoke_from_event_loop(move || with_app(then));
 }
 
@@ -142,7 +142,10 @@ pub(super) struct Shell {
     sync_timer: slint::Timer,
     scroll_timer: slint::Timer,
     feedback: slint::Timer,
-    pub closing: bool,
+    pub spelling: Spelling,
+    pub update: Option<mdnote_core::update::ReadyUpdate>,
+    /// Where the pointer is on the page, if it is.
+    pub pointed: Option<(f32, f32)>,
     /// What the window shows, so that only changes are set.
     shown_tabs: Rc<VecModel<TabItem>>,
     shown_rows: Rc<VecModel<TreeRow>>,
@@ -261,7 +264,9 @@ impl Shell {
             sync_timer: slint::Timer::default(),
             scroll_timer: slint::Timer::default(),
             feedback: slint::Timer::default(),
-            closing: false,
+            spelling: Spelling::default(),
+            update: None,
+            pointed: None,
             shown_tabs: Rc::default(),
             shown_rows: Rc::default(),
             shown_outline: Rc::default(),
@@ -276,6 +281,10 @@ impl Shell {
     /// The MDNote folder with the notes; `None` until one is chosen.
     pub fn root(&self) -> Option<PathBuf> {
         (!self.settings.root_dir.is_empty()).then(|| Path::new(&self.settings.root_dir).join("MDNote"))
+    }
+
+    pub fn config_path(&self) -> PathBuf {
+        self.config.clone()
     }
 
     pub fn images_dir(&self) -> Option<PathBuf> {
@@ -897,8 +906,13 @@ impl State {
         true
     }
 
-    pub fn before_exit(&self, maximized: bool) {
-        let _ = config::on_before_close(&self.shell.config, maximized, false);
+    pub fn before_exit(&self, ui: &BlitzWindow) {
+        let foreground = ui.get_foreground() && window_handle(ui).is_some_and(mdnote_core::platform::restore_maximized);
+        let _ = config::on_before_close(&self.shell.config, ui.window().is_maximized(), foreground);
+    }
+
+    pub fn any_dirty(&self) -> bool {
+        self.shell.tabs.iter().any(|t| self.dirty(t.id))
     }
 
     // The tree.
@@ -1364,6 +1378,7 @@ impl State {
             notes.entry(*block).or_default().push(blocks::Note { from: *from, to: *to, class });
         }
         self.invalid_links(&mut notes);
+        self.misspelled(&mut notes);
         notes
     }
 
@@ -1449,6 +1464,9 @@ impl State {
             }
             "toggle-sync" => self.command(ui, "save-sync"),
             "sync" => self.sync_now(true),
+            "foreground" => self.toggle_foreground(ui),
+            "update" => self.apply_update(ui),
+            "update-later" => ui.set_update_ready(false),
             _ => {}
         }
     }
@@ -1520,6 +1538,7 @@ impl State {
                 self.shell.lang = Lang::resolve(&settings.language, &system_language());
                 self.shell.settings = settings;
                 self.derive();
+                self.plan_spelling();
             }
             Err(error) => self.shell.fail("toast.saveSettingsFailed", error),
         }
@@ -1983,6 +2002,17 @@ pub(super) fn connect(ui: &BlitzWindow, state: &Rc<RefCell<State>>) {
             ui.set_block_ghost_y(y);
             let zoom = state.zoom();
             state.handle_event(ui, step, (x - ui.get_area_x()) / zoom, (y - ui.get_area_y()) / zoom);
+        });
+    });
+    ui.on_word_picked(|word| with_app(|ui, state| state.word_picked(ui, Some(&word))));
+    ui.on_word_known(|| with_app(|ui, state| state.word_picked(ui, None)));
+    ui.on_resize_window(|edge| {
+        use winit::window::ResizeDirection::*;
+        with_window(|ui| {
+            ui.window().with_winit_window(|w| match [North, South, East, West, NorthEast, NorthWest, SouthEast, SouthWest].get(edge as usize) {
+                Some(direction) => w.drag_resize_window(*direction),
+                None => w.drag_window(),
+            });
         });
     });
     ui.on_image_command(|command| with_app(|ui, state| state.picture_command(ui, &command)));

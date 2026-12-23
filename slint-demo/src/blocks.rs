@@ -1347,35 +1347,6 @@ pub fn next_grapheme(text: &str, at: usize) -> usize {
     text[at..].graphemes(true).next().map_or(at, |g| at + g.len())
 }
 
-/// Plain text from outside as paragraphs: blank lines separate them, single line breaks stay.
-pub fn paragraphs(text: &str, marks: &Marks) -> Vec<Rich> {
-    let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    let mut parts = vec![String::new()];
-    for line in text.trim_matches('\n').split('\n') {
-        let line: String = line.chars().filter(|c| *c == '\t' || !c.is_control()).collect();
-        let last = parts.last_mut().unwrap();
-        if line.trim().is_empty() {
-            if !last.is_empty() {
-                parts.push(String::new());
-            }
-        } else {
-            if !last.is_empty() {
-                last.push('\n');
-            }
-            last.push_str(&line);
-        }
-    }
-    if parts.len() == 1 && parts[0].is_empty() {
-        // Nothing but blanks: a line break, or the spaces.
-        parts[0] = if text.contains('\n') {
-            "\n".into()
-        } else {
-            text.chars().filter(|c| matches!(c, ' ' | '\t' | '\u{3000}')).collect()
-        };
-    }
-    parts.iter().map(|p| Rich::new(p, marks.clone())).collect()
-}
-
 impl Document {
     pub fn parse(source: String) -> Self {
         let head = if source.starts_with('\u{feff}') { "\u{feff}" } else { "" };

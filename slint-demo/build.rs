@@ -40,7 +40,7 @@ fn style_block(source: &str) -> &str {
 }
 
 fn main() {
-    slint_build::compile("ui/demo.slint").unwrap();
+    slint_build::compile("ui/app.slint").unwrap();
 
     // Reuse the current editor's stylesheet so the Blitz view matches the existing look.
     // The old frontend stays as the visual reference until replacement sign-off (see spec).
