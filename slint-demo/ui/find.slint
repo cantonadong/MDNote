@@ -1,3 +1,4 @@
+import { FieldMenu } from "field-menu.slint";
 import { Theme } from "theme.slint";
 import { Texts } from "texts.slint";
 import { Icon } from "icon.slint";
@@ -105,29 +106,37 @@ export component FindReplace inherits Rectangle {
                     overflow: elide;
                 }
 
-                query-input := TextInput {
+                FieldMenu {
                     x: 8px + Theme.line;
                     width: max(0px, parent.width - 16px - 2 * Theme.line);
                     height: parent.height;
-                    text <=> root.query;
-                    font-size: 13px;
-                    color: Theme.text-primary;
-                    single-line: true;
-                    selection-background-color: Theme.selected-bg;
-                    selection-foreground-color: #ffffff;
-                    vertical-alignment: center;
-                    edited => { root.query-changed(self.text); }
-                    key-pressed(event) => {
-                        if event.text == Key.Return {
-                            if event.modifiers.shift { root.prev(); }
-                            else { root.next(); }
-                            return accept;
+                    cut => { query-input.cut(); query-input.focus(); }
+                    copy => { query-input.copy(); query-input.focus(); }
+                    paste => { query-input.paste(); query-input.focus(); }
+                    select-all => { query-input.select-all(); query-input.focus(); }
+                    query-input := TextInput {
+                        width: 100%;
+                        height: 100%;
+                        text <=> root.query;
+                        font-size: 13px;
+                        color: Theme.text-primary;
+                        single-line: true;
+                        selection-background-color: Theme.selected-bg;
+                        selection-foreground-color: #ffffff;
+                        vertical-alignment: center;
+                        edited => { root.query-changed(self.text); }
+                        key-pressed(event) => {
+                            if event.text == Key.Return {
+                                if event.modifiers.shift { root.prev(); }
+                                else { root.next(); }
+                                return accept;
+                            }
+                            if event.text == Key.Escape {
+                                root.close();
+                                return accept;
+                            }
+                            return reject;
                         }
-                        if event.text == Key.Escape {
-                            root.close();
-                            return accept;
-                        }
-                        return reject;
                     }
                 }
             }
@@ -208,27 +217,35 @@ export component FindReplace inherits Rectangle {
                     overflow: elide;
                 }
 
-                replace-input := TextInput {
+                FieldMenu {
                     x: 8px + Theme.line;
                     width: max(0px, parent.width - 16px - 2 * Theme.line);
                     height: parent.height;
-                    text <=> root.replacement;
-                    font-size: 13px;
-                    color: Theme.text-primary;
-                    single-line: true;
-                    selection-background-color: Theme.selected-bg;
-                    selection-foreground-color: #ffffff;
-                    vertical-alignment: center;
-                    key-pressed(event) => {
-                        if event.text == Key.Return {
-                            root.replace-one();
-                            return accept;
+                    cut => { replace-input.cut(); replace-input.focus(); }
+                    copy => { replace-input.copy(); replace-input.focus(); }
+                    paste => { replace-input.paste(); replace-input.focus(); }
+                    select-all => { replace-input.select-all(); replace-input.focus(); }
+                    replace-input := TextInput {
+                        width: 100%;
+                        height: 100%;
+                        text <=> root.replacement;
+                        font-size: 13px;
+                        color: Theme.text-primary;
+                        single-line: true;
+                        selection-background-color: Theme.selected-bg;
+                        selection-foreground-color: #ffffff;
+                        vertical-alignment: center;
+                        key-pressed(event) => {
+                            if event.text == Key.Return {
+                                root.replace-one();
+                                return accept;
+                            }
+                            if event.text == Key.Escape {
+                                root.close();
+                                return accept;
+                            }
+                            return reject;
                         }
-                        if event.text == Key.Escape {
-                            root.close();
-                            return accept;
-                        }
-                        return reject;
                     }
                 }
             }

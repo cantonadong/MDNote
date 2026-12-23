@@ -1,0 +1,23 @@
+import { Texts } from "texts.slint";
+
+// The right-click menu that the browser gave every input.
+export component FieldMenu {
+    in property <bool> secret;
+    callback cut();
+    callback copy();
+    callback paste();
+    callback select-all();
+    area := ContextMenuArea {
+        Menu {
+            MenuItem { title: Texts.get("textMenu.cut", Texts.language); enabled: !root.secret; activated => { root.cut(); } }
+            MenuItem { title: Texts.get("textMenu.copy", Texts.language); enabled: !root.secret; activated => { root.copy(); } }
+            MenuItem { title: Texts.get("textMenu.paste", Texts.language); activated => { root.paste(); } }
+            MenuSeparator {}
+            MenuItem { title: Texts.get("textMenu.selectAll", Texts.language); activated => { root.select-all(); } }
+        }
+        // Directly in the area they make the Slint compiler panic.
+        Rectangle {
+            @children
+        }
+    }
+}
