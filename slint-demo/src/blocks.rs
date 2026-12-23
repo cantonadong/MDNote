@@ -1,16 +1,18 @@
 //! The note as a list of blocks: the content the editor owns, its edit operations and history.
 //!
-//! Every change is a `Splice` (replace a run of sibling blocks), so undo, the Blitz view and the
-//! modified state only have to understand that one operation. Whatever the editor does not
-//! understand becomes an `Opaque` block: shown, copied and saved verbatim, never edited.
+//! Every change is a `Splice` (replace a run of top-level blocks; edit.rs makes them), so undo
+//! and the modified state only have to understand that one operation. Whatever the editor does
+//! not understand becomes an `Opaque` block: shown, copied and saved verbatim, never edited.
 
 use crate::tiptap_dom::{self, Spaces, TRAILING_BREAK, escape_attr, escape_text};
+use ego_tree::NodeRef;
 use html5gum::{DefaultEmitter, Token, Tokenizer};
 use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, TagEnd, html};
 use scraper::{ElementRef, Html, Node};
 use std::{
     cell::Cell,
     collections::VecDeque,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use unicode_segmentation::UnicodeSegmentation;
@@ -18,12 +20,68 @@ use unicode_segmentation::UnicodeSegmentation;
 /// Unique for the session, never reused.
 pub type BlockId = u64;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A picture block (nodes/image.ts).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Picture {
+    pub src: String,
+    pub alt: String,
+    pub centered: bool,
+    /// Percent of the text column.
+    pub width: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
     Paragraph,
     Heading(u8),
+    /// The language, if the note names one.
+    Code(Option<String>),
+    /// A toggle's title, its first child.
+    Summary,
+    Rule,
+    Image(Picture),
+    Bullet { tight: bool },
+    Ordered { start: u64, tight: bool },
+    Tasks,
+    Item,
+    Task(bool),
+    Quote,
+    /// Whether it is open.
+    Toggle(bool),
+    Callout,
+    /// The stored count, which only the style sheet uses.
+    Columns(u32),
+    Column,
     /// Read-only: anything the editor cannot represent without losing something.
     Opaque,
+}
+
+impl Kind {
+    pub fn is_text(&self) -> bool {
+        matches!(self, Self::Paragraph | Self::Heading(_) | Self::Code(_) | Self::Summary)
+    }
+
+    /// Selected as a whole.
+    pub fn atom(&self) -> bool {
+        matches!(self, Self::Rule | Self::Image(_))
+    }
+
+    pub fn container(&self) -> bool {
+        !self.is_text() && !self.atom() && *self != Self::Opaque
+    }
+
+    pub fn is_list(&self) -> bool {
+        matches!(self, Self::Bullet { .. } | Self::Ordered { .. } | Self::Tasks)
+    }
+
+    pub fn is_item(&self) -> bool {
+        matches!(self, Self::Item | Self::Task(_))
+    }
+
+    /// What Enter makes of the second half of an item.
+    pub fn split(&self) -> Self {
+        if matches!(self, Self::Task(_)) { Self::Task(false) } else { self.clone() }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -250,7 +308,7 @@ impl Rich {
     }
 
     /// Formatting of the character that starts at `offset`.
-    fn marks_after(&self, offset: usize) -> Marks {
+    pub fn marks_after(&self, offset: usize) -> Marks {
         self.slice(offset, self.len()).0.into_iter().next().map(|(_, m)| m).unwrap_or_default()
     }
 
@@ -313,34 +371,57 @@ pub struct Source {
     pub index: usize,
 }
 
+/// A block and everything in it. Trees share the parts they have in common.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Block {
     pub id: BlockId,
     pub kind: Kind,
     /// Text blocks only.
     pub text: Rich,
-    /// Container blocks only (stage 2).
-    pub children: Vec<Block>,
+    /// Containers only.
+    pub children: Nodes,
+    /// Top-level blocks only.
     pub source: Option<Source>,
     /// `Opaque` only: what tiptap_dom shows.
     pub markup: String,
 }
 
+pub type Nodes = Vec<Arc<Block>>;
+
 impl Block {
+    fn new(kind: Kind, text: Rich, children: Nodes) -> Self {
+        Self { id: 0, kind, text, children, source: None, markup: String::new() }
+    }
+
     pub fn editable(&self) -> bool {
         self.kind != Kind::Opaque
     }
 
-    pub fn tag(&self) -> &'static str {
-        match self.kind {
-            Kind::Heading(n) => ["h1", "h2", "h3", "h4", "h5", "h6"][(n as usize - 1).min(5)],
-            _ => "p",
+    /// Equal but for where it came from.
+    pub fn same(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.kind == other.kind
+            && self.text == other.text
+            && self.markup == other.markup
+            && self.children.len() == other.children.len()
+            && self.children.iter().zip(&other.children).all(|(a, b)| Arc::ptr_eq(a, b) || a.same(b))
+    }
+
+    /// Adds text at the end, in the formatting this block can hold.
+    pub fn append(&mut self, text: &Rich) {
+        if matches!(self.kind, Kind::Code(_)) {
+            self.text.push(&text.text(), &Marks::default());
+        } else {
+            self.text.append(text);
         }
     }
 
-    /// The content of an editable block's element, written from the model as is: collapsing
-    /// here would lose spaces the user just typed.
+    /// The content of a text block's element, written from the model as is: collapsing here would
+    /// lose spaces the user just typed.
     pub fn inner_html(&self, composing: Option<(usize, usize)>) -> String {
+        if let Kind::Code(language) = &self.kind {
+            return tiptap_dom::code_text(language.as_deref(), &self.text.text(), composing);
+        }
         let mut html = self.text.html(composing);
         if self.text.is_empty() || self.text.0.last().is_some_and(|(t, _)| t.ends_with('\n')) {
             html.push_str(TRAILING_BREAK);
@@ -348,13 +429,66 @@ impl Block {
         html
     }
 
+    /// What surrounds the content in the editor's DOM.
+    pub fn frame(&self) -> (String, &'static str) {
+        let list = |tag: &str, start: u64, tight: bool| {
+            let start = if start == 1 { String::new() } else { format!(" start=\"{start}\"") };
+            format!("<{tag}{start}{}>", if tight { " class=\"tight\" data-tight=\"true\"" } else { "" })
+        };
+        match &self.kind {
+            Kind::Paragraph => ("<p>".into(), "</p>"),
+            Kind::Heading(n) => {
+                let close = ["</h1>", "</h2>", "</h3>", "</h4>", "</h5>", "</h6>"][(*n as usize - 1).min(5)];
+                (close.replace('/', ""), close)
+            }
+            Kind::Summary => (
+                "<summary><span class=\"toggle-icon\" contenteditable=\"false\"></span><span class=\"toggle-title\">".into(),
+                "</span></summary>",
+            ),
+            Kind::Bullet { tight } => (list("ul", 1, *tight), "</ul>"),
+            Kind::Ordered { start, tight } => (list("ol", *start, *tight), "</ol>"),
+            Kind::Tasks => ("<ul data-type=\"taskList\">".into(), "</ul>"),
+            Kind::Item => ("<li>".into(), "</li>"),
+            Kind::Task(checked) => (tiptap_dom::task_open(*checked), "</div></li>"),
+            Kind::Quote => ("<blockquote>".into(), "</blockquote>"),
+            Kind::Toggle(open) => (
+                format!("<details class=\"toggle-list\"{}>", if *open { " open=\"\"" } else { "" }),
+                "</details>",
+            ),
+            Kind::Callout => ("<div data-type=\"callout\">".into(), "</div>"),
+            Kind::Columns(count) => (format!("<div data-count=\"{count}\" data-type=\"columns\">"), "</div>"),
+            Kind::Column => ("<div data-type=\"column\">".into(), "</div>"),
+            Kind::Code(_) | Kind::Rule | Kind::Image(_) | Kind::Opaque => (String::new(), ""),
+        }
+    }
+
     /// The block's DOM, and how many top-level nodes it has.
     pub fn html(&self) -> (String, usize) {
         if !self.editable() {
             return tiptap_dom::render(&self.markup);
         }
-        let tag = self.tag();
-        (format!("<{tag}>{}</{tag}>", self.inner_html(None)), 1)
+        let mut out = String::new();
+        self.write_html(&mut out);
+        (out, 1)
+    }
+
+    fn write_html(&self, out: &mut String) {
+        match &self.kind {
+            Kind::Rule => out.push_str("<hr>"),
+            Kind::Image(picture) => tiptap_dom::picture(out, picture),
+            Kind::Code(language) => tiptap_dom::code(out, language.as_deref(), &self.text.text()),
+            _ => {
+                let (open, close) = self.frame();
+                out.push_str(&open);
+                if self.kind.is_text() {
+                    out.push_str(&self.inner_html(None));
+                }
+                for child in &self.children {
+                    child.write_html(out);
+                }
+                out.push_str(close);
+            }
+        }
     }
 
     fn cost(&self) -> usize {
@@ -362,12 +496,81 @@ impl Block {
             + self.text.cost()
             + self.markup.capacity()
             + self.source.as_ref().map_or(0, |s| s.prefix.capacity() + s.text.capacity())
-            + self.children.iter().map(Block::cost).sum::<usize>()
+            // Children another tree holds as well cost nothing extra here.
+            + self.children.iter().filter(|c| Arc::strong_count(c) == 1).map(|c| c.cost()).sum::<usize>()
+            + self.children.capacity() * size_of::<Arc<Block>>()
     }
+}
+
+/// Where a block is: the index at every level.
+pub fn find(blocks: &[Arc<Block>], id: BlockId) -> Option<Vec<usize>> {
+    fn search(blocks: &[Arc<Block>], id: BlockId, path: &mut Vec<usize>) -> bool {
+        for (i, block) in blocks.iter().enumerate() {
+            path.push(i);
+            if block.id == id || search(&block.children, id, path) {
+                return true;
+            }
+            path.pop();
+        }
+        false
+    }
+    let mut path = Vec::new();
+    search(blocks, id, &mut path).then_some(path)
+}
+
+pub fn at<'a>(blocks: &'a [Arc<Block>], path: &[usize]) -> &'a Block {
+    let mut block = &blocks[path[0]];
+    for i in &path[1..] {
+        block = &block.children[*i];
+    }
+    block
+}
+
+/// The blocks that have no blocks inside, in document order.
+pub fn leaves(blocks: &[Arc<Block>]) -> Vec<&Arc<Block>> {
+    fn collect<'a>(blocks: &'a [Arc<Block>], out: &mut Vec<&'a Arc<Block>>) {
+        for block in blocks {
+            if block.kind.container() {
+                collect(&block.children, out);
+            } else {
+                out.push(block);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    collect(blocks, &mut out);
+    out
+}
+
+/// The same for a single block, which may itself be one.
+pub fn leaves_of(block: &Block) -> Vec<&Block> {
+    if !block.kind.container() {
+        return vec![block];
+    }
+    leaves(&block.children).into_iter().map(|b| &**b).collect()
+}
+
+/// The leaves the caret can be in: what can be edited and is not inside a closed toggle.
+pub fn visible(blocks: &[Arc<Block>]) -> Vec<&Arc<Block>> {
+    fn collect<'a>(blocks: &'a [Arc<Block>], out: &mut Vec<&'a Arc<Block>>) {
+        for block in blocks {
+            if block.kind == Kind::Toggle(false) {
+                collect(&block.children[..1], out);
+            } else if block.kind.container() {
+                collect(&block.children, out);
+            } else if block.editable() {
+                out.push(block);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    collect(blocks, &mut out);
+    out
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Pos {
+    /// A text block, or a rule or picture (which is then selected as a whole).
     pub block: BlockId,
     /// UTF-8 bytes into the block's text.
     pub offset: usize,
@@ -390,23 +593,17 @@ impl Selection {
     }
 }
 
-/// Replaces consecutive children of `parent` (`None`: the document itself).
+/// Replaces consecutive top-level blocks.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Splice {
-    pub parent: Option<BlockId>,
     pub at: usize,
-    pub removed: Vec<Block>,
-    pub inserted: Vec<Block>,
+    pub removed: Nodes,
+    pub inserted: Nodes,
 }
 
 impl Splice {
     fn inverse(&self) -> Self {
-        Self {
-            parent: self.parent,
-            at: self.at,
-            removed: self.inserted.clone(),
-            inserted: self.removed.clone(),
-        }
+        Self { at: self.at, removed: self.inserted.clone(), inserted: self.removed.clone() }
     }
 }
 
@@ -435,13 +632,11 @@ pub struct ReadOnly;
 pub struct Piece {
     pub prefix: String,
     pub text: String,
-    pub markup: String,
-    pub kind: Kind,
-    pub rich: Rich,
+    pub block: Block,
 }
 
 pub struct Document {
-    pub blocks: Vec<Block>,
+    pub blocks: Nodes,
     pub selection: Selection,
     /// The file content the edits are based on; the conflict baseline when saving.
     pub saved: String,
@@ -570,13 +765,8 @@ pub fn split(source: &str) -> (Vec<Piece>, String) {
         }
     }
     let mut pieces = Vec::with_capacity(raws.len());
-    let hidden = |text: &str| Piece {
-        prefix: String::new(),
-        text: text.into(),
-        markup: String::new(),
-        kind: Kind::Opaque,
-        rich: Rich::default(),
-    };
+    let opaque = |markup: String| Block { markup, ..Block::new(Kind::Opaque, Rich::default(), Vec::new()) };
+    let hidden = |text: &str| Piece { prefix: String::new(), text: text.into(), block: opaque(String::new()) };
     for raw in raws {
         let mut prefix = &source[raw.prefix..raw.start];
         // Link definitions produce no output; keep them as an invisible block.
@@ -584,13 +774,10 @@ pub fn split(source: &str) -> (Vec<Piece>, String) {
             pieces.push(hidden(prefix));
             prefix = "";
         }
-        let parsed = editable(&raw.markup);
         pieces.push(Piece {
             prefix: prefix.into(),
             text: source[raw.start..raw.end].into(),
-            markup: if parsed.is_some() { String::new() } else { raw.markup },
-            kind: parsed.as_ref().map_or(Kind::Opaque, |p| p.0),
-            rich: parsed.map(|p| p.1).unwrap_or_default(),
+            block: read(&raw.markup).unwrap_or_else(|| opaque(raw.markup)),
         });
     }
     if tail.trim().is_empty() {
@@ -600,27 +787,171 @@ pub fn split(source: &str) -> (Vec<Piece>, String) {
     (pieces, String::new())
 }
 
-/// Reads a paragraph or heading the model represents completely; `None` for everything else.
-fn editable(markup: &str) -> Option<(Kind, Rich)> {
-    let fragment = Html::parse_fragment(markup);
-    let mut only = None;
-    for node in fragment.root_element().children() {
-        match node.value() {
-            Node::Text(text) if text.trim().is_empty() => {}
-            Node::Element(_) if only.is_none() => only = ElementRef::wrap(node),
-            _ => return None,
-        }
-    }
-    let element = only?;
-    let kind = match element.value().name() {
-        "p" => Kind::Paragraph,
-        name @ ("h1" | "h2" | "h3" | "h4" | "h5" | "h6") => Kind::Heading(name.as_bytes()[1] - b'0'),
-        _ => return None,
-    };
-    let marker = kind == Kind::Paragraph && element.children().next().is_none();
-    if element.value().attrs().any(|(key, _)| !(marker && key == "data-mdnote-empty")) {
+/// Reads a block the model represents completely; `None` for everything else.
+fn read(markup: &str) -> Option<Block> {
+    let raw = Html::parse_fragment(markup);
+    if !raw.root_element().children().all(complete) {
         return None;
     }
+    // The editor's DOM has one shape for the many ways to write the same thing.
+    let (shown, count) = tiptap_dom::render(markup);
+    let page = Html::parse_fragment(&shown);
+    let mut blocks = read_all(page.root_element())?;
+    (count == 1 && blocks.len() == 1).then(|| Arc::unwrap_or_clone(blocks.remove(0)))
+}
+
+/// Whether tiptap_dom::render shows everything `node` says, so that nothing would go unnoticed.
+fn complete(node: NodeRef<'_, Node>) -> bool {
+    let Some(element) = ElementRef::wrap(node) else {
+        return matches!(node.value(), Node::Text(_));
+    };
+    let value = element.value();
+    let name = value.name();
+    let only = |names: &[&str]| value.attrs().all(|(k, _)| names.contains(&k));
+    let elements = || element.children().filter_map(ElementRef::wrap);
+    let no_text = || !element.children().any(|n| matches!(n.value(), Node::Text(t) if !t.trim().is_empty()));
+    let fine = match name {
+        "p" => {
+            let marker = value.attr("data-mdnote-empty").is_some();
+            let picture = elements().any(|e| e.value().name() == "img");
+            (!marker || element.children().next().is_none()) && (!picture || only(&[]))
+        }
+        "ul" | "ol" => {
+            only(&["class", "data-tight", "data-type", "start"]) && no_text() && elements().all(|e| e.value().name() == "li")
+        }
+        "li" => only(&["class", "data-checked", "data-type"]),
+        "label" => {
+            only(&[]) && elements().all(|e| match e.value().name() {
+                "input" => true,
+                "span" => e.children().next().is_none() && e.value().attrs().next().is_none(),
+                _ => false,
+            })
+        }
+        "input" => value.attr("type") == Some("checkbox") && only(&["type", "checked", "disabled", "class"]),
+        "details" => {
+            only(&["open", "class"])
+                && value.attr("class").is_none_or(|c| c == "toggle-list")
+                && elements().next().is_some_and(|e| e.value().name() == "summary")
+                && elements().filter(|e| e.value().name() == "summary").count() == 1
+        }
+        "summary" => only(&[]) && value.attrs().next().is_none(),
+        "pre" => {
+            let mut inside = elements();
+            only(&[]) && no_text() && inside.next().is_some_and(|c| {
+                c.value().name() == "code"
+                    && c.value().attrs().all(|(k, v)| k == "class" && v.starts_with("language-") && !v.contains(' '))
+                    && c.children().all(|n| matches!(n.value(), Node::Text(_)))
+            }) && inside.next().is_none()
+        }
+        "figure" => {
+            value.attr("data-type") == Some("mdnote-image")
+                && only(&["data-type", "class", "data-src", "data-centered", "data-width-percent", "data-invalid", "alt"])
+                && value.attr("data-src").is_some_and(|s| !s.is_empty())
+                && element.descendants().skip(1).filter_map(ElementRef::wrap).all(|e| {
+                    matches!(e.value().name(), "span" | "img" | "figcaption")
+                })
+        }
+        "img" => only(&["src", "alt"]),
+        "hr" => only(&[]),
+        "table" => false,
+        _ => true,
+    };
+    // What a figure and a code block hold has been looked at.
+    fine && (matches!(name, "figure" | "pre") || element.children().all(complete))
+}
+
+/// Reads the blocks inside an element of the editor's DOM.
+fn read_all(parent: ElementRef<'_>) -> Option<Nodes> {
+    parent.children().map(|node| read_block(ElementRef::wrap(node)?).map(Arc::new)).collect()
+}
+
+fn read_block(element: ElementRef<'_>) -> Option<Block> {
+    let value = element.value();
+    let attr = |name: &str| value.attr(name);
+    let only = |names: &[&str]| value.attrs().all(|(k, _)| names.contains(&k));
+    let plain = only(&[]);
+    let empty = || Arc::new(Block::new(Kind::Paragraph, Rich::default(), Vec::new()));
+    let with = |kind: Kind, mut children: Nodes| {
+        if children.is_empty() {
+            children.push(empty());
+        }
+        Some(Block::new(kind, Rich::default(), children))
+    };
+    let tight = match (attr("class"), attr("data-tight")) {
+        (None, None) => Some(false),
+        (Some("tight"), Some("true")) => Some(true),
+        _ => None,
+    };
+    let items = |task: bool| -> Option<Nodes> {
+        let items: Nodes = element
+            .children()
+            .map(|node| {
+                let item = ElementRef::wrap(node)?;
+                let (kind, body) = if task {
+                    let body = item.children().filter_map(ElementRef::wrap).nth(1)?;
+                    (Kind::Task(item.value().attr("data-checked") == Some("true")), body)
+                } else {
+                    (item.value().attrs().next().is_none().then_some(Kind::Item)?, item)
+                };
+                let mut children = read_all(body)?;
+                if children.is_empty() {
+                    children.push(empty());
+                }
+                // The old schema wants text first.
+                (children[0].kind == Kind::Paragraph).then(|| Arc::new(Block::new(kind, Rich::default(), children)))
+            })
+            .collect::<Option<_>>()?;
+        (!items.is_empty()).then_some(items)
+    };
+    match value.name() {
+        "p" if plain => Some(Block::new(Kind::Paragraph, read_text(element)?, Vec::new())),
+        name @ ("h1" | "h2" | "h3" | "h4" | "h5" | "h6") if plain => {
+            Some(Block::new(Kind::Heading(name.as_bytes()[1] - b'0'), read_text(element)?, Vec::new()))
+        }
+        "ul" if attr("data-type") == Some("taskList") => {
+            Some(Block::new(Kind::Tasks, Rich::default(), items(true)?))
+        }
+        "ul" if only(&["class", "data-tight"]) => {
+            Some(Block::new(Kind::Bullet { tight: tight? }, Rich::default(), items(false)?))
+        }
+        "ol" if only(&["class", "data-tight", "start"]) => {
+            let start = attr("start").map_or(Some(1), |s| s.parse().ok())?;
+            Some(Block::new(Kind::Ordered { start, tight: tight? }, Rich::default(), items(false)?))
+        }
+        "blockquote" if plain => with(Kind::Quote, read_all(element)?),
+        "div" if attr("data-type") == Some("callout") && only(&["data-type"]) => with(Kind::Callout, read_all(element)?),
+        "div" if attr("data-type") == Some("columns") && only(&["data-type", "data-count"]) => {
+            let columns = read_all(element)?;
+            let count = attr("data-count").and_then(|c| c.parse().ok()).filter(|c| *c > 0).unwrap_or(2);
+            (!columns.is_empty() && columns.iter().all(|c| c.kind == Kind::Column))
+                .then(|| Block::new(Kind::Columns(count), Rich::default(), columns))
+        }
+        "div" if attr("data-type") == Some("column") && only(&["data-type"]) => with(Kind::Column, read_all(element)?),
+        "div" if attr("class") == Some("code-block-shell") => {
+            let code = element.descendants().filter_map(ElementRef::wrap).find(|e| e.value().name() == "code")?;
+            let language = code.value().attr("class").and_then(|c| c.strip_prefix("language-")).map(String::from);
+            let text: String = code.text().collect();
+            Some(Block::new(Kind::Code(language), Rich::new(&text, Marks::default()), Vec::new()))
+        }
+        "details" => {
+            let mut parts = element.children().map(ElementRef::wrap);
+            let title = parts.next()??.children().filter_map(ElementRef::wrap).nth(1)?;
+            let mut children = vec![Arc::new(Block::new(Kind::Summary, read_text(title)?, Vec::new()))];
+            for part in parts {
+                children.push(Arc::new(read_block(part?)?));
+            }
+            if children.len() == 1 {
+                children.push(empty());
+            }
+            Some(Block::new(Kind::Toggle(attr("open").is_some()), Rich::default(), children))
+        }
+        "hr" if plain => Some(Block::new(Kind::Rule, Rich::default(), Vec::new())),
+        "figure" => Some(Block::new(Kind::Image(tiptap_dom::read_picture(element)?), Rich::default(), Vec::new())),
+        _ => None,
+    }
+}
+
+fn read_text(element: ElementRef<'_>) -> Option<Rich> {
     let mut rich = Rich::default();
     inline(element, &Marks::default(), &mut rich, &mut Spaces::new())?;
     // ProseMirror drops the space that would end the block.
@@ -632,7 +963,7 @@ fn editable(markup: &str) -> Option<(Kind, Rich)> {
             rich.0.pop();
         }
     }
-    Some((kind, rich))
+    Some(rich)
 }
 
 fn inline(parent: ElementRef<'_>, marks: &Marks, out: &mut Rich, spaces: &mut Spaces) -> Option<()> {
@@ -642,6 +973,9 @@ fn inline(parent: ElementRef<'_>, marks: &Marks, out: &mut Rich, spaces: &mut Sp
             Node::Element(value) => {
                 spaces.element(value.name());
                 if value.name() == "br" {
+                    if value.attr("class") == Some("ProseMirror-trailingBreak") {
+                        continue;
+                    }
                     if value.attrs().next().is_some() {
                         return None;
                     }
@@ -764,15 +1098,6 @@ pub fn paragraphs(text: &str, marks: &Marks) -> Vec<Rich> {
     parts.iter().map(|p| Rich::new(p, marks.clone())).collect()
 }
 
-/// The blocks a selection spans, in document order.
-#[derive(Clone, Copy, Debug)]
-pub struct Span {
-    pub start: usize,
-    pub from: usize,
-    pub end: usize,
-    pub to: usize,
-}
-
 impl Document {
     pub fn parse(source: String) -> Self {
         let head = if source.starts_with('\u{feff}') { "\u{feff}" } else { "" };
@@ -782,28 +1107,24 @@ impl Document {
             pieces.push(Piece {
                 prefix: String::new(),
                 text: std::mem::take(&mut tail),
-                markup: String::new(),
-                kind: Kind::Paragraph,
-                rich: Rich::default(),
+                block: Block::new(Kind::Paragraph, Rich::default(), Vec::new()),
             });
         }
         let sealed = pieces.last().is_some_and(|last| {
-            last.kind == Kind::Opaque && split(&format!("{}\n\nx", last.text)).0.last().is_none_or(|p| p.text != "x")
+            matches!(last.block.kind, Kind::Opaque | Kind::Code(_))
+                && split(&format!("{}\n\nx", last.text)).0.last().is_none_or(|p| p.text != "x")
         });
         let count = pieces.len();
-        let blocks: Vec<Block> = pieces
+        let next_id = Cell::new(1);
+        let blocks: Nodes = pieces
             .into_iter()
             .enumerate()
-            .map(|(index, piece)| Block {
-                id: index as BlockId + 1,
-                kind: piece.kind,
-                text: piece.rich,
-                children: Vec::new(),
-                source: Some(Source { prefix: piece.prefix, text: piece.text, index }),
-                markup: piece.markup,
+            .map(|(index, piece)| {
+                let source = Some(Source { prefix: piece.prefix, text: piece.text, index });
+                Arc::new(Block { source, ..numbered(piece.block, &next_id) })
             })
             .collect();
-        let first = blocks.iter().find(|b| b.editable()).map_or(blocks[0].id, |b| b.id);
+        let first = leaves(&blocks).iter().find(|b| b.kind.is_text()).map_or(blocks[0].id, |b| b.id);
         Self {
             blocks,
             selection: Selection::caret(first, 0),
@@ -812,7 +1133,7 @@ impl Document {
             count,
             sealed,
             saved: source,
-            next_id: Cell::new(count as BlockId + 1),
+            next_id,
             undo: VecDeque::new(),
             redo: Vec::new(),
             state: 0,
@@ -821,267 +1142,51 @@ impl Document {
         }
     }
 
-    fn block(&self, kind: Kind, text: Rich) -> Block {
+    pub(crate) fn block(&self, kind: Kind, text: Rich, children: Nodes) -> Arc<Block> {
         let id = self.next_id.get();
         self.next_id.set(id + 1);
-        Block { id, kind, text, children: Vec::new(), source: None, markup: String::new() }
+        Arc::new(Block { id, ..Block::new(kind, text, children) })
     }
 
-    /// `block` with this content; it keeps its bytes in the file if that is what it had.
-    fn with(block: &Block, kind: Kind, text: Rich) -> Block {
-        if block.kind == kind && block.text == text {
-            return block.clone();
-        }
-        Block { kind, text, source: None, ..block.clone() }
-    }
-
-    pub fn index(&self, id: BlockId) -> Option<usize> {
-        self.blocks.iter().position(|b| b.id == id)
-    }
-
-    /// The selection in document order, offsets kept inside the text.
-    pub fn span(&self, selection: Selection) -> Option<Span> {
-        let resolve = |pos: Pos| {
-            let index = self.index(pos.block)?;
-            Some((index, pos.offset.min(self.blocks[index].text.len())))
-        };
-        let (a, b) = (resolve(selection.anchor)?, resolve(selection.focus)?);
-        let ((start, from), (end, to)) = if a <= b { (a, b) } else { (b, a) };
-        Some(Span { start, from, end, to })
-    }
-
-    /// Like `span`, but only if every block in it can be edited.
-    fn editable_span(&self, selection: Selection) -> Result<Span, ReadOnly> {
-        let span = self.span(selection).ok_or(ReadOnly)?;
-        if self.blocks[span.start..=span.end].iter().all(Block::editable) {
-            Ok(span)
-        } else {
-            Err(ReadOnly)
-        }
-    }
-
-    fn revision(&self, at: usize, count: usize, inserted: Vec<Block>, after: Selection) -> Revision {
-        let removed = &self.blocks[at..at + count];
-        let same = removed.len() == inserted.len()
-            && removed.iter().zip(&inserted).all(|(a, b)| a.id == b.id && a.kind == b.kind && a.text == b.text);
-        let splices = if same {
-            Vec::new()
-        } else {
-            vec![Splice { parent: None, at, removed: removed.to_vec(), inserted }]
-        };
-        Revision { splices, before: self.selection, after }
-    }
-
-    /// Text typed over `selection` takes these marks.
-    pub fn marks_for(&self, selection: Selection) -> Marks {
-        let Some(span) = self.span(selection) else { return Marks::default() };
-        let text = &self.blocks[span.start].text;
-        if (span.start, span.from) == (span.end, span.to) {
-            text.marks_at(span.from)
-        } else {
-            text.marks_after(span.from)
-        }
-    }
-
-    pub fn replace(&self, selection: Selection, text: &str, marks: &Marks) -> Result<Revision, ReadOnly> {
-        self.replace_rich(selection, &[Rich::new(text, marks.clone())])
-    }
-
-    /// Replaces the selection with `parts`, one per paragraph (at least one; an empty one
-    /// deletes).
-    pub fn replace_rich(&self, selection: Selection, parts: &[Rich]) -> Result<Revision, ReadOnly> {
-        let span = self.editable_span(selection)?;
-        let (first, last) = (&self.blocks[span.start], &self.blocks[span.end]);
-        let mut head = first.text.slice(0, span.from);
-        let rest = last.text.slice(span.to, last.text.len());
-        let count = span.end - span.start + 1;
-        let [middle @ .., end] = parts else { return Err(ReadOnly) };
-        if let [start, middle @ ..] = middle {
-            head.append(start);
-            let mut blocks = vec![Self::with(first, first.kind, head)];
-            blocks.extend(middle.iter().map(|p| self.block(Kind::Paragraph, p.clone())));
-            let mut text = end.clone();
-            let caret = text.len();
-            text.append(&rest);
-            blocks.push(self.block(Kind::Paragraph, text));
-            let after = Selection::caret(blocks.last().unwrap().id, caret);
-            return Ok(self.revision(span.start, count, blocks, after));
-        }
-        // Deleting from the very start of a block into another one leaves the other block.
-        let keep = if end.is_empty() && count > 1 && span.from == 0 && !rest.is_empty() { last } else { first };
-        head.append(end);
-        let caret = head.len();
-        head.append(&rest);
-        let block = Self::with(keep, keep.kind, head);
-        let after = Selection::caret(block.id, caret);
-        Ok(self.revision(span.start, count, vec![block], after))
-    }
-
-    /// Enter.
-    pub fn split(&self, selection: Selection) -> Result<Revision, ReadOnly> {
-        let span = self.editable_span(selection)?;
-        let (first, last) = (&self.blocks[span.start], &self.blocks[span.end]);
-        let left = first.text.slice(0, span.from);
-        let right = last.text.slice(span.to, last.text.len());
-        // After the end of a heading comes a paragraph; before its start, too.
-        let after_end = right.is_empty();
-        let left_kind = if left.is_empty() && !after_end { Kind::Paragraph } else { first.kind };
-        let right_kind = if after_end { Kind::Paragraph } else { first.kind };
-        // The side that got all of the old block is the old block.
-        let right = if !after_end && last.kind == right_kind && last.text == right {
-            last.clone()
-        } else {
-            self.block(right_kind, right)
-        };
-        let left = if right.id == first.id {
-            self.block(left_kind, left)
-        } else {
-            Self::with(first, left_kind, left)
-        };
-        let after = Selection::caret(right.id, 0);
-        Ok(self.revision(span.start, span.end - span.start + 1, vec![left, right], after))
-    }
-
-    pub fn delete_backward(&self, selection: Selection) -> Result<Revision, ReadOnly> {
-        let span = self.editable_span(selection)?;
-        if !selection.collapsed() {
-            return self.replace(selection, "", &Marks::default());
-        }
-        let block = &self.blocks[span.start];
-        if span.from > 0 {
-            let start = previous_grapheme(&block.text.text(), span.from);
-            let anchor = Pos { block: block.id, offset: start };
-            let focus = Pos { block: block.id, offset: span.from };
-            return self.replace(Selection { anchor, focus }, "", &Marks::default());
-        }
-        if span.start == 0 {
-            // An empty heading at the top of the note becomes a paragraph.
-            if block.text.is_empty() {
-                let block = Block { kind: Kind::Paragraph, source: None, ..block.clone() };
-                let after = Selection::caret(block.id, 0);
-                return Ok(self.revision(0, 1, vec![block], after));
-            }
-            return Ok(self.revision(0, 0, Vec::new(), selection));
-        }
-        self.join(span.start - 1, selection)
-    }
-
-    pub fn delete_forward(&self, selection: Selection) -> Result<Revision, ReadOnly> {
-        let span = self.editable_span(selection)?;
-        if !selection.collapsed() {
-            return self.replace(selection, "", &Marks::default());
-        }
-        let block = &self.blocks[span.start];
-        if span.from < block.text.len() {
-            let end = next_grapheme(&block.text.text(), span.from);
-            let anchor = Pos { block: block.id, offset: span.from };
-            let focus = Pos { block: block.id, offset: end };
-            return self.replace(Selection { anchor, focus }, "", &Marks::default());
-        }
-        if span.start + 1 == self.blocks.len() {
-            return Ok(self.revision(0, 0, Vec::new(), selection));
-        }
-        self.join(span.start, selection)
-    }
-
-    /// Joins block `at` with the next one. An empty first block just disappears, so the second
-    /// keeps its kind.
-    fn join(&self, at: usize, selection: Selection) -> Result<Revision, ReadOnly> {
-        let (first, second) = (&self.blocks[at], &self.blocks[at + 1]);
-        if !first.editable() || !second.editable() {
-            return Ok(self.revision(0, 0, Vec::new(), selection));
-        }
-        if first.text.is_empty() {
-            let after = Selection::caret(second.id, 0);
-            return Ok(self.revision(at, 2, vec![second.clone()], after));
-        }
-        let mut text = first.text.clone();
-        text.append(&second.text);
-        let after = Selection::caret(first.id, first.text.len());
-        let block = Block { text, source: None, ..first.clone() };
-        Ok(self.revision(at, 2, vec![block], after))
-    }
-
-    /// Switches `mark` for the selected text: off if all of it has the mark, on otherwise.
-    pub fn toggle_mark(&self, selection: Selection, mark: Mark) -> Result<Revision, ReadOnly> {
-        let span = self.editable_span(selection)?;
-        let range = |i: usize| {
-            let start = if i == span.start { span.from } else { 0 };
-            let end = if i == span.end { span.to } else { self.blocks[i].text.len() };
-            (start, end)
-        };
-        // Inline code takes no other formatting, as in the old schema.
-        let selected = |i: usize| self.blocks[i].text.slice(range(i).0, range(i).1);
-        let on = !(span.start..=span.end)
-            .flat_map(|i| selected(i).0)
-            .filter(|(text, marks)| !marks.code && text != "\n")
-            .all(|(_, marks)| marks.has(mark));
-        let mut splices = Vec::new();
-        for i in span.start..=span.end {
-            let block = &self.blocks[i];
-            let mut text = block.text.slice(0, range(i).0);
-            for (run, mut marks) in selected(i).0 {
-                if !marks.code && (on || marks.has(mark)) {
-                    marks.set(mark, on);
-                }
-                text.push(&run, &marks);
-            }
-            text.append(&block.text.slice(range(i).1, block.text.len()));
-            if text != block.text {
-                splices.push(Splice {
-                    parent: None,
-                    at: i,
-                    removed: vec![block.clone()],
-                    inserted: vec![Block { text, source: None, ..block.clone() }],
-                });
-            }
-        }
-        Ok(Revision { splices, before: self.selection, after: selection })
-    }
-
-    /// Adds an empty paragraph at the end (a click on the empty line shown below the note).
-    pub fn append_paragraph(&self) -> Result<Revision, ReadOnly> {
-        if self.sealed && self.blocks.last().is_some_and(|b| b.source.is_some()) {
-            return Err(ReadOnly);
-        }
-        let block = self.block(Kind::Paragraph, Rich::default());
-        let after = Selection::caret(block.id, 0);
-        Ok(self.revision(self.blocks.len(), 0, vec![block], after))
+    pub fn find(&self, id: BlockId) -> Option<&Block> {
+        find(&self.blocks, id).map(|path| at(&self.blocks, &path))
     }
 
     pub fn select_all(&mut self) {
-        let (first, last) = (&self.blocks[0], &self.blocks[self.blocks.len() - 1]);
+        let order = leaves(&self.blocks);
+        let (first, last) = (order[0], order[order.len() - 1]);
         self.selection = Selection {
             anchor: Pos { block: first.id, offset: 0 },
             focus: Pos { block: last.id, offset: last.text.len() },
         };
     }
 
-    fn siblings(&mut self, parent: Option<BlockId>) -> Option<&mut Vec<Block>> {
-        fn find(blocks: &mut Vec<Block>, id: BlockId) -> Option<&mut Vec<Block>> {
-            for block in blocks {
-                if block.id == id {
-                    return Some(&mut block.children);
-                }
-                if let Some(found) = find(&mut block.children, id) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        match parent {
-            None => Some(&mut self.blocks),
-            Some(id) => find(&mut self.blocks, id),
-        }
+    /// The leaves a selection touches with the selected part of their text, in document order.
+    /// Unlike `ordered`, it also takes blocks that cannot be edited.
+    pub fn span(&self, selection: Selection) -> Vec<(&Arc<Block>, usize, usize)> {
+        let order = leaves(&self.blocks);
+        let resolve = |pos: Pos| {
+            let i = order.iter().position(|b| b.id == pos.block)?;
+            Some((i, pos.offset.min(order[i].text.len())))
+        };
+        let Some((a, b)) = resolve(selection.anchor).zip(resolve(selection.focus)) else { return Vec::new() };
+        let ((start, from), (end, to)) = if a <= b { (a, b) } else { (b, a) };
+        (start..=end)
+            .map(|i| (order[i], if i == start { from } else { 0 }, if i == end { to } else { order[i].text.len() }))
+            .collect()
     }
 
-    fn apply(&mut self, splice: &Splice) {
-        if let Some(blocks) = self.siblings(splice.parent) {
-            blocks.splice(
-                splice.at..splice.at + splice.removed.len(),
-                splice.inserted.iter().cloned(),
-            );
+    fn apply(blocks: &mut Nodes, splice: &Splice) {
+        blocks.splice(splice.at..splice.at + splice.removed.len(), splice.inserted.iter().cloned());
+    }
+
+    /// The blocks as they would be after `revision`.
+    pub fn preview(&self, revision: &Revision) -> Nodes {
+        let mut blocks = self.blocks.clone();
+        for splice in &revision.splices {
+            Self::apply(&mut blocks, splice);
         }
+        blocks
     }
 
     /// Carries out a revision. With `merge`, it joins the previous one if that was typing at the
@@ -1092,13 +1197,13 @@ impl Document {
             return;
         }
         for splice in &revision.splices {
-            self.apply(splice);
+            Self::apply(&mut self.blocks, splice);
         }
         self.last_state += 1;
         let before = std::mem::replace(&mut self.state, self.last_state);
         self.redo.clear();
         let single = |r: &Revision| match r.splices.as_slice() {
-            [s] if s.removed.len() == 1 && s.inserted.len() == 1 => Some((s.parent, s.at, s.inserted[0].id)),
+            [s] if s.removed.len() == 1 && s.inserted.len() == 1 => Some((s.at, s.inserted[0].id)),
             _ => None,
         };
         // Never across a save, or undoing could not return to the saved content.
@@ -1108,6 +1213,7 @@ impl Document {
                 && before != self.saved_state
                 && last.when.elapsed() < Duration::from_millis(750)
                 && last.revision.after == revision.before
+                && last.revision.after.focus.block == revision.after.focus.block
                 && single(&last.revision).is_some()
                 && single(&last.revision) == single(&revision)
         }) {
@@ -1116,45 +1222,38 @@ impl Document {
             last.when = Instant::now();
             last.states.1 = self.state;
         } else {
-            self.undo.push_back(Step {
-                revision,
-                when: Instant::now(),
-                merge,
-                states: (before, self.state),
-            });
+            self.undo.push_back(Step { revision, when: Instant::now(), merge, states: (before, self.state) });
         }
         let cost = |step: &Step| -> usize {
-            step.revision.splices.iter().flat_map(|s| s.removed.iter().chain(&s.inserted)).map(Block::cost).sum()
+            step.revision.splices.iter().flat_map(|s| s.removed.iter().chain(&s.inserted)).map(|b| b.cost()).sum()
         };
         let mut total: usize = self.undo.iter().map(cost).sum();
         while self.undo.len() > 256 || (total > 8 * 1024 * 1024 && self.undo.len() > 1) {
-            total -= self.undo.pop_front().map_or(0, |step| cost(&step));
+            total -= self.undo.pop_front().map_or(0, |step| cost(&step)).min(total);
         }
     }
 
-    /// Returns what changed, for the view.
-    pub fn undo(&mut self) -> Vec<Splice> {
-        let Some(step) = self.undo.pop_back() else { return Vec::new() };
-        let splices: Vec<Splice> = step.revision.splices.iter().rev().map(Splice::inverse).collect();
-        for splice in &splices {
-            self.apply(splice);
+    /// Returns whether there was anything to undo.
+    pub fn undo(&mut self) -> bool {
+        let Some(step) = self.undo.pop_back() else { return false };
+        for splice in step.revision.splices.iter().rev() {
+            Self::apply(&mut self.blocks, &splice.inverse());
         }
         self.selection = step.revision.before;
         self.state = step.states.0;
         self.redo.push(step);
-        splices
+        true
     }
 
-    pub fn redo(&mut self) -> Vec<Splice> {
-        let Some(step) = self.redo.pop() else { return Vec::new() };
-        let splices = step.revision.splices.clone();
-        for splice in &splices {
-            self.apply(splice);
+    pub fn redo(&mut self) -> bool {
+        let Some(step) = self.redo.pop() else { return false };
+        for splice in &step.revision.splices {
+            Self::apply(&mut self.blocks, splice);
         }
         self.selection = step.revision.after;
         self.state = step.states.1;
         self.undo.push_back(step);
-        splices
+        true
     }
 
     pub fn dirty(&self) -> bool {
@@ -1165,4 +1264,14 @@ impl Document {
         self.saved = content;
         self.saved_state = self.state;
     }
+}
+
+/// Gives a block that was just read, and everything in it, ids.
+fn numbered(mut block: Block, next: &Cell<BlockId>) -> Block {
+    block.id = next.replace(next.get() + 1);
+    for child in &mut block.children {
+        let taken = std::mem::replace(child, Arc::new(Block::new(Kind::Rule, Rich::default(), Vec::new())));
+        *child = Arc::new(numbered(Arc::unwrap_or_clone(taken), next));
+    }
+    block
 }

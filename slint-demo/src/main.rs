@@ -12,6 +12,7 @@ mod blitz_view;
 mod blocks;
 #[allow(dead_code)] // The old entry's model; goes away with it.
 mod document;
+mod edit;
 mod highlight;
 mod image_net;
 mod markdown_out;

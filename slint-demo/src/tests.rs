@@ -3,7 +3,7 @@
 
 use crate::{
     blitz_view::BlitzView,
-    blocks::{Document, Kind, Mark, Marks, Pos, Rich, Selection, Splice, Underline},
+    blocks::{Block, Document, Kind, Mark, Marks, Nodes, Pos, Rich, Selection, Underline, leaves, leaves_of},
     markdown_out::serialize,
 };
 use std::path::Path;
@@ -77,6 +77,62 @@ Setext
 结尾
 "##;
 
+/// Containers in containers, as the old app writes them.
+const NESTED: &str = r##"- 一
+  - 二
+    - 三
+
+      第二段
+      1. 四
+      2. 五
+    - 六
+- 七
+
+* 另一个
+
+- 宽松
+
+- 列表
+
+  ```sql
+  select 1
+  ```
+
+3. 从三开始
+4. 继续
+
+> 引用
+>
+> - 列表 **粗**
+>   - 更深
+>
+> > 双层
+>
+> ```
+> 代码
+> ```
+
+- [ ] 任务
+
+  - 任务里的列表
+
+- [x] 完成
+
+<details open="">
+<summary>外层 <strong>标题</strong></summary><p>正文</p><ul class="tight" data-tight="true"><li><p>项</p><ul class="tight" data-tight="true"><li><p>子项</p></li></ul></li></ul><details><summary>内层</summary><blockquote><p>引用</p></blockquote></details><ul data-type="taskList"><li data-checked="true" data-type="taskItem"><label><input type="checkbox" checked="checked"><span></span></label><div><p>做完</p></div></li></ul><pre><code class="language-java">int a;&#10;&#10;int b;</code></pre>
+</details>
+
+<div data-count="2" data-type="columns">
+<div data-type="column"><p>左</p><ol><li><p>一</p></li></ol></div><div data-type="column"><div data-type="callout"><p>右 <em>斜</em></p></div><hr></div>
+</div>
+
+<figure data-src="Images/a b.png" data-centered="true" data-width-percent="50" data-type="mdnote-image" class="mdnote-image">
+<span class="mdnote-image-frame" style="width: 50%;"><img src="file://Images/a%20b.png" alt=""><figcaption data-role="missing">图片已失效</figcaption></span>
+</figure>
+
+尾
+"##;
+
 /// xorshift; the seed is in the failure message.
 struct Random(u64);
 
@@ -141,26 +197,30 @@ const TEXTS: &[&str] = &[
 ];
 
 fn position(document: &Document, random: &mut Random) -> Pos {
+    let leaves = leaves(&document.blocks);
     loop {
-        let block = random.pick(&document.blocks);
+        let block = random.pick(&leaves);
         if block.editable() {
             return Pos { block: block.id, offset: boundary(&block.text.text(), random) };
         }
     }
 }
 
-/// One random edit; what it changed.
-fn edit(document: &mut Document, random: &mut Random) -> Vec<Splice> {
+/// One random edit; the result has to be a tree the editor can hold.
+fn edit(document: &mut Document, random: &mut Random) {
     let anchor = position(document, random);
-    let near = document.blocks.iter().find(|b| b.id == anchor.block).unwrap().text.text();
+    let near = document.find(anchor.block).unwrap().text.text();
     let focus = match random.below(6) {
         0 => position(document, random),
         1 | 2 => Pos { offset: boundary(&near, random), ..anchor },
+        3 if random.below(2) == 0 => Pos { offset: 0, ..anchor },
         _ => anchor,
     };
+    let start = random.below(3) == 0;
+    let anchor = if start && focus.offset == 0 && focus.block == anchor.block { focus } else { anchor };
     let selection = Selection { anchor, focus };
     document.selection = selection;
-    let revision = match random.below(12) {
+    let revision = match random.below(16) {
         0 | 1 => document.split(selection),
         2 | 3 => document.delete_backward(selection),
         4 => document.delete_forward(selection),
@@ -172,22 +232,65 @@ fn edit(document: &mut Document, random: &mut Random) -> Vec<Splice> {
             let parts: Vec<Rich> = (0..1 + random.below(3)).map(|_| Rich::new(random.pick(TEXTS), marks(random))).collect();
             document.replace_rich(selection, &parts)
         }
+        8 | 9 | 10 => match document.indent(selection, random.below(2) == 0) {
+            Ok(Some(revision)) => Ok(revision),
+            _ => return,
+        },
+        11 => {
+            let mut all = Vec::new();
+            fn collect(blocks: &Nodes, out: &mut Vec<(u64, Kind)>) {
+                for block in blocks {
+                    let kind = match block.kind.clone() {
+                        Kind::Toggle(open) => Kind::Toggle(!open),
+                        Kind::Task(checked) => Kind::Task(!checked),
+                        Kind::Code(_) => Kind::Code(Some("sql".into())),
+                        Kind::Image(picture) => {
+                            Kind::Image(crate::blocks::Picture { centered: !picture.centered, width: 35.5, ..picture })
+                        }
+                        _ => {
+                            collect(&block.children, out);
+                            continue;
+                        }
+                    };
+                    out.push((block.id, kind));
+                    collect(&block.children, out);
+                }
+            }
+            collect(&document.blocks, &mut all);
+            if all.is_empty() {
+                return;
+            }
+            let (id, kind) = random.pick(&all).clone();
+            document.set_kind(id, kind)
+        }
         _ => document.replace(selection, random.pick(TEXTS), &marks(random)),
     };
-    let Ok(revision) = revision else { return Vec::new() };
-    let splices = revision.splices.clone();
+    let Ok(revision) = revision else { return };
     document.commit(revision, random.below(2) == 0);
-    splices
+    for block in document.blocks.iter().filter(|b| b.source.is_none()) {
+        assert!(crate::edit::sound(block), "{selection:?} made {block:?}");
+    }
+    for pos in [document.selection.anchor, document.selection.focus] {
+        let block = document.find(pos.block).expect("the caret is in the note");
+        assert!(!block.kind.container() && block.text.text().is_char_boundary(pos.offset), "{pos:?} in {block:?}");
+    }
+    let mut ids = Vec::new();
+    fn collect(blocks: &Nodes, ids: &mut Vec<u64>) {
+        for block in blocks {
+            ids.push(block.id);
+            collect(&block.children, ids);
+        }
+    }
+    collect(&document.blocks, &mut ids);
+    let count = ids.len();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), count, "an id is used twice");
 }
-
-fn content(document: &Document) -> Vec<(Kind, Rich, String)> {
-    document.blocks.iter().map(|b| (b.kind, b.text.clone(), b.markup.clone())).collect()
-}
-
 /// The sample, plus real files: the repository's own documents and the workspace copy.
 fn files() -> Vec<String> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    let mut files = vec![SAMPLE.to_owned()];
+    let mut files = vec![SAMPLE.to_owned(), NESTED.to_owned()];
     for folder in ["docs", "build/slint-workspace"] {
         for entry in std::fs::read_dir(root.join(folder)).into_iter().flatten().flatten() {
             if entry.path().extension().is_some_and(|e| e == "md") {
@@ -233,22 +336,67 @@ fn unedited_files_keep_every_byte() {
     }
 }
 
+/// Kinds and texts of a tree, indented by depth.
+fn outline(blocks: &Nodes) -> String {
+    fn write(blocks: &Nodes, depth: usize, out: &mut String) {
+        for block in blocks {
+            out.push_str(&format!("{}{:?} {}\n", " ".repeat(depth), block.kind, block.text.text().replace('\n', "⏎")));
+            write(&block.children, depth + 1, out);
+        }
+    }
+    let mut out = String::new();
+    write(blocks, 0, &mut out);
+    out
+}
+
 #[test]
 fn sample_kinds() {
     let document = Document::parse(SAMPLE.into());
-    let editable: Vec<String> = document.blocks.iter().filter(|b| b.editable()).map(|b| b.text.text()).collect();
+    let texts: Vec<String> = document.blocks.iter().filter(|b| b.kind.is_text()).map(|b| b.text.text()).collect();
     assert_eq!(
-        editable,
+        texts,
         [
             "标题 1", "", "标题 二 code", "纯文本，粗体、斜体、删除线、代码 和 链接。", "第一行\n第二行",
-            "　　全角缩进 下划线 波浪", "橙高亮彩色", "Setext", "结尾",
+            "　　全角缩进 下划线 波浪", "橙高亮彩色", "int a = 1;\n\nint b = 2;", "缩进代码", "Setext", "结尾",
         ]
     );
-    // An element split by blank lines is one block, or its parts would be shown apart.
-    assert!(document.blocks.iter().any(|b| b.markup.contains("拆开的") && b.markup.contains("</details>")));
-    assert!(document.blocks.iter().any(|b| b.markup.is_empty() && b.kind == Kind::Opaque), "link definition kept");
+    let read_only: Vec<&str> = document.blocks.iter().filter(|b| !b.editable()).map(|b| b.source.as_ref().unwrap().text.trim()).collect();
+    assert_eq!(read_only.len(), 5, "{read_only:?}");
+    // One Markdown list with and without check boxes.
+    assert!(read_only[0].starts_with("- 列表") && read_only[1].starts_with("| a | b |"));
+    assert!(read_only[2].starts_with("<a data-path") && read_only[3].starts_with("[ref]:") && read_only[4].contains("<kbd>"));
 }
 
+#[test]
+fn nested_kinds() {
+    let document = Document::parse(NESTED.into());
+    assert_eq!(
+        outline(&document.blocks),
+        "Bullet { tight: true } \n Item \n  Paragraph 一\n  Bullet { tight: true } \n   Item \n    Paragraph 二\n    Bullet { tight: false } \n     Item \n      Paragraph 三\n      Paragraph 第二段\n      Ordered { start: 1, tight: true } \n       Item \n        Paragraph 四\n       Item \n        Paragraph 五\n     Item \n      Paragraph 六\n Item \n  Paragraph 七\n"
+            .to_owned()
+            + "Bullet { tight: true } \n Item \n  Paragraph 另一个\n"
+            + "Bullet { tight: false } \n Item \n  Paragraph 宽松\n Item \n  Paragraph 列表\n  Code(Some(\"sql\")) select 1\n"
+            + "Ordered { start: 3, tight: true } \n Item \n  Paragraph 从三开始\n Item \n  Paragraph 继续\n"
+            + "Quote \n Paragraph 引用\n Bullet { tight: true } \n  Item \n   Paragraph 列表 粗\n   Bullet { tight: true } \n    Item \n     Paragraph 更深\n Quote \n  Paragraph 双层\n Code(None) 代码\n"
+            + "Tasks \n Task(false) \n  Paragraph 任务\n  Bullet { tight: true } \n   Item \n    Paragraph 任务里的列表\n Task(true) \n  Paragraph 完成\n"
+            + "Toggle(true) \n Summary 外层 标题\n Paragraph 正文\n Bullet { tight: true } \n  Item \n   Paragraph 项\n   Bullet { tight: true } \n    Item \n     Paragraph 子项\n Toggle(false) \n  Summary 内层\n  Quote \n   Paragraph 引用\n Tasks \n  Task(true) \n   Paragraph 做完\n Code(Some(\"java\")) int a;⏎⏎int b;\n"
+            + "Columns(2) \n Column \n  Paragraph 左\n  Ordered { start: 1, tight: false } \n   Item \n    Paragraph 一\n Column \n  Callout \n   Paragraph 右 斜\n  Rule \n"
+            + "Image(Picture { src: \"Images/a b.png\", alt: \"\", centered: true, width: 50.0 }) \nParagraph 尾\n"
+    );
+}
+
+/// What the old app wrote as HTML is written the same again after an edit.
+#[test]
+fn html_blocks_are_written_like_the_old_app() {
+    let document = Document::parse(NESTED.into());
+    for start in ["<details", "<div data-count", "<figure", "> 引用", "- [ ]", "3. "] {
+        let source = document.blocks.iter().find_map(|b| Some(&b.source.as_ref()?.text).filter(|t| t.starts_with(start))).unwrap();
+        let mut document = Document::parse(source.clone());
+        assert_eq!(document.blocks.len(), 1, "{source}");
+        std::sync::Arc::make_mut(&mut document.blocks[0]).source = None;
+        assert_eq!(serialize(&document).unwrap().trim_end(), source.trim_end());
+    }
+}
 #[test]
 fn what_marks_cannot_hold_is_read_only() {
     for source in [
@@ -303,77 +451,78 @@ fn each_block_edited_alone() {
         // Long files: a spread of blocks is enough.
         for i in (0..count).step_by(count / 60 + 1) {
             let mut document = Document::parse(source.clone());
-            if !document.blocks[i].editable() {
-                continue;
-            }
-            let caret = Selection::caret(document.blocks[i].id, document.blocks[i].text.len());
-            let revision = document.replace(caret, "改 ", &Marks::default()).unwrap();
-            document.commit(revision, true);
-            let saved = serialize(&document).unwrap_or_else(|e| panic!("{e}: {:?}", document.blocks[i].text));
-            let again = Document::parse(saved);
-            for (j, (a, b)) in document.blocks.iter().zip(&again.blocks).enumerate() {
-                if j != i {
-                    let (a, b) = (a.source.as_ref().unwrap(), b.source.as_ref().unwrap());
-                    assert_eq!(a.text.trim(), b.text.trim());
+            let texts: Vec<(u64, usize)> =
+                leaves_of(&document.blocks[i]).iter().filter(|b| b.kind.is_text()).map(|b| (b.id, b.text.len())).collect();
+            for (id, len) in texts.into_iter().take(4) {
+                let revision = document.replace(Selection::caret(id, len), "改 ", &Marks::default()).unwrap();
+                document.commit(revision, true);
+                let saved = serialize(&document).unwrap_or_else(|e| panic!("{e}: {:?}", document.blocks[i]));
+                let again = Document::parse(saved);
+                assert_eq!(document.blocks.len(), again.blocks.len());
+                // An edited list takes in the one next to it, so there can be one block less.
+                for (a, b) in document.blocks.iter().zip(&again.blocks) {
+                    if let Some(a) = &a.source {
+                        assert_eq!(a.text.trim(), b.source.as_ref().unwrap().text.trim());
+                    }
                 }
+                assert_eq!(document.blocks.iter().filter(|b| b.source.is_none()).count(), 1);
+                assert!(leaves(&again.blocks).iter().any(|b| b.text.text().trim_end().ends_with('改')));
             }
-            assert!(again.blocks[i].text.text().ends_with('改'));
         }
     }
 }
-
 /// The formats of tiptap-markdown 0.9.
 #[test]
 fn written_like_the_old_app() {
     let write = |kind: Kind, parts: &[(&str, Marks)]| {
         let mut document = Document::parse(String::new());
-        document.blocks[0].kind = kind;
-        document.blocks[0].source = None;
+        let block = std::sync::Arc::make_mut(&mut document.blocks[0]);
+        (block.kind, block.source) = (kind, None);
         for (text, marks) in parts {
-            document.blocks[0].text.push(text, marks);
+            block.text.push(text, marks);
         }
         serialize(&document).unwrap()
     };
     let none = Marks::default;
     let bold = Marks { bold: true, ..none() };
     let link = |href: &str| Marks { link: Some(vec![("href".into(), href.into())]), ..none() };
-    let p = Kind::Paragraph;
+    let p = || Kind::Paragraph;
     for (got, want) in [
         (write(Kind::Heading(2), &[("标题", none())]), "## 标题"),
         (write(Kind::Heading(2), &[("a #", none())]), "## a \\#"),
         (write(Kind::Heading(2), &[("a\nb", none())]), "<h2>a<br>b</h2>"),
-        (write(p, &[]), "<p data-mdnote-empty=\"true\"></p>"),
-        (write(p, &[("a", none()), ("b", bold.clone()), ("c", none())]), "a**b**c"),
-        (write(p, &[("a", Marks { italic: true, ..none() })]), "*a*"),
-        (write(p, &[("a", Marks { strike: true, ..none() })]), "~~a~~"),
-        (write(p, &[("a`b", Marks { code: true, ..none() })]), "`` a`b ``"),
-        (write(p, &[("x", link("http://a.b/(c)"))]), "[x](http://a.b/\\(c\\))"),
-        (write(p, &[("http://a.b", link("http://a.b"))]), "<http://a.b>"),
-        (write(p, &[("a\nb", none())]), "a\\\nb"),
-        (write(p, &[("a", bold.clone()), ("\n", none()), ("b", bold.clone())]), "**a\\\nb**"),
+        (write(p(), &[]), "<p data-mdnote-empty=\"true\"></p>"),
+        (write(p(), &[("a", none()), ("b", bold.clone()), ("c", none())]), "a**b**c"),
+        (write(p(), &[("a", Marks { italic: true, ..none() })]), "*a*"),
+        (write(p(), &[("a", Marks { strike: true, ..none() })]), "~~a~~"),
+        (write(p(), &[("a`b", Marks { code: true, ..none() })]), "`` a`b ``"),
+        (write(p(), &[("x", link("http://a.b/(c)"))]), "[x](http://a.b/\\(c\\))"),
+        (write(p(), &[("http://a.b", link("http://a.b"))]), "<http://a.b>"),
+        (write(p(), &[("a\nb", none())]), "a\\\nb"),
+        (write(p(), &[("a", bold.clone()), ("\n", none()), ("b", bold.clone())]), "**a\\\nb**"),
         // Whitespace moves out of the delimiters.
-        (write(p, &[("a", none()), (" b ", bold.clone()), ("c", none())]), "a **b** c"),
-        (write(p, &[("a", bold.clone()), (" ", none())]), "**a**"),
+        (write(p(), &[("a", none()), (" b ", bold.clone()), ("c", none())]), "a **b** c"),
+        (write(p(), &[("a", bold.clone()), (" ", none())]), "**a**"),
         // Delimiters do not work here, tags do.
-        (write(p, &[("“重点”", bold.clone()), ("文字", none())]), "<strong>“重点”</strong>文字"),
-        (write(p, &[("- a", none())]), "\\- a"),
-        (write(p, &[("1. a", none())]), "1\\. a"),
-        (write(p, &[("# a", none())]), "\\# a"),
-        (write(p, &[("> a", none())]), "&gt; a"),
-        (write(p, &[("a_b *c* [d] <e> & &lt;", none())]), "a_b \\*c\\* \\[d\\] &lt;e&gt; & &amp;lt;"),
-        (write(p, &[("    a", none())]), "a"),
-        (write(p, &[("a\n", none())]), "<p>a<br></p>"),
-        (write(p, &[("!", none()), ("x", link("y"))]), "\\![x](y)"),
+        (write(p(), &[("“重点”", bold.clone()), ("文字", none())]), "<strong>“重点”</strong>文字"),
+        (write(p(), &[("- a", none())]), "\\- a"),
+        (write(p(), &[("1. a", none())]), "1\\. a"),
+        (write(p(), &[("# a", none())]), "\\# a"),
+        (write(p(), &[("> a", none())]), "&gt; a"),
+        (write(p(), &[("a_b *c* [d] <e> & &lt;", none())]), "a_b \\*c\\* \\[d\\] &lt;e&gt; & &amp;lt;"),
+        (write(p(), &[("    a", none())]), "a"),
+        (write(p(), &[("a\n", none())]), "<p>a<br></p>"),
+        (write(p(), &[("!", none()), ("x", link("y"))]), "\\![x](y)"),
         (
-            write(p, &[("x", Marks { color: Some("rgb(1, 2, 3)".into()), ..none() })]),
+            write(p(), &[("x", Marks { color: Some("rgb(1, 2, 3)".into()), ..none() })]),
             "<span style=\"color: rgb(1, 2, 3);\">x</span>",
         ),
         (
-            write(p, &[("x", Marks { highlight: Some("#7edef1".into()), ..none() })]),
+            write(p(), &[("x", Marks { highlight: Some("#7edef1".into()), ..none() })]),
             "<mark data-color=\"#7edef1\" style=\"background-color: rgb(126, 222, 241); color: inherit;\">x</mark>",
         ),
-        (write(p, &[("x", Marks { underline: Some(Underline::Solid), ..none() })]), "<u>x</u>"),
-        (write(p, &[("x", Marks { underline: Some(Underline::Wavy), ..none() })]), "<span data-wavy=\"\">x</span>"),
+        (write(p(), &[("x", Marks { underline: Some(Underline::Solid), ..none() })]), "<u>x</u>"),
+        (write(p(), &[("x", Marks { underline: Some(Underline::Wavy), ..none() })]), "<span data-wavy=\"\">x</span>"),
     ] {
         assert_eq!(got, want);
     }
@@ -385,7 +534,7 @@ fn random_paragraphs_survive_saving() {
     let mut dump = String::new();
     for round in 0..4000 * rounds() {
         let mut document = Document::parse("前\n\nx\n\n后\n".into());
-        let block = &mut document.blocks[1];
+        let block = std::sync::Arc::make_mut(&mut document.blocks[1]);
         block.source = None;
         block.text = Rich::default();
         block.kind = if random.below(4) == 0 { Kind::Heading(1 + random.below(6) as u8) } else { Kind::Paragraph };
@@ -399,10 +548,10 @@ fn random_paragraphs_survive_saving() {
         // Saving what was read again changes nothing.
         let mut again = Document::parse(saved.clone());
         assert_eq!(again.blocks.len(), 3, "{saved:?}");
-        again.blocks[1].source = None;
+        std::sync::Arc::make_mut(&mut again.blocks[1]).source = None;
         let second = serialize(&again).unwrap();
         let mut third = Document::parse(second.clone());
-        third.blocks[1].source = None;
+        std::sync::Arc::make_mut(&mut third.blocks[1]).source = None;
         assert_eq!(serialize(&third).unwrap(), second, "round {round}");
     }
     // For tools/check-markdown-it.cjs, which reads the same text with the old app's parser.
@@ -411,40 +560,63 @@ fn random_paragraphs_survive_saving() {
     }
 }
 
-#[test]
-fn undo_and_redo_restore_everything() {
-    for seed in 1..=8 * rounds() as u64 {
+fn undo_and_redo(source: &str, seeds: std::ops::Range<u64>) {
+    for seed in seeds.start..seeds.start + (seeds.end - seeds.start) * rounds() as u64 {
         let mut random = Random(seed);
-        let mut document = Document::parse(SAMPLE.into());
-        let start = content(&document);
         // In portions the history holds completely.
         for _ in 0..5 {
-            let before = content(&document);
+            let mut document = Document::parse(source.into());
+            let start = document.blocks.clone();
             for _ in 0..200 {
                 edit(&mut document, &mut random);
             }
-            let end = content(&document);
-            while !document.undo().is_empty() {}
-            assert_eq!(content(&document), start, "seed {seed}");
+            let end = document.blocks.clone();
+            while document.undo() {}
+            assert_eq!(document.blocks, start, "seed {seed}");
             assert!(!document.dirty());
-            assert_eq!(serialize(&document).unwrap(), SAMPLE);
-            while !document.redo().is_empty() {}
-            assert_eq!(content(&document), end, "seed {seed}");
-            assert!(document.dirty() || end == before);
+            assert_eq!(serialize(&document).unwrap(), source);
+            while document.redo() {}
+            assert_eq!(document.blocks, end, "seed {seed}");
+            assert!(document.dirty() || end == start);
             let saved = serialize(&document).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
             // Saving marks this state clean; going back and forth keeps track of it.
             document.mark_saved(saved);
             assert!(!document.dirty());
-            if !document.undo().is_empty() {
+            if document.undo() {
                 assert!(document.dirty());
                 document.redo();
                 assert!(!document.dirty());
             }
-            document = Document::parse(SAMPLE.into());
         }
     }
 }
 
+#[test]
+fn undo_and_redo_restore_everything() {
+    undo_and_redo(SAMPLE, 1..5);
+}
+
+#[test]
+fn undo_and_redo_restore_nested_blocks() {
+    undo_and_redo(NESTED, 1..5);
+}
+
+/// Every state on the way can be saved, not just the last one.
+#[test]
+fn every_edit_can_be_saved() {
+    for seed in 1..=6 * rounds() as u64 {
+        let mut random = Random(seed * 77);
+        for source in [SAMPLE, NESTED] {
+            let mut document = Document::parse(source.into());
+            for round in 0..60 {
+                edit(&mut document, &mut random);
+                let saved = serialize(&document).unwrap_or_else(|e| panic!("seed {seed} round {round}: {e}\n{}", outline(&document.blocks)));
+                let again = Document::parse(saved);
+                assert_eq!(again.blocks.len(), document.blocks.len());
+            }
+        }
+    }
+}
 #[test]
 fn typing_merges_into_one_step_but_not_across_a_save() {
     let mut document = Document::parse("a".into());
@@ -499,59 +671,136 @@ fn enter_and_joining() {
         document.selection = Selection::caret(document.blocks[block].id, offset);
         let revision = f(&document);
         document.commit(revision, false);
-        document.blocks.iter().map(|b| (b.kind, b.text.text())).collect::<Vec<_>>()
+        document.blocks.iter().map(|b| (b.kind.clone(), b.text.text())).collect::<Vec<_>>()
     };
-    let (p, h) = (Kind::Paragraph, Kind::Heading(2));
+    let (p, h) = (|| Kind::Paragraph, || Kind::Heading(2));
     let split = |d: &Document| d.split(d.selection).unwrap();
     let back = |d: &Document| d.delete_backward(d.selection).unwrap();
     let s = String::from;
-    assert_eq!(run("## ab", 0, 2, &split), [(h, s("ab")), (p, s(""))]);
-    assert_eq!(run("## ab", 0, 1, &split), [(h, s("a")), (h, s("b"))]);
-    assert_eq!(run("## ab", 0, 0, &split), [(p, s("")), (h, s("ab"))]);
-    assert_eq!(run("## ab\n\nc", 1, 0, &back), [(h, s("abc"))]);
-    assert_eq!(run("<p data-mdnote-empty=\"true\"></p>\n\n## c", 1, 0, &back), [(h, s("c"))]);
-    assert_eq!(run("##", 0, 0, &back), [(p, s(""))]);
+    assert_eq!(run("## ab", 0, 2, &split), [(h(), s("ab")), (p(), s(""))]);
+    assert_eq!(run("## ab", 0, 1, &split), [(h(), s("a")), (h(), s("b"))]);
+    assert_eq!(run("## ab", 0, 0, &split), [(p(), s("")), (h(), s("ab"))]);
+    assert_eq!(run("## ab\n\nc", 1, 0, &back), [(h(), s("abc"))]);
+    assert_eq!(run("<p data-mdnote-empty=\"true\"></p>\n\n## c", 1, 0, &back), [(h(), s("c"))]);
+    assert_eq!(run("##", 0, 0, &back), [(p(), s(""))]);
     // Next to a read-only block nothing happens.
-    assert_eq!(run("- a\n\nc", 1, 0, &back).len(), 2);
+    assert_eq!(run("| a |\n| - |\n\nc", 1, 0, &back).len(), 2);
 }
 
-/// The incremental page against one built from scratch, after each of 500 edits, undos and
-/// redos.
+/// Keys in containers, as Tiptap handles them. `|` is the caret.
 #[test]
-fn incremental_layout_matches_a_fresh_one() {
-    let mut random = Random(99);
-    let mut document = Document::parse(SAMPLE.into());
+fn keys_in_containers() {
+    let run = |source: &str, keys: &str| {
+        let mut document = Document::parse(source.replace('|', ""));
+        let marked = Document::parse(source.into());
+        let index = leaves(&marked.blocks).iter().position(|b| b.text.text().contains('|')).unwrap();
+        let offset = leaves(&marked.blocks)[index].text.text().find('|').unwrap();
+        document.selection = Selection::caret(leaves(&document.blocks)[index].id, offset);
+        for key in keys.split(' ') {
+            let selection = document.selection;
+            let revision = match key {
+                "enter" => document.split(selection).unwrap(),
+                "back" => document.delete_backward(selection).unwrap(),
+                "del" => document.delete_forward(selection).unwrap(),
+                "tab" => document.indent(selection, false).unwrap().unwrap(),
+                "out" => document.indent(selection, true).unwrap().unwrap(),
+                text => document.replace(selection, text, &Marks::default()).unwrap(),
+            };
+            document.commit(revision, false);
+        }
+        let revision = document.replace(document.selection, "¦", &Marks::default()).unwrap();
+        document.commit(revision, false);
+        serialize(&document).unwrap().trim_end().to_owned()
+    };
+    for (source, keys, want) in [
+        ("- a|b", "enter", "- a\n- ¦b"),
+        ("- a|", "enter x enter y", "- a\n- x\n- y¦"),
+        ("- a\n- b|", "enter enter", "- a\n- b\n\n¦"),
+        ("- a\n- b|", "tab", "- a\n  - b¦"),
+        ("- a\n  - b|", "out", "- a\n- b¦"),
+        ("- a\n  - b|", "enter enter", "- a\n  - b\n- ¦"),
+        ("- a\n- |b\n- c", "back", "- a\n\n¦b\n\n- c"),
+        ("- a|", "tab", "- a¦"),
+        ("1. a\n2. b|", "enter", "1. a\n2. b\n3. ¦"),
+        ("- [x] a|", "enter", "- [x] a\n\n- [ ] ¦"),
+        ("> a|", "enter enter", "> a\n\n¦"),
+        ("```java\n  a|\n```", "enter", "```java\n  a\n  ¦\n```"),
+        ("```\n|\n```", "back", "¦"),
+        ("a\n\n---\n\n|b", "back", "a\n\n¦b"),
+        ("- a\n\n|b\n\n- c", "back", "- a¦b\n- c"),
+    ] {
+        assert_eq!(run(source, keys), want, "{source:?} {keys}");
+    }
+}
+
+/// The incremental page against one built from scratch, after each of many edits, undos and
+/// redos.
+fn incremental(source: &str, seed: u64) {
+    let mut random = Random(seed);
+    let mut document = Document::parse(source.into());
     let mut view = BlitzView::new(&document.blocks, None);
     view.set_viewport(800., 600., 1.5);
     view.set_css_viewport_height(600.);
     assert_eq!(view.compare(&document.blocks), None);
-    for round in 0..500 * rounds() {
-        let splices = match random.below(8) {
-            0 => document.undo(),
-            1 => document.redo(),
+    for round in 0..200 * rounds() {
+        let before = outline(&document.blocks);
+        match random.below(8) {
+            0 => {
+                document.undo();
+            }
+            1 => {
+                document.redo();
+            }
             _ => edit(&mut document, &mut random),
-        };
-        for splice in &splices {
-            view.apply(splice, None);
         }
-        assert_eq!(view.compare(&document.blocks), None, "round {round}: {splices:?}");
+        view.show(&document.blocks, None);
+        let mut result = view.compare(&document.blocks);
+        // A rebuilt picture is loaded in the background.
+        for _ in 0..20 {
+            if result.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            view.invalidate();
+            result = view.compare(&document.blocks);
+        }
+        assert!(result.is_none(), "seed {seed} round {round}: {result:?}\n{before}\n=>\n{}", outline(&document.blocks));
     }
 }
 
+#[test]
+fn incremental_layout_matches_a_fresh_one() {
+    incremental(SAMPLE, 99);
+}
+
+#[test]
+fn incremental_layout_matches_a_fresh_one_2() {
+    incremental(SAMPLE, 100);
+}
+
+#[test]
+fn incremental_layout_of_nested_blocks() {
+    incremental(NESTED, 101);
+}
+
+#[test]
+fn incremental_layout_of_nested_blocks_2() {
+    incremental(NESTED, 102);
+}
 /// Offsets mean the same in the model and in the laid-out text, and a click on a caret finds
 /// the same place again.
 #[test]
 fn carets_and_clicks_agree() {
-    let source = format!("{SAMPLE}\n\n{}\n", "很长的一段文字 with words ".repeat(40));
-    let document = Document::parse(source);
+    let long = "很长的一段文字 with words ".repeat(40);
+    let document = Document::parse(format!("{SAMPLE}\n\n{NESTED}\n\n{long}\n\n```\n{}\n```\n", long.trim()));
     let mut view = BlitzView::new(&document.blocks, None);
     view.set_viewport(700., 500., 1.);
     for scroll in [0., 640.] {
         view.scroll_by(scroll);
-        for (index, block) in document.blocks.iter().enumerate().filter(|(_, b)| b.editable()) {
+        for block in crate::blocks::visible(&document.blocks).into_iter().filter(|b| b.kind.is_text()) {
             for (offset, _) in block.text.text().char_indices().step_by(7) {
-                let place = crate::blitz_view::Place { index, offset, upstream: false };
-                let caret = view.caret(place).unwrap();
+                let place = crate::blitz_view::Place { block: block.id, offset, upstream: false };
+                let caret = view.caret(place).unwrap_or_else(|| panic!("no caret in {block:?}"));
                 let hit = view.hit(caret.x + 0.5, caret.y + caret.height / 2.).unwrap();
                 assert_eq!(hit, crate::blitz_view::Hit::Text(place), "{:?}", block.text.text());
             }
@@ -559,6 +808,29 @@ fn carets_and_clicks_agree() {
     }
 }
 
+/// Up and down reach every line and come back.
+#[test]
+fn moving_by_lines_reaches_every_block() {
+    let document = Document::parse(NESTED.into());
+    let mut view = BlitzView::new(&document.blocks, None);
+    view.set_viewport(700., 500., 1.);
+    let order: Vec<&Block> = crate::blocks::visible(&document.blocks).into_iter().map(|b| &**b).collect();
+    let mut place = crate::blitz_view::Place { block: order[0].id, offset: 0, upstream: false };
+    let mut seen = vec![place.block];
+    while let Some(next) = view.line_move(place, false, 100.) {
+        assert!(!seen.contains(&next.block) || next.block == place.block, "{next:?}");
+        seen.push(next.block);
+        place = next;
+        assert!(seen.len() < 200);
+    }
+    // The right column is not under x = 100.
+    let missed: Vec<String> = order.iter().filter(|b| !seen.contains(&b.id)).map(|b| b.text.text()).collect();
+    assert_eq!(missed, ["右 斜", ""]);
+    while let Some(next) = view.line_move(place, true, 100.) {
+        place = next;
+    }
+    assert_eq!(place.block, order[0].id);
+}
 /// Elements outside the viewport are skipped when painting; nothing visible may go with them.
 #[test]
 fn scrolled_pages_show_the_same_pixels() {
@@ -586,6 +858,7 @@ fn scrolled_pages_show_the_same_pixels() {
     }
     assert!(top > 1000);
 }
+
 /// Not a check: prints how long typing takes in a long note, without a window.
 /// `test.ps1 -Filter typing_speed`, with `$env:MDNOTE_TEST_SPEED` set.
 #[test]
@@ -601,15 +874,14 @@ fn typing_speed() {
     view.set_viewport(900., 700., 1.5);
     for block in [0, 999] {
         document.selection = Selection::caret(document.blocks[block].id, 0);
-        view.reveal(crate::blitz_view::Place { index: block, offset: 0, upstream: false });
+        view.reveal(crate::blitz_view::Place { block: document.blocks[block].id, offset: 0, upstream: false });
         view.render();
         let (mut layouts, mut paints) = (Vec::new(), Vec::new());
         for _ in 0..60 {
             let revision = document.replace(document.selection, "字", &Marks::default()).unwrap();
-            let splices = revision.splices.clone();
             document.commit(revision, true);
             let start = std::time::Instant::now();
-            splices.iter().for_each(|s| view.apply(s, None));
+            view.show(&document.blocks, None);
             view.layout();
             layouts.push(start.elapsed().as_secs_f64() * 1000.);
             let start = std::time::Instant::now();
@@ -622,6 +894,7 @@ fn typing_speed() {
         }
     }
 }
+
 /// A block whose content an edit does not change keeps its own way of being written.
 #[test]
 fn neighbours_of_an_edit_keep_their_bytes() {
@@ -631,7 +904,7 @@ fn neighbours_of_an_edit_keep_their_bytes() {
         let revision = f(&document);
         document.commit(revision, false);
         let saved = serialize(&document).unwrap();
-        while !document.undo().is_empty() {}
+        while document.undo() {}
         assert_eq!(serialize(&document).unwrap(), source);
         saved
     };
@@ -662,6 +935,6 @@ fn a_huge_edit_can_still_be_undone() {
     let big = "字".repeat(4 * 1024 * 1024);
     let revision = document.replace(document.selection, &big, &Marks::default()).unwrap();
     document.commit(revision, false);
-    assert!(!document.undo().is_empty());
+    assert!(document.undo());
     assert_eq!(document.blocks[0].text.text(), "a");
 }

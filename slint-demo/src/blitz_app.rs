@@ -1,10 +1,10 @@
 //! `--blitz` entry: the native editor. Input goes to the block model (blocks.rs); Blitz shows the
-//! result. Text blocks can be edited, everything else is still read-only.
+//! result. What the model cannot hold is read-only.
 
 use crate::{
     BlitzWindow,
-    blitz_view::{BarHit, BlitzView, Hit, Place, ScrollbarPart},
-    blocks::{self, Document, Mark, Marks, Pos, ReadOnly, Revision, Rich, Selection, Splice, Underline},
+    blitz_view::{BarHit, BlitzView, Control, Hit, Place, ScrollbarPart},
+    blocks::{self, BlockId, Document, Kind, Mark, Marks, Pos, ReadOnly, Revision, Rich, Selection, Underline},
     markdown_out, storage,
 };
 use blitz_dom::NodeId;
@@ -38,8 +38,6 @@ enum End {
 
 /// An input method's pending text. It exists in the view only, never in the model or history.
 struct Composition {
-    /// Takes the view back to the model.
-    revert: Vec<Splice>,
     caret: Place,
 }
 
@@ -148,13 +146,19 @@ impl State {
             return Some(composition.caret);
         }
         let focus = self.document.selection.focus;
-        let index = self.document.index(focus.block)?;
-        let block = &self.document.blocks[index];
+        let block = self.document.find(focus.block)?;
         (self.foreign.is_none() && block.editable()).then(|| Place {
-            index,
+            block: focus.block,
             offset: focus.offset.min(block.text.len()),
             upstream: self.upstream,
         })
+    }
+
+    /// The rule or picture that is selected.
+    fn atom(&self) -> Option<BlockId> {
+        let selection = self.document.selection;
+        let block = self.document.find(selection.focus.block)?;
+        (selection.collapsed() && self.foreign.is_none() && block.kind.atom()).then_some(block.id)
     }
 
     /// Paints the current selection. Node ids change with edits, so this follows every one.
@@ -165,34 +169,28 @@ impl State {
             let point = |state: &mut Self, end: End| match end {
                 End::ReadOnly(node, offset) => Some((node, offset)),
                 End::Text(pos) => {
-                    let index = state.document.index(pos.block)?;
-                    state.view.text_point(index, pos.offset, false)
+                    state.view.text_point(pos.block, pos.offset, false)
                 }
             };
             point(self, anchor).zip(point(self, focus))
         } else if self.document.selection.collapsed() {
             None
         } else {
-            self.document.span(self.document.selection).and_then(|span| {
-                // Blocks without text (images) at the ends have no position; go inwards.
-                let start = (span.start..=span.end).find_map(|i| {
-                    self.view.text_point(i, if i == span.start { span.from } else { 0 }, false)
-                });
-                let end = (span.start..=span.end).rev().find_map(|i| {
-                    let whole = self.document.blocks[i].text.len();
-                    self.view.text_point(i, if i == span.end { span.to } else { whole }, true)
-                });
-                start.zip(end)
-            })
+            // Blocks without text at the ends have no position; go inwards.
+            let span = self.document.span(self.document.selection);
+            let start = span.iter().find_map(|(b, from, _)| self.view.text_point(b.id, *from, false));
+            let end = span.iter().rev().find_map(|(b, _, to)| self.view.text_point(b.id, *to, true));
+            start.zip(end)
         };
+        self.view.mark(self.atom().filter(|_| self.composition.is_none()));
         self.view.select(range);
     }
 
     fn cancel_composition(&mut self) -> bool {
-        let Some(composition) = self.composition.take() else { return false };
-        for splice in &composition.revert {
-            self.view.apply(splice, None);
+        if self.composition.take().is_none() {
+            return false;
         }
+        self.view.show(&self.document.blocks, None);
         self.show_selection();
         true
     }
@@ -207,19 +205,16 @@ impl State {
                 return false;
             }
         };
-        let splices = revision.splices.clone();
         self.document.commit(revision, merge);
-        self.follow(&splices);
+        self.follow();
         if let Some(timing) = &mut self.timing {
             timing.edit = started.elapsed().as_secs_f64() * 1000.;
         }
         true
     }
 
-    fn follow(&mut self, splices: &[Splice]) {
-        for splice in splices {
-            self.view.apply(splice, None);
-        }
+    fn follow(&mut self) {
+        self.view.show(&self.document.blocks, None);
         self.notice = None;
         self.typing = None;
         self.goal_x = None;
@@ -227,7 +222,7 @@ impl State {
         self.reveal = true;
         self.repaint = true;
         self.show_selection();
-        if self.verify && !splices.is_empty() {
+        if self.verify {
             self.verify_layout();
         }
     }
@@ -255,7 +250,7 @@ impl State {
         let revision = self.document.split(self.document.selection);
         if self.edit(revision, false) {
             let focus = self.document.selection.focus;
-            let empty = self.document.index(focus.block).is_some_and(|i| self.document.blocks[i].text.is_empty());
+            let empty = self.document.find(focus.block).is_some_and(|b| b.kind == Kind::Paragraph && b.text.is_empty());
             self.typing = (empty && marks != Marks::default()).then_some(marks);
         }
     }
@@ -291,25 +286,11 @@ impl State {
             self.notice = Some(READ_ONLY.into());
             return;
         };
-        let Some(splice) = revision.splices.first() else { return };
-        let end = revision.after.focus.offset;
-        let start = end - text.len();
-        // Text changes within one block replace each other; anything else starts over.
-        let simple = |s: &Splice| s.removed.len() == 1 && s.inserted.len() == 1;
-        if !self.composition.as_ref().is_some_and(|c| c.revert.iter().all(simple)) {
-            self.cancel_composition();
-        }
-        self.view.apply(splice, Some((start, end)));
+        let caret = revision.after.focus;
+        let start = caret.offset.saturating_sub(text.len());
+        self.view.show(&self.document.preview(&revision), Some((caret.block, start, caret.offset)));
         let at = cursor.map_or(text.len(), |c| c.1).min(text.len());
-        self.composition = Some(Composition {
-            revert: vec![Splice {
-                parent: None,
-                at: splice.at,
-                removed: splice.inserted.clone(),
-                inserted: splice.removed.clone(),
-            }],
-            caret: Place { index: splice.at, offset: start + at, upstream: false },
-        });
+        self.composition = Some(Composition { caret: Place { block: caret.block, offset: start + at, upstream: false } });
         self.show_selection();
         self.reveal = true;
         self.repaint = true;
@@ -317,7 +298,8 @@ impl State {
 
     /// Moves the caret, or the selection's end with `extend`.
     fn go(&mut self, place: Place, extend: bool) {
-        let pos = Pos { block: self.document.blocks[place.index].id, offset: place.offset };
+        let pos = Pos { block: place.block, offset: place.offset };
+        let atom = self.atom().is_some();
         let selection = &mut self.document.selection;
         let had = !selection.collapsed() || self.foreign.is_some();
         if !extend {
@@ -329,7 +311,7 @@ impl State {
         self.typing = None;
         self.reveal = true;
         self.moved = true;
-        if had || extend {
+        if had || extend || atom || self.atom().is_some() {
             self.repaint = true;
             self.show_selection();
         }
@@ -338,50 +320,43 @@ impl State {
     fn move_caret(&mut self, key: NamedKey, ctrl: bool, extend: bool) {
         let goal = self.goal_x.take();
         let selection = self.document.selection;
-        if let (false, false, Some(span)) = (extend, selection.collapsed(), self.document.span(selection)) {
-            let (index, offset) = match key {
-                NamedKey::ArrowLeft => (span.start, span.from),
-                NamedKey::ArrowRight => (span.end, span.to),
-                _ => (usize::MAX, 0),
-            };
-            if self.document.blocks.get(index).is_some_and(|b| b.editable()) {
-                return self.go(Place { index, offset, upstream: false }, false);
+        let start = |b: &blocks::Block| Place { block: b.id, offset: 0, upstream: false };
+        let end = |b: &blocks::Block| Place { block: b.id, offset: b.text.len(), upstream: false };
+        if !extend && !selection.collapsed() && matches!(key, NamedKey::ArrowLeft | NamedKey::ArrowRight) {
+            let left = key == NamedKey::ArrowLeft;
+            let span = self.document.span(selection);
+            let edge = if left { span.first() } else { span.last() };
+            if let Some((b, from, to)) = edge.filter(|(b, ..)| b.editable()) {
+                let offset = if left { *from } else { *to };
+                return self.go(Place { block: b.id, offset, upstream: false }, false);
             }
         }
-        let blocks = &self.document.blocks;
-        let editable = |mut range: &mut dyn Iterator<Item = usize>| Iterator::find(&mut range, |i| blocks[*i].editable());
-        let first = |index| Place { index, offset: 0, upstream: false };
-        let last = |index: usize| Place { index, offset: blocks[index].text.len(), upstream: false };
-        let Some(index) = self.document.index(selection.focus.block) else { return };
-        let place = Place {
-            index,
-            offset: selection.focus.offset.min(blocks[index].text.len()),
-            upstream: self.upstream,
-        };
+        let order = blocks::visible(&self.document.blocks);
         if ctrl && matches!(key, NamedKey::Home | NamedKey::End) {
-            let target = if key == NamedKey::Home {
-                editable(&mut (0..blocks.len())).map(first)
-            } else {
-                editable(&mut (0..blocks.len()).rev()).map(last)
-            };
+            let target = if key == NamedKey::Home { order.first().map(|b| start(b)) } else { order.last().map(|b| end(b)) };
             return target.into_iter().for_each(|p| self.go(p, extend));
         }
+        let Some(index) = order.iter().position(|b| b.id == selection.focus.block) else { return };
+        let block = order[index];
+        let place = Place {
+            block: block.id,
+            offset: selection.focus.offset.min(block.text.len()),
+            upstream: self.upstream,
+        };
         let target = match key {
-            NamedKey::ArrowLeft if place.offset > 0 && blocks[index].editable() => {
-                let text = blocks[index].text.text();
-                Some(Place { index, offset: blocks::previous_grapheme(&text, place.offset), upstream: false })
+            NamedKey::ArrowLeft if place.offset > 0 => {
+                Some(Place { offset: blocks::previous_grapheme(&block.text.text(), place.offset), upstream: false, ..place })
             }
-            NamedKey::ArrowLeft => editable(&mut (0..index).rev()).map(last),
-            NamedKey::ArrowRight if place.offset < blocks[index].text.len() => {
-                let text = blocks[index].text.text();
-                Some(Place { index, offset: blocks::next_grapheme(&text, place.offset), upstream: false })
+            NamedKey::ArrowLeft => index.checked_sub(1).map(|i| end(order[i])),
+            NamedKey::ArrowRight if place.offset < block.text.len() => {
+                Some(Place { offset: blocks::next_grapheme(&block.text.text(), place.offset), upstream: false, ..place })
             }
-            NamedKey::ArrowRight => editable(&mut (index + 1..blocks.len())).map(first),
+            NamedKey::ArrowRight => order.get(index + 1).map(|b| start(b)),
             NamedKey::Home => self.view.line_edge(place, false),
             NamedKey::End => self.view.line_edge(place, true),
             NamedKey::ArrowUp | NamedKey::ArrowDown => {
-                let Some(caret) = self.view.caret(place) else { return };
-                let x = goal.unwrap_or(caret.x);
+                let Some(column) = self.view.column(place) else { return };
+                let x = goal.unwrap_or(column);
                 self.goal_x = Some(x);
                 self.view.line_move(place, key == NamedKey::ArrowUp, x)
             }
@@ -411,7 +386,7 @@ impl State {
         // A read-only block has no text in the model; alone, it would look like a caret.
         if let [only] = self.document.blocks.as_slice() {
             if !only.editable() {
-                let ends = self.view.text_point(0, 0, false).zip(self.view.text_point(0, 0, true));
+                let ends = self.view.text_point(only.id, 0, false).zip(self.view.text_point(only.id, 0, true));
                 self.foreign = ends.map(|(a, b)| (End::ReadOnly(a.0, a.1), End::ReadOnly(b.0, b.1)));
             }
         }
@@ -427,14 +402,10 @@ impl State {
         let mut text = String::new();
         if self.foreign.is_some() {
             text = self.view.selected_text();
-        } else if let Some(span) = self.document.span(selection).filter(|_| !selection.collapsed()) {
-            let blocks = &self.document.blocks[span.start..=span.end];
-            if blocks.iter().all(|b| b.editable()) {
-                for (i, block) in blocks.iter().enumerate() {
-                    let from = if i == 0 { span.from } else { 0 };
-                    let to = if i + 1 == blocks.len() { span.to } else { block.text.len() };
-                    parts.push(block.text.slice(from, to));
-                }
+        } else if !selection.collapsed() {
+            let span = self.document.span(selection);
+            if span.iter().all(|(b, ..)| b.editable()) {
+                parts = span.iter().filter(|(b, ..)| b.kind.is_text()).map(|(b, from, to)| b.text.slice(*from, *to)).collect();
                 text = parts.iter().map(Rich::text).collect::<Vec<_>>().join("\n");
             } else {
                 text = self.view.selected_text();
@@ -499,11 +470,39 @@ impl State {
     }
 
     fn undo(&mut self, redo: bool) {
-        let splices = if redo { self.document.redo() } else { self.document.undo() };
-        if !splices.is_empty() {
+        if if redo { self.document.redo() } else { self.document.undo() } {
             self.foreign = None;
-            self.follow(&splices);
+            self.follow();
         }
+    }
+
+    /// Tab and Shift+Tab.
+    fn indent(&mut self, out: bool) {
+        match self.document.indent(self.document.selection, out) {
+            Ok(None) => {}
+            Ok(Some(revision)) => {
+                self.edit(Ok(revision), false);
+            }
+            Err(error) => {
+                self.edit(Err(error), false);
+            }
+        }
+    }
+
+    /// A click on something inside a block that is not text.
+    fn press(&mut self, control: Control, id: BlockId) {
+        let kind = match (control, self.document.find(id).map(|b| &b.kind)) {
+            (Control::CheckBox, Some(Kind::Task(checked))) => Kind::Task(!checked),
+            (Control::ToggleIcon, Some(Kind::Toggle(open))) => Kind::Toggle(!open),
+            _ => return,
+        };
+        let selection = self.document.selection;
+        let foreign = self.foreign.take();
+        let revision = self.document.set_kind(id, kind);
+        self.edit(revision, false);
+        self.document.selection = selection;
+        self.foreign = foreign;
+        self.reveal = false;
     }
 }
 
@@ -559,6 +558,7 @@ fn key(state: &mut State, logical: &Key, text: Option<&str>) -> bool {
         }
         Key::Named(NamedKey::Enter) if shift => state.insert("\n", false),
         Key::Named(NamedKey::Enter) => state.enter(),
+        Key::Named(NamedKey::Tab) if !ctrl && !alt => state.indent(shift),
         Key::Named(
             named @ (NamedKey::ArrowLeft
             | NamedKey::ArrowRight
@@ -732,6 +732,7 @@ fn scripted(ui: &BlitzWindow, state: &mut State, command: &str, rest: &str) -> u
             }
             let logical = match name {
                 "Enter" => Key::Named(NamedKey::Enter),
+                "Tab" => Key::Named(NamedKey::Tab),
                 "Backspace" => Key::Named(NamedKey::Backspace),
                 "Delete" => Key::Named(NamedKey::Delete),
                 "Left" => Key::Named(NamedKey::ArrowLeft),
@@ -985,6 +986,12 @@ pub fn run(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
             }
             _ => {}
         }
+        if let Some((control, id)) = (kind == 0).then(|| state.view.control_at(x, y)).flatten() {
+            state.dragging = false;
+            state.press(control, id);
+            refresh(&ui, state);
+            return;
+        }
         if kind == 1 {
             // Selecting past the edge scrolls.
             let beyond = if y < 0. { y } else { (y - state.view.height()).max(0.) };
@@ -998,7 +1005,7 @@ pub fn run(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
                 if kind == 0 || state.foreign.is_none() {
                     state.upstream = place.upstream;
                 }
-                End::Text(Pos { block: state.document.blocks[place.index].id, offset: place.offset })
+                End::Text(Pos { block: place.block, offset: place.offset })
             }
             Some(Hit::ReadOnly(node, offset)) => End::ReadOnly(node, offset),
             Some(Hit::Trailing) if kind == 0 && !shift => {
@@ -1017,6 +1024,7 @@ pub fn run(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
             None => End::Text(selection.anchor),
         };
         let before = (selection, state.foreign);
+        let atom = state.atom();
         match (anchor, end) {
             (End::Text(anchor), End::Text(focus)) => {
                 state.document.selection = Selection { anchor, focus };
@@ -1030,7 +1038,7 @@ pub fn run(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         if before != (state.document.selection, state.foreign) {
             // A caret that was and stays one needs no new page.
             let plain = |(s, f): (Selection, Option<_>)| s.collapsed() && f.is_none();
-            if !plain(before) || !plain((state.document.selection, state.foreign)) {
+            if !plain(before) || !plain((state.document.selection, state.foreign)) || atom != state.atom() {
                 state.show_selection();
                 refresh(&ui, state);
             }

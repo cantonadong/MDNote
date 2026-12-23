@@ -2,6 +2,7 @@
 //! reused editor CSS renders identically in Blitz. Shapes follow frontend/src/lib/editor/nodes/*
 //! and a real export from the old app (ProseMirror trailing breaks, taskItem node view, etc.).
 
+use crate::blocks::Picture;
 use ego_tree::NodeRef;
 use scraper::{ElementRef, Html, Node};
 
@@ -291,23 +292,40 @@ fn textblock_is_empty_except(element: ElementRef<'_>, keep: ElementRef<'_>) -> b
     })
 }
 
-fn checkbox_of(item: ElementRef<'_>) -> Option<ElementRef<'_>> {
+/// Whether a task item is checked, and the element holding its content. Markdown puts the check
+/// box in front of the text; HTML as the old app stores it has a label and a `<div>`.
+enum TaskBody<'a> {
+    Inline(ElementRef<'a>),
+    Div(ElementRef<'a>),
+}
+
+fn task(item: ElementRef<'_>) -> Option<(bool, TaskBody<'_>)> {
     fn first(parent: ElementRef<'_>) -> Option<ElementRef<'_>> {
         parent
             .children()
             .find(|n| !matches!(n.value(), Node::Text(t) if t.trim().is_empty()))
             .and_then(ElementRef::wrap)
     }
+    let is_checkbox = |e: &ElementRef<'_>| name(*e) == "input" && e.value().attr("type") == Some("checkbox");
     let candidate = first(item)?;
-    let candidate = if name(candidate) == "p" {
-        first(candidate)?
-    } else {
-        candidate
-    };
-    (name(candidate) == "input" && candidate.value().attr("type") == Some("checkbox"))
-        .then_some(candidate)
+    if name(candidate) == "label" {
+        first(candidate).filter(is_checkbox)?;
+        let mut rest = item.children().filter_map(ElementRef::wrap).skip(1);
+        let body = rest.next().filter(|e| name(*e) == "div" && e.value().attrs().next().is_none())?;
+        let checked = matches!(item.value().attr("data-checked"), Some("" | "true"));
+        return rest.next().is_none().then_some((checked, TaskBody::Div(body)));
+    }
+    let candidate = if name(candidate) == "p" { first(candidate)? } else { candidate };
+    is_checkbox(&candidate).then(|| (candidate.value().attr("checked").is_some(), TaskBody::Inline(candidate)))
 }
 
+/// A task item up to its content. The check box takes the slot of Tiptap's
+/// `<input type=checkbox>`; build.rs retargets its CSS.
+pub fn task_open(checked: bool) -> String {
+    format!(
+        "<li data-checked=\"{checked}\" data-type=\"taskItem\"><label><span class=\"mdnote-checkbox\" role=\"checkbox\" data-checked=\"{checked}\"></span><span></span></label><div>"
+    )
+}
 fn list(out: &mut String, element: ElementRef<'_>) {
     let tag = name(element);
     let items: Vec<_> = element
@@ -315,40 +333,26 @@ fn list(out: &mut String, element: ElementRef<'_>) {
         .filter_map(ElementRef::wrap)
         .filter(|e| name(*e) == "li")
         .collect();
-    let task = tag == "ul" && !items.is_empty() && items.iter().all(|i| checkbox_of(*i).is_some());
-    if task {
+    let tasks: Option<Vec<_>> = items.iter().map(|i| task(*i)).collect();
+    if let Some(tasks) = tasks.filter(|t| tag == "ul" && !t.is_empty()) {
         out.push_str("<ul data-type=\"taskList\">");
-        for item in items {
-            let checkbox = checkbox_of(item).unwrap();
-            let checked = checkbox.value().attr("checked").is_some();
-            open_tag(
-                out,
-                "li",
-                &[
-                    ("data-checked", checked.to_string()),
-                    ("data-type", "taskItem".into()),
-                ],
-            );
-            // Same slot as Tiptap's <input type=checkbox>; build.rs retargets its CSS.
-            out.push_str(&format!(
-                "<label><span class=\"mdnote-checkbox\" role=\"checkbox\" data-checked=\"{checked}\"></span><span></span></label><div>"
-            ));
-            // Same content minus the checkbox marker.
-            let content = item.html().replacen(&checkbox.html(), "", 1);
-            let inner = Html::parse_fragment(&content);
-            let li = inner
-                .root_element()
-                .children()
-                .filter_map(ElementRef::wrap)
-                .next()
-                .unwrap_or(inner.root_element());
-            blocks(out, li);
+        for (item, (checked, body)) in items.into_iter().zip(tasks) {
+            out.push_str(&task_open(checked));
+            match body {
+                TaskBody::Div(body) => blocks(out, body),
+                TaskBody::Inline(checkbox) => {
+                    // Same content minus the checkbox marker.
+                    let content = item.html().replacen(&checkbox.html(), "", 1);
+                    let inner = Html::parse_fragment(&content);
+                    let li = inner.root_element().children().filter_map(ElementRef::wrap).next();
+                    blocks(out, li.unwrap_or(inner.root_element()))
+                }
+            };
             out.push_str("</div></li>");
         }
         out.push_str("</ul>");
         return;
-    }
-    let tight = items.iter().all(|item| {
+    }    let tight = items.iter().all(|item| {
         !item
             .children()
             .filter_map(ElementRef::wrap)
@@ -405,24 +409,47 @@ fn code_block(out: &mut String, element: ElementRef<'_>) {
         .find(|e| name(*e) == "code");
     let language = code
         .and_then(|c| c.value().attr("class"))
-        .and_then(|c| c.split_whitespace().find_map(|p| p.strip_prefix("language-")))
-        .unwrap_or("plaintext")
-        .to_string();
+        .and_then(|c| c.split_whitespace().find_map(|p| p.strip_prefix("language-")));
     let text: String = element.text().collect();
-    let text = text.strip_suffix('\n').unwrap_or(&text);
-    out.push_str("<div class=\"code-block-shell\"><pre>");
-    open_tag(out, "code", &[("class", format!("language-{language}"))]);
-    // Same token spans as the old lowlight decorations (one span per classed text leaf).
-    for (token, classes) in crate::highlight::tokens(&language, text) {
-        if classes.is_empty() {
-            escape_text(&token, out);
-        } else {
-            open_tag(out, "span", &[("class", classes.join(" "))]);
-            escape_text(&token, out);
+    self::code(out, language, text.strip_suffix('\n').unwrap_or(&text));
+}
+
+/// Same token spans as the old lowlight decorations (one span per classed text leaf).
+/// `composing` underlines an input method's pending text.
+pub fn code_text(language: Option<&str>, text: &str, composing: Option<(usize, usize)>) -> String {
+    let mut out = String::with_capacity(text.len() * 2);
+    let (from, to) = composing.unwrap_or((0, 0));
+    let mut at = 0;
+    for (token, classes) in crate::highlight::tokens(language.unwrap_or("plaintext"), text) {
+        if !classes.is_empty() {
+            open_tag(&mut out, "span", &[("class", classes.join(" "))]);
+        }
+        let cut = |i: usize| i.clamp(at, at + token.len()) - at;
+        let (from, to) = (cut(from), cut(to));
+        escape_text(&token[..from], &mut out);
+        if from < to {
+            out.push_str("<span class=\"mdnote-composing\">");
+            escape_text(&token[from..to], &mut out);
             out.push_str("</span>");
         }
+        escape_text(&token[to..], &mut out);
+        if !classes.is_empty() {
+            out.push_str("</span>");
+        }
+        at += token.len();
     }
-    // Blitz does not paint <select>; a span with the same class shows the closed picker, and the
+    if text.is_empty() || text.ends_with('\n') {
+        out.push_str(TRAILING_BREAK);
+    }
+    out
+}
+
+pub fn code(out: &mut String, language: Option<&str>, text: &str) {
+    out.push_str("<div class=\"code-block-shell\"><pre>");
+    let class: Vec<_> = language.map(|l| ("class", format!("language-{l}"))).into_iter().collect();
+    open_tag(out, "code", &class);
+    out.push_str(&code_text(language, text, None));
+    let language = language.unwrap_or("plaintext");    // Blitz does not paint <select>; a span with the same class shows the closed picker, and the
     // option list is a Slint popup. Like Chromium's menulist, every option is laid out so the
     // widest one sets the width; only the selected one is visible. An unknown language selects
     // nothing (the old `select.value = "..."` left it blank).
@@ -432,7 +459,7 @@ fn code_block(out: &mut String, element: ElementRef<'_>) {
         "span",
         &[
             ("class", "code-language-select".into()),
-            ("data-value", language.clone()),
+            ("data-value", language.to_string()),
             ("aria-label", "Code language".into()),
         ],
     );
@@ -589,39 +616,91 @@ fn image_with(out: &mut String, source: ElementRef<'_>, img: ElementRef<'_>) {
             }
         }
     };
-    let alt = img.value().attr("alt").unwrap_or("");
-    let width = source
-        .value()
-        .attr("data-width-percent")
-        .and_then(|v| v.parse::<f32>().ok())
-        .filter(|w| *w != 100.);
+    let attr = |key: &str| source.value().attr(key);
+    picture(
+        out,
+        &Picture {
+            src: raw.to_string(),
+            alt: attr("alt").or(img.value().attr("alt")).unwrap_or("").to_string(),
+            centered: attr("data-centered") == Some("true"),
+            width: attr("data-width-percent").and_then(|v| v.parse().ok()).filter(|w| *w > 0.).unwrap_or(100.),
+        },
+    );
+}
+
+pub fn picture(out: &mut String, picture: &Picture) {
     let mut figure = vec![
         ("data-type", "mdnote-image".to_string()),
         ("class", "mdnote-image".to_string()),
-        ("data-src", raw.to_string()),
+        ("data-src", picture.src.clone()),
     ];
-    if source.value().attr("data-centered") == Some("true") {
+    if picture.centered {
         figure.push(("data-centered", "true".into()));
     }
-    if let Some(width) = width {
-        figure.push(("data-width-percent", width.to_string()));
+    let mut frame = vec![("class", "mdnote-image-frame".to_string())];
+    if picture.width != 100. {
+        figure.push(("data-width-percent", picture.width.to_string()));
+        frame.push(("style", format!("width: {}%;", picture.width)));
     }
     open_tag(out, "figure", &figure);
-    let frame = match width {
-        Some(width) => vec![
-            ("class", "mdnote-image-frame".to_string()),
-            ("style", format!("width: {width}%;")),
-        ],
-        None => vec![("class", "mdnote-image-frame".to_string())],
-    };
     open_tag(out, "span", &frame);
     out.push_str("<span class=\"image-resize-handle image-resize-left\" data-side=\"left\"></span>");
     open_tag(
         out,
         "img",
-        &[("src", crate::image_net::image_url(raw)), ("alt", alt.to_string())],
+        &[("src", crate::image_net::image_url(&picture.src)), ("alt", picture.alt.clone())],
     );
     out.push_str("<figcaption data-role=\"missing\">图片已失效</figcaption>");
     out.push_str("<span class=\"image-resize-handle image-resize-right\" data-side=\"right\"></span>");
     out.push_str("</span></figure>");
+}
+
+/// Reads what `picture` wrote.
+pub fn read_picture(figure: ElementRef<'_>) -> Option<Picture> {
+    let attr = |key: &str| figure.value().attr(key);
+    let img = figure.descendants().filter_map(ElementRef::wrap).find(|e| name(*e) == "img")?;
+    Some(Picture {
+        src: attr("data-src")?.to_string(),
+        alt: img.value().attr("alt").unwrap_or("").to_string(),
+        centered: attr("data-centered").is_some(),
+        width: attr("data-width-percent").map_or(Some(100.), |w| w.parse().ok())?,
+    })
+}
+
+/// A picture as the old app writes it to the file (`renderHTML` in nodes/image.ts): the figure's
+/// opening tag, its content and the closing tag.
+pub fn stored_picture(picture: &Picture) -> (String, String, &'static str) {
+    let mut figure = vec![("data-src", picture.src.clone())];
+    if !picture.alt.is_empty() {
+        figure.push(("alt", picture.alt.clone()));
+    }
+    if picture.centered {
+        figure.push(("data-centered", "true".into()));
+    }
+    let mut frame = vec![("class", "mdnote-image-frame".to_string())];
+    if picture.width != 100. {
+        figure.push(("data-width-percent", picture.width.to_string()));
+        frame.push(("style", format!("width: {}%;", picture.width)));
+    }
+    figure.push(("data-type", "mdnote-image".into()));
+    figure.push(("class", "mdnote-image".into()));
+    let (mut open, mut content) = (String::new(), String::new());
+    open_tag(&mut open, "figure", &figure);
+    open_tag(&mut content, "span", &frame);
+    let lower = picture.src.to_ascii_lowercase();
+    let src = if ["http:", "https:", "data:", "blob:"].iter().any(|p| lower.starts_with(p)) || lower.is_empty() {
+        picture.src.clone()
+    } else {
+        // encodeURI
+        const KEEP: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
+            .add(b' ').add(b'"').add(b'%').add(b'<').add(b'>').add(b'[').add(b'\\').add(b']')
+            .add(b'^').add(b'`').add(b'{').add(b'|').add(b'}');
+        let path = picture.src.replace('\\', "/");
+        let drive = path.as_bytes().get(1) == Some(&b':') && path.as_bytes().get(2) == Some(&b'/');
+        let slash = if drive { "/" } else { "" };
+        format!("file://{slash}{}", percent_encoding::utf8_percent_encode(&path, KEEP))
+    };
+    open_tag(&mut content, "img", &[("src", src), ("alt", picture.alt.clone())]);
+    content.push_str("<figcaption data-role=\"missing\">图片已失效</figcaption></span>");
+    (open, content, "</figure>")
 }

@@ -5,7 +5,8 @@
 //! it falls back to HTML. The whole file is read back once more before it may be written.
 
 use crate::blocks::{Block, Document, Kind, Marks, Rich, split};
-use crate::tiptap_dom::is_space;
+use crate::tiptap_dom::{self, is_space};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -19,18 +20,23 @@ enum Mode {
 }
 
 pub fn serialize(document: &Document) -> Result<String, String> {
+    // Blocks can influence each other in ways one alone does not show; as HTML they do not.
+    write_all(document, false).or_else(|_| write_all(document, true))
+}
+
+fn write_all(document: &Document, html: bool) -> Result<String, String> {
     let newline = match document.saved.find('\n') {
         Some(i) if document.saved[..i].ends_with('\r') => "\r\n",
         _ => "\n",
     };
     let mut out = document.head.clone();
-    let mut previous: Option<&Block> = None;
+    let mut previous: Option<(&Block, usize)> = None;
     let mut untouched = true;
     let index = |block: &Block| block.source.as_ref().map(|s| s.index);
     for (i, block) in document.blocks.iter().enumerate() {
         let follows = match previous {
             None => index(block) == Some(0),
-            Some(previous) => index(previous).is_some_and(|p| index(block) == Some(p + 1)),
+            Some((previous, _)) => index(previous).is_some_and(|p| index(block) == Some(p + 1)),
         };
         untouched &= follows;
         if !follows && i > 0 {
@@ -38,6 +44,7 @@ pub fn serialize(document: &Document) -> Result<String, String> {
                 out.push_str(newline);
             }
         }
+        let start = out.len();
         match &block.source {
             Some(source) => {
                 if follows {
@@ -45,14 +52,25 @@ pub fn serialize(document: &Document) -> Result<String, String> {
                 }
                 out.push_str(&source.text);
             }
-            None => out.push_str(&emit(block, newline).ok_or_else(|| {
-                let text: String = block.text.text().chars().take(20).collect();
-                format!("“{text}”无法稳定写成 Markdown，已阻止写入")
-            })?),
+            None => {
+                // Two lists in a row are only two if their markers differ.
+                let mut taken = Vec::new();
+                if let Some((previous, start)) = previous {
+                    taken.extend(marker(previous, &out[start..]).filter(|_| family(previous) == family(block)));
+                }
+                if let Some(next) = document.blocks.get(i + 1).filter(|n| family(n) == family(block)) {
+                    taken.extend(next.source.as_ref().and_then(|s| marker(next, &s.text)));
+                }
+                let text = emit(block, &taken, html).ok_or_else(|| {
+                    let text: String = text_of(block).chars().take(20).collect();
+                    format!("“{text}”无法稳定写成 Markdown，已阻止写入")
+                })?;
+                out.push_str(&if newline == "\n" { text } else { text.replace('\n', newline) });
+            }
         }
-        previous = Some(block);
+        previous = Some((block, start));
     }
-    let last = previous.and_then(index);
+    let last = previous.and_then(|(block, _)| index(block));
     if last.is_some_and(|i| i + 1 == document.count) {
         out.push_str(&document.tail);
         if untouched {
@@ -65,6 +83,10 @@ pub fn serialize(document: &Document) -> Result<String, String> {
     Ok(out)
 }
 
+fn text_of(block: &Block) -> String {
+    block.text.text() + &block.children.iter().map(|c| text_of(c)).collect::<String>()
+}
+
 /// Whether what follows starts after a blank line.
 fn blank_line_end(text: &str) -> bool {
     let mut lines = text.rsplit('\n');
@@ -73,48 +95,107 @@ fn blank_line_end(text: &str) -> bool {
     blank() && blank()
 }
 
+/// Which lists Markdown would run together: bulleted ones with bulleted ones, and so on.
+fn family(block: &Block) -> u8 {
+    match block.kind {
+        Kind::Bullet { .. } | Kind::Tasks => 1,
+        Kind::Ordered { .. } => 2,
+        _ => 0,
+    }
+}
+
+fn marker(block: &Block, text: &str) -> Option<char> {
+    let text = text.trim_start();
+    match family(block) {
+        1 => text.chars().next().filter(|c| "-*+".contains(*c)),
+        2 => text.trim_start_matches(|c: char| c.is_ascii_digit()).chars().next().filter(|c| ".)".contains(*c)),
+        _ => None,
+    }
+}
+
 /// Reads the result back: same blocks, same content, untouched ones shown exactly as before.
 fn verify(document: &Document, out: &str) -> Result<(), String> {
     let (pieces, _) = split(&out[document.head.len()..]);
     let same = pieces.len() == document.blocks.len()
-        && pieces.iter().zip(&document.blocks).all(|(piece, block)| {
-            piece.kind == block.kind
-                && match &block.source {
-                    Some(source) => {
-                        piece.text.trim() == source.text.trim()
-                            && piece.rich == block.text
-                            && piece.markup.trim_end() == block.markup.trim_end()
-                    }
-                    None => normalize(&piece.rich) == normalize(&block.text),
-                }
+        && pieces.iter().zip(&document.blocks).all(|(piece, block)| match &block.source {
+            Some(source) => piece.text.trim() == source.text.trim() && alike(&piece.block, block),
+            None => alike(&normalized(&piece.block), &normalized(block)),
         });
     if same { Ok(()) } else { Err("保存前校验不一致，已阻止写入".into()) }
 }
 
+/// Equal but for ids and origin.
+fn alike(a: &Block, b: &Block) -> bool {
+    a.kind == b.kind
+        && a.text == b.text
+        && a.markup.trim_end() == b.markup.trim_end()
+        && a.children.len() == b.children.len()
+        && a.children.iter().zip(&b.children).all(|(a, b)| alike(a, b))
+}
+
+/// What is left of a block after saving and opening it.
+fn normalized(block: &Block) -> Block {
+    let mut result = Block { source: None, ..block.clone() };
+    if !matches!(block.kind, Kind::Code(_)) {
+        result.text = normalize(&block.text);
+    }
+    result.children = block.children.iter().map(|c| Arc::new(normalized(c))).collect();
+    if let Kind::Bullet { tight } | Kind::Ordered { tight, .. } = &mut result.kind {
+        // Markdown shows looseness by blank lines between things, where there are such things.
+        let blocks = |item: &Arc<Block>| item.children.len();
+        if block.children.iter().any(|item| item.children.windows(2).any(|w| !hugs(&w[0], &w[1]))) {
+            *tight = false;
+        } else if block.children.len() == 1 && block.children.iter().all(|i| blocks(i) == 1) {
+            *tight = true;
+        }
+    }
+    result
+}
+
+/// Whether `b` can follow `a` without a blank line in a tight list.
+fn hugs(a: &Block, b: &Block) -> bool {
+    a.kind == Kind::Paragraph && b.kind.is_list()
+}
+
 /// One changed block as text that reads back the same, or `None` if there is no such text.
-fn emit(block: &Block, newline: &str) -> Option<String> {
+fn emit(block: &Block, taken: &[char], html: bool) -> Option<String> {
+    if matches!(block.kind, Kind::Paragraph | Kind::Heading(_)) {
+        return leaf(block, if html { &[Mode::Html] } else { &[Mode::Markdown, Mode::Tags, Mode::Html] });
+    }
+    let reads_back = |text: &String| {
+        // Between other paragraphs, so that nothing leaks into or out of it.
+        let (pieces, _) = split(&format!("x\n\n{text}\n\nx"));
+        matches!(pieces.as_slice(), [before, piece, after]
+            if before.text.trim_end() == "x" && after.text == "x"
+                && alike(&normalized(&piece.block), &normalized(block)))
+    };
+    (!html)
+        .then(|| markdown(block, taken))
+        .flatten()
+        .filter(reads_back)
+        .or_else(|| [trimmed, normalize].iter().map(|clean| stored(block, true, *clean)).find(reads_back))
+}
+
+fn leaf(block: &Block, modes: &[Mode]) -> Option<String> {
     let wanted = normalize(&block.text);
     // The second text is for spaces that are formatted but would be dropped when reading.
     let texts = [trimmed(&block.text), wanted.clone()];
-    let modes = [Mode::Markdown, Mode::Tags, Mode::Html];
     modes.iter().flat_map(|mode| texts.iter().map(move |text| (*mode, text))).find_map(|(mode, text)| {
-        let text = write(block, text, mode, newline)?;
-        // Between other paragraphs, so that nothing leaks into or out of it.
-        let context = format!("x{newline}{newline}{text}{newline}{newline}x");
-        let (pieces, _) = split(&context);
+        let text = write(block, text, mode)?;
+        let (pieces, _) = split(&format!("x\n\n{text}\n\nx"));
         let [before, piece, after] = pieces.as_slice() else { return None };
         (before.text.trim_end() == "x"
             && after.text == "x"
-            && piece.kind == block.kind
-            && normalize(&piece.rich) == wanted)
+            && piece.block.kind == block.kind
+            && normalize(&piece.block.text) == wanted)
             .then_some(text)
     })
 }
 
-fn write(block: &Block, rich: &Rich, mode: Mode, newline: &str) -> Option<String> {
+fn write(block: &Block, rich: &Rich, mode: Mode) -> Option<String> {
     if mode == Mode::Html {
-        let tag = block.tag();
-        return Some(format!("<{tag}>{}</{tag}>", rich.html(None)));
+        let (open, close) = block.frame();
+        return Some(format!("{open}{}{close}", rich.html(None)));
     }
     Some(match block.kind {
         Kind::Heading(level) => {
@@ -122,7 +203,7 @@ fn write(block: &Block, rich: &Rich, mode: Mode, newline: &str) -> Option<String
             if !rich.is_empty() {
                 out.push(' ');
                 let start = out.len();
-                out.push_str(&inline(rich, mode, newline, false)?);
+                out.push_str(&inline(rich, mode, false)?);
                 // A closing run of # would be dropped.
                 let text = out.trim_end_matches('#').len();
                 if text < out.len() && (text == start || out[..text].ends_with(' ')) {
@@ -132,9 +213,123 @@ fn write(block: &Block, rich: &Rich, mode: Mode, newline: &str) -> Option<String
             out
         }
         // Markdown has no empty paragraphs; the old app marks them like this.
-        _ if rich.is_empty() => "<p data-mdnote-empty=\"true\"></p>".into(),
-        _ => inline(rich, mode, newline, true)?,
+        _ if rich.is_empty() => EMPTY.into(),
+        _ => inline(rich, mode, true)?,
     })
+}
+
+const EMPTY: &str = "<p data-mdnote-empty=\"true\"></p>";
+
+/// `taken` are list markers that would join this list with a neighbour.
+fn markdown(block: &Block, taken: &[char]) -> Option<String> {
+    let choose = |markers: &[char]| markers.iter().copied().find(|m| !taken.contains(m));
+    Some(match &block.kind {
+        Kind::Paragraph if block.text.is_empty() => String::new(),
+        Kind::Paragraph | Kind::Heading(_) => leaf(block, &[Mode::Markdown, Mode::Tags, Mode::Html])?,
+        Kind::Rule => "---".into(),
+        Kind::Code(language) => {
+            let text = block.text.text();
+            let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+            let fence = "`".repeat((longest + 1).max(3));
+            let end = if text.is_empty() { "" } else { "\n" };
+            format!("{fence}{}\n{text}{end}{fence}", language.as_deref().unwrap_or(""))
+        }
+        Kind::Quote => children(&block.children, false)?
+            .split('\n')
+            .map(|line| if line.is_empty() { ">".into() } else { format!("> {line}") })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Kind::Bullet { .. } | Kind::Ordered { .. } | Kind::Tasks => {
+            let mark = if family(block) == 1 { choose(&['-', '*', '+'])? } else { choose(&['.', ')'])? };
+            let tight = match block.kind {
+                Kind::Bullet { tight } | Kind::Ordered { tight, .. } => tight,
+                _ => false,
+            };
+            let start = if let Kind::Ordered { start, .. } = block.kind { start } else { 1 };
+            let width = (start + block.children.len() as u64 - 1).to_string().len();
+            let mut items = Vec::with_capacity(block.children.len());
+            for (i, item) in block.children.iter().enumerate() {
+                let first = match (&block.kind, &item.kind) {
+                    (Kind::Ordered { .. }, _) => format!("{:>width$}{mark} ", start + i as u64),
+                    (_, Kind::Task(true)) => format!("{mark} [x] "),
+                    (_, Kind::Task(false)) => format!("{mark} [ ] "),
+                    _ => format!("{mark} "),
+                };
+                let indent = " ".repeat(if family(block) == 2 { width + 2 } else { 2 });
+                let text = children(&item.children, tight)?;
+                let mut lines = text.split('\n');
+                let mut out = first + lines.next().unwrap_or("");
+                for line in lines {
+                    out.push('\n');
+                    if !line.is_empty() {
+                        out.push_str(&indent);
+                        out.push_str(line);
+                    }
+                }
+                items.push(out);
+            }
+            items.join(if tight { "\n" } else { "\n\n" })
+        }
+        _ => stored(block, true, trimmed),
+    })
+}
+
+fn children(blocks: &[Arc<Block>], tight: bool) -> Option<String> {
+    let mut out = String::new();
+    let mut previous: Option<(&Block, Option<char>)> = None;
+    for block in blocks {
+        let taken = previous.filter(|(p, _)| family(p) == family(block)).and_then(|(_, m)| m);
+        if let Some((previous, _)) = previous {
+            out.push_str(if tight && hugs(previous, block) { "\n" } else { "\n\n" });
+        }
+        let text = markdown(block, taken.as_slice())?;
+        previous = Some((block, marker(block, &text)));
+        out.push_str(&text);
+    }
+    Some(out)
+}
+
+/// The HTML the old app stores for what Markdown cannot say. It has no blank lines, which would
+/// end an HTML block. `clean` takes out the spaces that reading would drop.
+fn stored(block: &Block, outermost: bool, clean: fn(&Rich) -> Rich) -> String {
+    let text = clean(&block.text);
+    let inside = || block.children.iter().map(|c| stored(c, false, clean)).collect::<String>();
+    let wrap = |open: &str, close: &str, content: String| {
+        let edge = if outermost { "\n" } else { "" };
+        format!("{open}{edge}{content}{edge}{close}")
+    };
+    match &block.kind {
+        Kind::Paragraph if outermost && block.text.is_empty() => EMPTY.into(),
+        Kind::Rule => "<hr>".into(),
+        Kind::Image(picture) => {
+            let (open, content, close) = tiptap_dom::stored_picture(picture);
+            wrap(&open, close, content)
+        }
+        Kind::Code(language) => {
+            let mut text = String::new();
+            tiptap_dom::escape_text(&block.text.text(), &mut text);
+            let class = language
+                .as_deref()
+                .map(|l| format!(" class=\"language-{}\"", tiptap_dom::escape_attr(l)))
+                .unwrap_or_default();
+            format!("<pre><code{class}>{}</code></pre>", text.replace('\n', "&#10;"))
+        }
+        Kind::Summary => format!("<summary>{}</summary>", text.html(None)),
+        Kind::Toggle(open) => wrap(if *open { "<details open=\"\">" } else { "<details>" }, "</details>", inside()),
+        Kind::Callout | Kind::Columns(_) => {
+            let (open, close) = block.frame();
+            wrap(&open, close, inside())
+        }
+        Kind::Task(checked) => format!(
+            "<li data-checked=\"{checked}\" data-type=\"taskItem\"><label><input type=\"checkbox\"{}><span></span></label><div>{}</div></li>",
+            if *checked { " checked=\"checked\"" } else { "" },
+            inside()
+        ),
+        _ => {
+            let (open, close) = block.frame();
+            format!("{open}{}{}{close}", text.html(None), inside())
+        }
+    }
 }
 
 type Chars = Vec<(char, Marks)>;
@@ -283,7 +478,7 @@ fn delimiters(marks: &Marks, mode: Mode, text: &str) -> Vec<Delimiter> {
 }
 
 /// `None` if a delimiter would not work where it has to stand.
-fn inline(text: &Rich, mode: Mode, newline: &str, block_start: bool) -> Option<String> {
+fn inline(text: &Rich, mode: Mode, block_start: bool) -> Option<String> {
     let mut chars = chars(text);
     expel(&mut chars);
     // Formatting continues across a line break only if both sides have it.
@@ -327,8 +522,7 @@ fn inline(text: &Rich, mode: Mode, newline: &str, block_start: bool) -> Option<S
         let autolink = active.last().is_some_and(|d| d.link && d.open == "<");
         for (i, line) in run.split('\n').enumerate() {
             if i > 0 {
-                out.push('\\');
-                out.push_str(newline);
+                out.push_str("\\\n");
                 line_start = true;
             }
             if line.is_empty() {

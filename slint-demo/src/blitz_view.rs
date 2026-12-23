@@ -1,7 +1,7 @@
 //! Blitz (Stylo + Taffy + Parley) layout and CPU rasterization of the note, shown in Slint as an image.
 //!
 //! Blitz owns style, layout, viewport scrolling, hit testing and selection painting. The editing
-//! model stays in Rust (blocks.rs); this view only reflects it, one splice at a time.
+//! model stays in Rust (blocks.rs); this view only follows it, rebuilding what differs.
 
 use anyrender::ImageRenderer;
 use anyrender_vello_cpu::VelloCpuImageRenderer;
@@ -29,7 +29,7 @@ pub struct BarHit {
     pub target: BarTarget,
     pub part: ScrollbarPart,
 }
-use crate::blocks::{Block, Splice};
+use crate::blocks::{Block, BlockId, Kind, Nodes, at, find, leaves_of, visible};
 use crate::image_net::{ImageLoader, RedrawShell};
 use crate::tiptap_dom;
 use blitz_dom::{DocumentConfig, LocalName, NodeId, Point, QualName, local_name, node::TextLayout, ns};
@@ -38,6 +38,7 @@ use blitz_traits::shell::{ColorScheme, Viewport};
 use parley::{Affinity, Cursor};
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 use std::{
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -70,12 +71,10 @@ pub struct Caret {
     pub height: f32,
 }
 
-/// The DOM nodes standing for one block of the note, in step with `Document::blocks`.
-struct Entry {
+/// The DOM nodes standing for one top-level block of the note.
+struct Top {
     /// One for an editable block; a read-only one can have several, or none.
     nodes: Vec<NodeId>,
-    /// Text length of an editable block. Its layout may hold one more line break.
-    len: Option<usize>,
     /// Whether the old editor would add an empty line if this were the last block.
     needs_trailing: bool,
 }
@@ -90,25 +89,47 @@ pub enum Hit {
     Trailing,
 }
 
-/// A caret position: block index, byte offset, and whether it belongs to the end of the line
-/// before a soft wrap rather than to the start of the one after.
+/// Something inside a block that reacts to a click.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Control {
+    CheckBox,
+    ToggleIcon,
+    Language,
+}
+
+/// A caret position: byte offset in a block's text, and whether it belongs to the end of the
+/// line before a soft wrap rather than to the start of the one after. A rule or picture is one
+/// position.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Place {
-    pub index: usize,
+    pub block: BlockId,
     pub offset: usize,
     pub upstream: bool,
 }
+
+/// The input method's pending text: block and range.
+pub type Composing = Option<(BlockId, usize, usize)>;
 
 pub struct BlitzView {
     doc: HtmlDocument,
     /// The `.tiptap` element.
     root: NodeId,
-    entries: Vec<Entry>,
+    /// The blocks as shown, and their nodes.
+    shown: Nodes,
+    tops: Vec<Top>,
+    /// The element of every editable block, at any depth.
+    elements: HashMap<BlockId, NodeId>,
+    /// The rule or picture shown as selected.
+    marked: Option<BlockId>,
     trailing: Option<NodeId>,
     /// Style and layout are behind the DOM.
     stale: bool,
     failed_images: Arc<Mutex<Vec<String>>>,
     delivered_images: Arc<Mutex<Vec<String>>>,
+    /// Every image that could not be shown; Blitz does not ask for one twice.
+    bad_images: HashSet<String>,
+    /// Pictures were added since the page was last looked through for bad ones.
+    new_pictures: bool,
     renderer: Option<(VelloCpuImageRenderer, u32, u32)>,
     /// The last frame, shared with Slint.
     frame: Option<SharedPixelBuffer<Rgba8Pixel>>,
@@ -140,16 +161,9 @@ fn page(body: &str) -> String {
 
 impl BlitzView {
     /// `images_dir` is the workspace's managed Images folder (`<RootDir>\MDNote\Images`).
-    pub fn new(blocks: &[Block], images_dir: Option<std::path::PathBuf>) -> Self {
-        let mut body = String::new();
-        let mut counts = Vec::with_capacity(blocks.len());
-        let mut entries = Vec::with_capacity(blocks.len());
-        for block in blocks {
-            let (html, count) = block.html();
-            body.push_str(&html);
-            counts.push(count);
-            entries.push(Entry::new(block, &html));
-        }
+    pub fn new(blocks: &[Arc<Block>], images_dir: Option<std::path::PathBuf>) -> Self {
+        let parts: Vec<(String, usize)> = blocks.iter().map(|b| b.html()).collect();
+        let body: String = parts.iter().map(|p| p.0.as_str()).collect();
         let shell = Arc::new(RedrawShell::default());
         let images = ImageLoader::new(images_dir, shell.clone());
         let failed = images.failed.clone();
@@ -163,22 +177,19 @@ impl BlitzView {
         };
         let doc = HtmlDocument::from_html(&page(&body), config);
         let root = doc.query_selector(".tiptap").ok().flatten().expect("the page has .tiptap");
-        let children = doc.get_node(root).map(|n| n.children.to_vec()).unwrap_or_default();
-        let exact = children.len() == counts.iter().sum::<usize>();
-        if exact {
-            let mut children = children.into_iter();
-            for (entry, count) in entries.iter_mut().zip(counts) {
-                entry.nodes = children.by_ref().take(count).collect();
-            }
-        }
         let mut view = Self {
             doc,
             root,
-            entries,
+            shown: Vec::new(),
+            tops: Vec::new(),
+            elements: HashMap::new(),
+            marked: None,
             trailing: None,
             stale: true,
             failed_images: failed,
             delivered_images: delivered,
+            bad_images: HashSet::new(),
+            new_pictures: false,
             renderer: None,
             frame: None,
             width: 0.,
@@ -195,34 +206,112 @@ impl BlitzView {
                 .unwrap_or(0.),
             started: Instant::now(),
         };
-        if !exact {
+        let children = view.children(root);
+        if children.len() == parts.iter().map(|p| p.1).sum::<usize>() {
+            let mut children = children.into_iter();
+            for (block, (html, count)) in blocks.iter().zip(&parts) {
+                let nodes = children.by_ref().take(*count).collect();
+                let top = view.adopt(block, html, nodes);
+                view.tops.push(top);
+            }
+            view.shown = blocks.to_vec();
+            view.fit_trailing();
+        } else {
             // The parser rearranged something: build block by block and see what each makes.
             view.doc.mutate().remove_and_drop_all_children(root);
-            view.entries.clear();
-            view.insert(0, blocks);
+            view.show(blocks, None);
         }
-        view.fit_trailing();
         view
     }
 
-    /// Creates the nodes of `blocks` in front of entry `at`.
-    fn insert(&mut self, at: usize, blocks: &[Block]) {
-        let before = self.entries[at..].iter().find_map(|e| e.nodes.first()).copied().or(self.trailing);
-        let mut added = Vec::with_capacity(blocks.len());
-        for block in blocks {
-            let (html, _) = block.html();
-            let mut entry = Entry::new(block, &html);
-            entry.nodes = self.create(&html);
-            added.push(entry);
+    fn children(&self, node: NodeId) -> Vec<NodeId> {
+        self.doc.get_node(node).map(|n| n.children.to_vec()).unwrap_or_default()
+    }
+
+    /// The element that holds the blocks inside `block`.
+    fn holder(&self, block: &Block, node: NodeId) -> NodeId {
+        if matches!(block.kind, Kind::Task(_)) {
+            // <li><label/><div>
+            return self.children(node).get(1).copied().unwrap_or(node);
         }
-        let nodes: Vec<NodeId> = added.iter().flat_map(|e| &e.nodes).copied().collect();
+        node
+    }
+
+    /// The element whose content is `Block::inner_html`.
+    fn text_element(&self, block: &Block, node: NodeId) -> NodeId {
+        let child = |node, i: usize| self.children(node).get(i).copied().unwrap_or(node);
+        match block.kind {
+            Kind::Summary => child(node, 1),
+            // <div><pre><code>
+            Kind::Code(_) => child(child(node, 0), 0),
+            _ => node,
+        }
+    }
+
+    fn register(&mut self, block: &Block, node: NodeId) {
+        self.elements.insert(block.id, node);
+        if !block.children.is_empty() {
+            let nodes = self.children(self.holder(block, node));
+            debug_assert_eq!(nodes.len(), block.children.len());
+            for (child, node) in block.children.iter().zip(nodes) {
+                self.register(child, node);
+            }
+        }
+    }
+
+    fn unregister(&mut self, block: &Block, node: NodeId) {
+        // Unless the block has already been built again somewhere else.
+        if self.elements.get(&block.id) == Some(&node) {
+            self.elements.remove(&block.id);
+        }
+        if !block.children.is_empty() {
+            let nodes = self.children(self.holder(block, node));
+            for (child, node) in block.children.iter().zip(nodes) {
+                self.unregister(child, node);
+            }
+        }
+    }
+
+    fn adopt(&mut self, block: &Block, html: &str, nodes: Vec<NodeId>) -> Top {
+        if let (true, Some(node)) = (block.editable(), nodes.first()) {
+            self.register(block, *node);
+        }
+        Top { nodes, needs_trailing: tiptap_dom::needs_trailing(html) }
+    }
+
+    /// Creates the nodes of `block` in `parent`, in front of `before`.
+    fn build(&mut self, parent: NodeId, block: &Block, before: Option<NodeId>, composing: Composing) -> Top {
+        let (html, _) = block.html();
+        let nodes = self.create(&html);
         let mut mutator = self.doc.mutate();
         match before {
             Some(anchor) => mutator.insert_nodes_before(anchor, &nodes),
-            None => mutator.append_children(self.root, &nodes),
+            None => mutator.append_children(parent, &nodes),
         }
         drop(mutator);
-        self.entries.splice(at..at, added);
+        let top = self.adopt(block, &html, nodes);
+        if let Some((id, from, to)) = composing {
+            let inside = leaves_of(block).into_iter().find(|b| b.id == id && b.kind.is_text());
+            if let Some((leaf, node)) = inside.zip(self.elements.get(&id).copied()) {
+                let target = self.text_element(leaf, node);
+                self.doc.mutate().set_inner_html(target, &leaf.inner_html(Some((from, to))));
+            }
+        }
+        self.new_pictures |= html.contains("<figure");
+        if self.marked.is_some_and(|id| leaves_of(block).iter().any(|b| b.id == id)) {
+            self.marked = None;
+        }
+        top
+    }
+
+    fn discard(&mut self, block: &Block, top: Top) {
+        if let (true, Some(node)) = (block.editable(), top.nodes.first()) {
+            self.unregister(block, *node);
+        }
+        let mut mutator = self.doc.mutate();
+        for node in top.nodes {
+            mutator.remove_and_drop_node(node);
+        }
     }
 
     /// Parses `html` into detached nodes.
@@ -238,38 +327,127 @@ impl BlitzView {
         nodes
     }
 
-    /// Follows a change of the model. `composing` underlines that range of the (single)
-    /// inserted block. The selection has to be set again afterwards.
-    pub fn apply(&mut self, splice: &Splice, composing: Option<(usize, usize)>) {
+    /// Shows `blocks`, changing only what differs from what is shown now. The selection has to
+    /// be set again afterwards.
+    pub fn show(&mut self, blocks: &[Arc<Block>], composing: Composing) {
+        let old = std::mem::replace(&mut self.shown, blocks.to_vec());
+        if old.len() == blocks.len() && old.iter().zip(blocks).all(|(a, b)| Arc::ptr_eq(a, b)) {
+            return;
+        }
         self.stale = true;
-        if let ([old], [new]) = (splice.removed.as_slice(), splice.inserted.as_slice()) {
-            if old.kind == new.kind && new.editable() {
-                let html = new.inner_html(composing);
-                let entry = &mut self.entries[splice.at];
-                entry.len = Some(new.text.len());
-                let node = entry.nodes[0];
-                self.doc.mutate().set_inner_html(node, &html);
-                return;
+        let tops = std::mem::take(&mut self.tops);
+        self.tops = self.sync(self.root, &old, tops, blocks, self.trailing, composing);
+        self.fit_trailing();
+    }
+
+    /// Turns the nodes of `old` into those of `new`; `after` is the node that follows them all.
+    fn sync(
+        &mut self,
+        parent: NodeId,
+        old: &[Arc<Block>],
+        tops: Vec<Top>,
+        new: &[Arc<Block>],
+        after: Option<NodeId>,
+        composing: Composing,
+    ) -> Vec<Top> {
+        let start = old.iter().zip(new).take_while(|(a, b)| Arc::ptr_eq(a, b)).count();
+        let end = old[start..].iter().rev().zip(new[start..].iter().rev()).take_while(|(a, b)| Arc::ptr_eq(a, b)).count();
+        let mut result = tops;
+        let tail = result.split_off(old.len() - end);
+        let after = tail.iter().find_map(|t| t.nodes.first()).copied().or(after);
+        let changed = result.split_off(start);
+        let mut middle: VecDeque<(&Arc<Block>, Top)> = old[start..old.len() - end].iter().zip(changed).collect();
+        for block in &new[start..new.len() - end] {
+            if let Some(i) = middle.iter().position(|(b, _)| b.id == block.id) {
+                for (block, top) in middle.drain(..i).collect::<Vec<_>>() {
+                    self.discard(block, top);
+                }
+                let (was, top) = middle.pop_front().unwrap();
+                result.push(self.update(parent, was, top, block, composing));
+            } else {
+                let before = middle.iter().find_map(|(_, t)| t.nodes.first()).copied().or(after);
+                result.push(self.build(parent, block, before, composing));
             }
         }
-        let end = splice.at + splice.removed.len();
-        self.insert(end, &splice.inserted);
-        let gone: Vec<Entry> = self.entries.drain(splice.at..end).collect();
+        for (block, top) in middle {
+            self.discard(block, top);
+        }
+        result.extend(tail);
+        result
+    }
+
+    /// Turns the nodes of `old` into those of `new`, a later state of the same block.
+    fn update(&mut self, parent: NodeId, old: &Block, top: Top, new: &Block, composing: Composing) -> Top {
+        let Some(node) = top.nodes.first().copied().filter(|_| new.editable() && old.editable()) else {
+            return top;
+        };
+        if let (Kind::Image(old), Kind::Image(new)) = (&old.kind, &new.kind) {
+            if (&old.src, &old.alt) == (&new.src, &new.alt) {
+                self.resize_picture(node, new.centered, new.width);
+                return top;
+            }
+        }
+        if old.kind != new.kind {
+            let built = self.build(parent, new, Some(node), composing);
+            self.discard(old, top);
+            return built;
+        }
+        self.elements.insert(new.id, node);
+        if new.kind.is_text() {
+            let range = composing.filter(|c| c.0 == new.id).map(|c| (c.1, c.2));
+            let target = self.text_element(new, node);
+            self.doc.mutate().set_inner_html(target, &new.inner_html(range));
+        } else if new.kind.container() {
+            let holder = self.holder(old, node);
+            let tops = self.children(holder).into_iter().map(|n| Top { nodes: vec![n], needs_trailing: false }).collect();
+            self.sync(holder, &old.children, tops, &new.children, None, composing);
+        }
+        top
+    }
+
+    /// Changes how a picture is placed without loading it again.
+    pub fn resize_picture(&mut self, figure: NodeId, centered: bool, width: f64) {
+        let Some(frame) = self.children(figure).first().copied() else { return };
+        let name = |name: &str| QualName::new(None, ns!(), LocalName::from(name));
+        let scaled = width != 100.;
         let mut mutator = self.doc.mutate();
-        for node in gone.iter().flat_map(|e| &e.nodes) {
-            mutator.remove_and_drop_node(*node);
+        for (node, key, value) in [
+            (figure, "data-centered", centered.then(|| "true".to_owned())),
+            (figure, "data-width-percent", scaled.then(|| width.to_string())),
+            (frame, "style", scaled.then(|| format!("width: {width}%;"))),
+        ] {
+            match value {
+                Some(value) => mutator.set_attribute(node, name(key), &value),
+                None => mutator.clear_attribute(node, name(key)),
+            }
         }
         drop(mutator);
-        if let (Some(_), Some(block)) = (composing, splice.inserted.first()) {
-            let node = self.entries[splice.at].nodes[0];
-            self.doc.mutate().set_inner_html(node, &block.inner_html(composing));
+        self.stale = true;
+    }
+
+    /// Shows a rule or picture as selected, or none.
+    pub fn mark(&mut self, block: Option<BlockId>) {
+        if self.marked == block {
+            return;
         }
-        self.fit_trailing();
+        let old = std::mem::replace(&mut self.marked, block);
+        for (id, class) in [(old, ""), (block, " ProseMirror-selectednode")] {
+            let Some((id, node)) = id.and_then(|id| Some((id, *self.elements.get(&id)?))) else { continue };
+            let picture = self.block(id).is_some_and(|b| matches!(b.kind, Kind::Image(_)));
+            let class = format!("{}{class}", if picture { "mdnote-image" } else { "" });
+            let name = QualName::new(None, ns!(), LocalName::from("class"));
+            self.doc.mutate().set_attribute(node, name, class.trim());
+            self.stale = true;
+        }
+    }
+
+    fn block(&self, id: BlockId) -> Option<&Block> {
+        find(&self.shown, id).map(|path| at(&self.shown, &path))
     }
 
     /// Shows or removes the empty line the old editor keeps below a non-paragraph.
     fn fit_trailing(&mut self) {
-        let wanted = self.entries.iter().rev().find(|e| !e.nodes.is_empty()).is_none_or(|e| e.needs_trailing);
+        let wanted = self.tops.iter().rev().find(|e| !e.nodes.is_empty()).is_none_or(|e| e.needs_trailing);
         match self.trailing {
             Some(node) if !wanted => {
                 self.doc.mutate().remove_and_drop_node(node);
@@ -302,11 +480,19 @@ impl BlitzView {
         self.stale = true;
     }
 
-    /// Document-space (x, y, width, height) of every top-level node.
+    /// Document-space (x, y, width, height) of every block, at any depth.
     pub fn boxes(&mut self) -> Vec<[f64; 4]> {
         self.layout();
-        let nodes = self.entries.iter().flat_map(|e| &e.nodes).chain(&self.trailing);
+        fn collect(view: &BlitzView, blocks: &[Arc<Block>], out: &mut Vec<NodeId>) {
+            for block in blocks {
+                out.extend(view.elements.get(&block.id));
+                collect(view, &block.children, out);
+            }
+        }
+        let mut nodes: Vec<NodeId> = self.tops.iter().flat_map(|t| &t.nodes).chain(&self.trailing).copied().collect();
+        collect(self, &self.shown, &mut nodes);
         nodes
+            .iter()
             .filter_map(|id| self.doc.get_client_bounding_rect(*id))
             .map(|r| [r.x, r.y + self.scroll_y as f64, r.width, r.height])
             .collect()
@@ -575,35 +761,33 @@ impl BlitzView {
         let failed = std::mem::take(&mut *self.failed_images.lock().unwrap());
         // Delivered bodies have been processed by the preceding resolve; no image = decode error.
         let delivered = std::mem::take(&mut *self.delivered_images.lock().unwrap());
-        if failed.is_empty() && delivered.is_empty() {
+        if failed.is_empty() && delivered.is_empty() && !std::mem::take(&mut self.new_pictures) {
             return false;
         }
+        self.bad_images.extend(failed);
         let images = self
             .doc
             .query_selector_all("figure.mdnote-image img")
             .unwrap_or_default();
-        let targets: Vec<NodeId> = images
-            .into_iter()
-            .filter(|id| {
-                let Some(node) = self.doc.get_node(*id) else {
-                    return false;
-                };
-                let Some(url) = node
-                    .attr(LocalName::from("src"))
-                    .and_then(|src| url::Url::parse(src).ok())
-                else {
-                    return false;
-                };
-                failed.iter().any(|f| *f == url.as_str())
-                    || (delivered.iter().any(|d| *d == url.as_str())
-                        && node.element_data().is_some_and(|e| e.image_data().is_none()))
-            })
-            .filter_map(|id| {
-                // img -> span.mdnote-image-frame -> figure
-                let frame = self.doc.get_node(id)?.parent?;
-                self.doc.get_node(frame)?.parent
-            })
-            .collect();
+        let mut targets: Vec<NodeId> = Vec::new();
+        for id in images {
+            let Some(node) = self.doc.get_node(id) else { continue };
+            let Some(url) = node.attr(LocalName::from("src")).and_then(|src| url::Url::parse(src).ok()) else {
+                continue;
+            };
+            if delivered.iter().any(|d| *d == url.as_str())
+                && node.element_data().is_some_and(|e| e.image_data().is_none())
+            {
+                self.bad_images.insert(url.as_str().to_owned());
+            }
+            // img -> span.mdnote-image-frame -> figure
+            let figure = node.parent.and_then(|f| self.doc.get_node(f)?.parent).and_then(|f| self.doc.get_node(f));
+            if let Some(figure) = figure.filter(|_| self.bad_images.contains(url.as_str())) {
+                if figure.attr(LocalName::from("data-invalid")).is_none() {
+                    targets.push(figure.id);
+                }
+            }
+        }
         if targets.is_empty() {
             return false;
         }
@@ -697,18 +881,30 @@ impl BlitzView {
         }
     }
 
-    /// The laid-out text of block `index` and the document position of its first line.
-    fn text_of(&self, index: usize) -> Option<(&TextLayout, f32, f32)> {
-        let entry = self.entries.get(index).filter(|e| e.len.is_some())?;
-        let node = self.doc.get_node(*entry.nodes.first()?)?;
-        let text = node.element_data()?.inline_layout_data.as_ref()?;
-        let position = node.absolute_position(0., 0.);
-        let layout = node.final_layout();
-        Some((
-            text,
-            position.x + layout.padding.left + layout.border.left,
-            position.y + layout.padding.top + layout.border.top + text.block_offset,
-        ))
+    /// The laid-out text of a block and the document position of its first line.
+    fn text_of(&self, block: &Block) -> Option<(&TextLayout, f32, f32)> {
+        if !block.kind.is_text() {
+            return None;
+        }
+        let outer = *self.elements.get(&block.id)?;
+        let mut id = self.text_element(block, outer);
+        loop {
+            let node = self.doc.get_node(id)?;
+            if let Some(text) = node.element_data().and_then(|e| e.inline_layout_data.as_ref()) {
+                let position = node.absolute_position(0., 0.);
+                let layout = node.final_layout();
+                return Some((
+                    text,
+                    position.x + layout.padding.left + layout.border.left,
+                    position.y + layout.padding.top + layout.border.top + text.block_offset,
+                ));
+            }
+            // The content of <code> is laid out by <pre>.
+            if id == outer {
+                return None;
+            }
+            id = node.parent?;
+        }
     }
 
     fn cursor(&self, text: &TextLayout, place: Place) -> Cursor {
@@ -716,112 +912,209 @@ impl BlitzView {
         Cursor::from_byte_index(&text.layout, place.offset.min(text.text.len()), affinity)
     }
 
-    /// The caret position in block `index` nearest to a point relative to its text.
-    fn place_at(&self, index: usize, x: f32, y: f32) -> Option<Place> {
-        let (text, ..) = self.text_of(index)?;
+    /// The caret position in a text block nearest to a point relative to its text.
+    fn place_at(&self, block: &Block, x: f32, y: f32) -> Option<Place> {
+        let (text, ..) = self.text_of(block)?;
         let scale = text.layout.scale();
         let cursor = Cursor::from_point(&text.layout, x * scale, y * scale);
-        let len = self.entries[index].len?;
+        // The layout may hold one more line break than the text.
+        let len = block.text.len();
         Some(Place {
-            index,
+            block: block.id,
             offset: cursor.index().min(len),
             upstream: cursor.affinity() == Affinity::Upstream && cursor.index() < len,
         })
+    }
+
+    /// Where an element is along one axis, in document coordinates.
+    fn extent(&self, id: NodeId, vertical: bool) -> (f32, f32) {
+        self.doc.get_node(id).map_or((0., 0.), |n| {
+            // Which leaves out what is scrolled inside the element itself.
+            let (position, size, scroll) = (n.absolute_position(0., 0.), n.final_layout().size, n.scroll_offset());
+            let (from, size) = if vertical {
+                (position.y + scroll.y as f32, size.height)
+            } else {
+                (position.x + scroll.x as f32, size.width)
+            };
+            (from, from + size)
+        })
+    }
+
+    /// Which of `nodes` (in order) is nearest to `at`: the first that ends behind it, unless the
+    /// one before is closer.
+    fn nearest(&self, nodes: &[NodeId], at: f32, vertical: bool) -> Option<usize> {
+        let i = nodes.partition_point(|n| self.extent(*n, vertical).1 <= at).min(nodes.len().checked_sub(1)?);
+        let closer = i > 0 && self.extent(nodes[i], vertical).0 - at > at - self.extent(nodes[i - 1], vertical).1;
+        Some(if closer { i - 1 } else { i })
     }
 
     /// What is at view coordinates (logical px), or nearest to them.
     pub fn hit(&mut self, x: f32, y: f32) -> Option<Hit> {
         self.layout();
         let y = y + self.scroll_y;
-        // The first node that ends below the point, unless the one before it is closer.
         let nodes: Vec<(usize, NodeId)> = self
-            .entries
+            .tops
             .iter()
             .enumerate()
-            .flat_map(|(i, e)| e.nodes.iter().map(move |n| (i, *n)))
+            .flat_map(|(i, t)| t.nodes.iter().map(move |n| (i, *n)))
             .chain(self.trailing.map(|n| (usize::MAX, n)))
             .collect();
-        let range = |id: NodeId| {
-            self.doc.get_node(id).map_or((0., 0.), |n| {
-                let top = n.absolute_position(0., 0.).y;
-                (top, top + n.final_layout().size.height)
-            })
-        };
-        let mut at = nodes.partition_point(|(_, id)| range(*id).1 <= y).min(nodes.len().checked_sub(1)?);
-        if at > 0 && range(nodes[at].1).0 - y > y - range(nodes[at - 1].1).1 {
-            at -= 1;
+        let at = self.nearest(&nodes.iter().map(|n| n.1).collect::<Vec<_>>(), y, true)?;
+        let Some(mut block) = self.shown.get(nodes[at].0) else { return Some(Hit::Trailing) };
+        while block.kind.container() {
+            let shown = if block.kind == Kind::Toggle(false) { 1 } else { block.children.len() };
+            let nodes: Vec<NodeId> = block.children[..shown].iter().filter_map(|b| self.elements.get(&b.id)).copied().collect();
+            let columns = matches!(block.kind, Kind::Columns(_));
+            block = &block.children[self.nearest(&nodes, if columns { x } else { y }, !columns)?];
         }
-        let (index, _) = nodes[at];
-        if index == usize::MAX {
-            return Some(Hit::Trailing);
+        if let Some((_, left, top)) = self.text_of(block) {
+            return self.place_at(block, x - left, y - top).map(Hit::Text);
         }
-        if let Some((_, left, top)) = self.text_of(index) {
-            return self.place_at(index, x - left, y - top).map(Hit::Text);
+        if block.kind.atom() {
+            return Some(Hit::Text(Place { block: block.id, offset: 0, upstream: false }));
         }
         self.doc.find_text_position(x, y).map(|(node, offset)| Hit::ReadOnly(node, offset))
+    }
+
+    /// The control at view coordinates, and the block it belongs to.
+    pub fn control_at(&mut self, x: f32, y: f32) -> Option<(Control, BlockId)> {
+        self.layout();
+        let mut id = self.doc.hit(x, y + self.scroll_y)?.node_id;
+        let mut control = None;
+        loop {
+            let node = self.doc.get_node(id)?;
+            let class = node.attr(local_name!("class")).unwrap_or("");
+            control = control.or(match class {
+                "mdnote-checkbox" => Some(Control::CheckBox),
+                "toggle-icon" => Some(Control::ToggleIcon),
+                "code-language-select" => Some(Control::Language),
+                _ => None,
+            });
+            if let Some(control) = control {
+                if let Some((block, _)) = self.elements.iter().find(|(_, n)| **n == id) {
+                    let kind = &self.block(*block)?.kind;
+                    // The icon is inside the title, which belongs to the toggle.
+                    if *kind != Kind::Summary {
+                        return Some((control, *block));
+                    }
+                }
+            }
+            id = node.parent?;
+        }
+    }
+
+    /// Where a position is, in view coordinates: the caret in a text, or the whole of a rule or
+    /// picture.
+    fn bounds(&self, place: Place) -> Option<Caret> {
+        let block = self.block(place.block)?;
+        if let Some((text, left, top)) = self.text_of(block) {
+            let scale = text.layout.scale();
+            let rect = self.cursor(text, place).geometry(&text.layout, scale);
+            return Some(Caret {
+                x: left + rect.x0 as f32 / scale,
+                y: top + rect.y0 as f32 / scale - self.scroll_y,
+                height: ((rect.y1 - rect.y0) as f32 / scale).max(1.),
+            });
+        }
+        let node = *self.elements.get(&block.id).filter(|_| block.kind.atom())?;
+        let (top, bottom) = self.extent(node, true);
+        Some(Caret { x: self.extent(node, false).0, y: top - self.scroll_y, height: bottom - top })
     }
 
     /// Caret rectangle in view coordinates, from the same Parley layout Blitz paints.
     pub fn caret(&mut self, place: Place) -> Option<Caret> {
         self.layout();
-        let (text, left, top) = self.text_of(place.index)?;
-        let scale = text.layout.scale();
-        let rect = self.cursor(text, place).geometry(&text.layout, scale);
-        Some(Caret {
-            x: left + rect.x0 as f32 / scale,
-            y: top + rect.y0 as f32 / scale - self.scroll_y,
-            height: ((rect.y1 - rect.y0) as f32 / scale).max(1.),
-        })
+        self.block(place.block).filter(|b| b.kind.is_text())?;
+        self.bounds(place)
+    }
+
+    /// The view x that moving up or down from here aims for.
+    pub fn column(&mut self, place: Place) -> Option<f32> {
+        self.layout();
+        self.bounds(place).map(|c| c.x)
     }
 
     /// One visual line up or down, aiming at view coordinate `x`; skips read-only blocks.
     pub fn line_move(&mut self, place: Place, up: bool, x: f32) -> Option<Place> {
-        let caret = self.caret(place)?;
-        let (text, left, top) = self.text_of(place.index)?;
-        let height = text.layout.height() / text.layout.scale();
-        let y = caret.y + self.scroll_y - top + caret.height * if up { -0.5 } else { 1.5 };
-        if y >= 0. && y < height {
-            return self.place_at(place.index, x - left, y);
-        }
-        let mut index = place.index;
-        loop {
-            index = if up { index.checked_sub(1)? } else { index + 1 };
-            if index >= self.entries.len() {
-                return None;
+        self.layout();
+        let from = self.bounds(place)?;
+        let y = from.y + self.scroll_y;
+        let block = self.block(place.block)?;
+        let (mut top, mut bottom) = (y, y + from.height);
+        if let Some((text, left, start)) = self.text_of(block) {
+            let height = text.layout.height() / text.layout.scale();
+            let target = y - start + from.height * if up { -0.5 } else { 1.5 };
+            if target >= 0. && target < height {
+                return self.place_at(block, x - left, target);
             }
-            if let Some((text, left, _)) = self.text_of(index) {
-                let y = if up { text.layout.height() / text.layout.scale() - 1. } else { 1. };
-                return self.place_at(index, x - left, y);
-            }
+            (top, bottom) = (start, start + height);
         }
+        // Up and down stay within a column until it ends.
+        let mut aside_ids = Vec::new();
+        let mut level = &self.shown;
+        for i in find(&self.shown, block.id)? {
+            let inner = &level[i];
+            for (_, other) in level.iter().enumerate().filter(|(j, b)| *j != i && b.kind == Kind::Column) {
+                aside_ids.extend(leaves_of(other).iter().map(|b| b.id));
+            }
+            level = &inner.children;
+        }
+        // Everything beyond this block, by where it is on the page: columns stand side by side.
+        let others = visible(&self.shown).into_iter().filter(|b| b.id != block.id && !aside_ids.contains(&b.id));
+        let beyond = others.filter_map(|b| {
+            let node = *self.elements.get(&b.id)?;
+            let (from, to) = match self.text_of(b) {
+                Some((text, _, start)) => (start, start + text.layout.height() / text.layout.scale()),
+                None => self.extent(node, true),
+            };
+            let distance = if up { top - to } else { from - bottom };
+            (distance > -2.).then(|| (b, distance, to - from, self.extent(node, false)))
+        });
+        let all: Vec<_> = beyond.collect();
+        let nearest = all.iter().min_by(|a, b| a.1.total_cmp(&b.1))?;
+        // Of those side by side with the nearest, the one under the wanted column.
+        let limit = nearest.1 + nearest.2.max(1.);
+        let aside = |(left, right): (f32, f32)| (left - x).max(x - right).max(0.);
+        let (block, ..) = all
+            .iter()
+            .filter(|(_, distance, ..)| *distance < limit)
+            .min_by(|a, b| aside(a.3).total_cmp(&aside(b.3)).then(a.1.total_cmp(&b.1)))?;
+        let Some((text, left, _)) = self.text_of(block) else {
+            return Some(Place { block: block.id, offset: 0, upstream: false });
+        };
+        let y = if up { text.layout.height() / text.layout.scale() - 1. } else { 1. };
+        self.place_at(block, x - left, y)
     }
 
     /// Start or end of the visual line the caret is in.
     pub fn line_edge(&mut self, place: Place, end: bool) -> Option<Place> {
         let caret = self.caret(place)?;
-        let (_, _, top) = self.text_of(place.index)?;
+        let block = self.block(place.block)?;
+        let (_, _, top) = self.text_of(block)?;
         let y = caret.y + self.scroll_y - top + caret.height / 2.;
-        self.place_at(place.index, if end { 1e6 } else { -1e6 }, y)
+        self.place_at(block, if end { 1e6 } else { -1e6 }, y)
     }
 
     /// Scrolls just enough to show the caret (ProseMirror keeps 5px around it). Returns
     /// whether it scrolled.
     pub fn reveal(&mut self, place: Place) -> bool {
         const MARGIN: f32 = 5.;
-        let Some(caret) = self.caret(place) else { return false };
+        self.layout();
+        let Some(caret) = self.bounds(place) else { return false };
         let below = caret.y + caret.height + MARGIN - self.height;
         let above = caret.y - MARGIN;
         let before = self.scroll_y;
         if above < 0. {
             self.scroll_by(above);
         } else if below > 0. {
-            self.scroll_by(below);
+            // The top of something taller than the view matters more than its end.
+            self.scroll_by(below.min(above));
         }
         self.scroll_y != before
     }
 
-    /// Debug aid: compares every top-level box with those of a page built from `blocks` anew.
-    pub fn compare(&mut self, blocks: &[Block]) -> Option<String> {
+    /// Debug aid: compares every block's box with that on a page built from `blocks` anew.
+    pub fn compare(&mut self, blocks: &[Arc<Block>]) -> Option<String> {
         let mut fresh = Self::new(blocks, None);
         fresh.set_viewport(self.width, self.height, self.scale);
         fresh.set_css_viewport_height(self.css_height);
@@ -834,6 +1127,7 @@ impl BlitzView {
             .position(|(a, b)| a.iter().zip(b).any(|(a, b)| (a - b).abs() > 0.01))
             .map(|i| format!("node {i}: {:?} instead of {:?}", mine[i], wanted[i]))
     }
+
     pub fn page_height(&self) -> f32 {
         self.height * 0.875
     }
@@ -842,16 +1136,22 @@ impl BlitzView {
         self.height
     }
 
-    /// The position Blitz uses for block `index`: the given offset in an editable one, the
-    /// start or end of the text in a read-only one.
-    pub fn text_point(&mut self, index: usize, offset: usize, end: bool) -> Option<(NodeId, usize)> {
+    /// The position Blitz uses for one in a block: the given offset in a text, the start or end
+    /// of the text in a read-only block.
+    pub fn text_point(&mut self, id: BlockId, offset: usize, end: bool) -> Option<(NodeId, usize)> {
         self.layout();
-        let entry = self.entries.get(index)?;
-        if entry.len.is_some() {
-            return Some((entry.nodes[0], offset));
+        let block = self.block(id)?;
+        if block.editable() {
+            self.text_of(block)?;
+            let mut node = self.text_element(block, *self.elements.get(&id)?);
+            while self.doc.get_node(node)?.element_data().is_none_or(|e| e.inline_layout_data.is_none()) {
+                node = self.doc.get_node(node)?.parent?;
+            }
+            return Some((node, offset));
         }
+        let top = &self.tops[self.shown.iter().position(|b| b.id == id)?];
         let mut found = None;
-        let mut stack: Vec<NodeId> = entry.nodes.iter().rev().copied().collect();
+        let mut stack: Vec<NodeId> = top.nodes.iter().rev().copied().collect();
         while let Some(id) = stack.pop() {
             let Some(node) = self.doc.get_node(id) else { continue };
             if let Some(text) = node.element_data().and_then(|e| e.inline_layout_data.as_ref()) {
@@ -899,15 +1199,5 @@ impl BlitzView {
             }
         }
         lines.join("\n")
-    }
-}
-
-impl Entry {
-    fn new(block: &Block, html: &str) -> Self {
-        Self {
-            nodes: Vec::new(),
-            len: block.editable().then(|| block.text.len()),
-            needs_trailing: tiptap_dom::needs_trailing(html),
-        }
     }
 }
