@@ -6,7 +6,7 @@ use crate::{
 use std::{
     fs, io,
     path::{Component, Path, PathBuf},
-    sync::{Mutex, MutexGuard},
+    sync::MutexGuard,
 };
 use windows::{
     Win32::{
@@ -20,9 +20,8 @@ use windows::{
     core::{HSTRING, PCWSTR, w},
 };
 
-static FILES: Mutex<()> = Mutex::new(());
 pub(crate) fn lock() -> io::Result<MutexGuard<'static, ()>> {
-    FILES.lock().map_err(|_| io::Error::other("file lock"))
+    Ok(crate::notes::lock())
 }
 
 pub fn effective_root(s: &Settings, lang: Lang) -> io::Result<PathBuf> {
