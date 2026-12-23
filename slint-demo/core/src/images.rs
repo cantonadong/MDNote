@@ -291,10 +291,12 @@ pub(crate) fn in_use(root: &Path, picture: &str) -> bool {
     found || read.is_err()
 }
 
+/// Pictures that came after `taken`, when `open_contents` were, may be in use by now.
 pub fn cleanup_unused_images(
     config: &Path,
     root: &Path,
     open_contents: &[String],
+    taken: std::time::SystemTime,
 ) -> io::Result<()> {
     let _guard = lock()?;
     let dir = root.join("Images");
@@ -334,7 +336,7 @@ pub fn cleanup_unused_images(
             .unwrap_or_default()
             .to_string_lossy()
             .to_lowercase();
-        if !contents.iter().any(|s| s.contains(&name)) {
+        if !contents.iter().any(|s| s.contains(&name)) && fs::metadata(&p)?.created()? <= taken {
             fs::remove_file(p)?
         }
     }
@@ -440,6 +442,10 @@ pub fn migrate_legacy_pic(root: &Path, pic: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::config::temp;
+    fn later() -> std::time::SystemTime {
+        std::time::SystemTime::now() + std::time::Duration::from_secs(1)
+    }
+
     #[test]
     fn cleanup_unused_images_keeps_references() -> io::Result<()> {
         let d = temp();
@@ -465,7 +471,9 @@ mod tests {
             root.join("doc.MD"),
             r"![](file:///C:/Images/%E4%B8%AD%20%E6%96%87.webp) ![](images\BACK.gif) ![](IMAGES/Case.jpeg) <img data-src=Images/r&amp;d.png>",
         )?;
-        cleanup_unused_images(&ini, &root, &["![](Images/tab.png)".into()])?;
+        // Nothing that is newer than what is known of the notes.
+        cleanup_unused_images(&ini, &root, &[], std::time::UNIX_EPOCH)?;
+        cleanup_unused_images(&ini, &root, &["![](Images/tab.png)".into()], later())?;
         assert!(!dir.join("unused.png").exists());
         assert_eq!(fs::read_dir(dir)?.count(), 7);
         fs::remove_dir_all(d)
@@ -480,14 +488,14 @@ mod tests {
         fs::write(&p, "x")?;
         let note = root.join("bad.md");
         fs::write(&note, [255])?;
-        assert!(cleanup_unused_images(&ini, &root, &[]).is_err());
+        assert!(cleanup_unused_images(&ini, &root, &[], later()).is_err());
         assert!(p.exists());
         fs::remove_file(note)?;
         track_external_image_document(&ini, &root, &d.join("drive").join("missing.md"))?;
-        assert!(cleanup_unused_images(&ini, &root, &[]).is_err());
+        assert!(cleanup_unused_images(&ini, &root, &[], later()).is_err());
         assert!(p.exists());
         fs::create_dir(d.join("drive"))?;
-        cleanup_unused_images(&ini, &root, &[])?;
+        cleanup_unused_images(&ini, &root, &[], later())?;
         assert!(!p.exists());
         fs::remove_dir_all(d)
     }
@@ -500,7 +508,7 @@ mod tests {
         let p = dir.join("unused.png");
         fs::write(&p, "x")?;
         fs::write(registry(&ini), "[")?;
-        assert!(cleanup_unused_images(&ini, &root, &[]).is_err());
+        assert!(cleanup_unused_images(&ini, &root, &[], later()).is_err());
         assert!(track_external_image_document(&ini, &root, &d.join("a.md")).is_err());
         assert_eq!(fs::read_to_string(registry(&ini))?, "[");
         assert!(p.exists());

@@ -211,7 +211,7 @@ pub fn create_entry(root: &Path, parent: &Path, name: &str, is_dir: bool) -> io:
 
 fn move_new(src: &Path, dst: &Path) -> io::Result<()> {
     unsafe {
-        MoveFileExW(&HSTRING::from(src), &HSTRING::from(dst), MOVE_FILE_FLAGS(0))
+        MoveFileExW(&crate::notes::wide(src)?, &crate::notes::wide(dst)?, MOVE_FILE_FLAGS(0))
             .map_err(|e| io::Error::from_raw_os_error((e.code().0 & 0xffff) as i32))
     }
 }
@@ -230,6 +230,26 @@ fn copy_tree(src: &Path, dst: &Path) -> io::Result<()> {
         to.sync_all()?;
     }
     Ok(())
+}
+fn same_tree(src: &Path, dst: &Path) -> io::Result<()> {
+    if src.is_dir() {
+        for e in fs::read_dir(src)? {
+            let e = e?;
+            same_tree(&e.path(), &dst.join(e.file_name()))?;
+        }
+    } else if fs::read(src)? != fs::read(dst)? {
+        return Err(io::Error::other(format!("file changed during copy: {}", src.display())));
+    }
+    Ok(())
+}
+/// A complete copy, or none.
+fn copy_whole(src: &Path, dst: &Path) -> io::Result<()> {
+    if dst.try_exists()? {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    copy_tree(src, dst).and_then(|()| same_tree(src, dst)).inspect_err(|_| {
+        let _ = remove(dst);
+    })
 }
 // Never recursively discard changes made during a cross-volume copy.
 fn remove_copied(src: &Path, dst: &Path) -> io::Result<()> {
@@ -260,7 +280,7 @@ fn remove(path: &Path) -> io::Result<()> {
 fn relocate(src: &Path, dst: &Path) -> io::Result<()> {
     match move_new(src, dst) {
         Err(e) if e.raw_os_error() == Some(17) => {
-            copy_tree(src, dst)?;
+            copy_whole(src, dst)?;
             remove_copied(src, dst)
         }
         other => other,
@@ -385,18 +405,32 @@ pub fn migrate_root_dir(config: &Path, parent: &Path, lang: Lang) -> io::Result<
                 "the destination already contains an MDNote folder",
             )));
         }
+        let mut copied = false;
         if exists {
-            relocate(&old, &new)?
+            match move_new(&old, &new) {
+                Err(e) if e.raw_os_error() == Some(17) => {
+                    copy_whole(&old, &new)?;
+                    copied = true;
+                }
+                other => other?,
+            }
         } else {
             fs::create_dir_all(&new)?
         }
         if let Err(e) = config::update_settings(config, |s| {
             s.root_dir = parent.to_string_lossy().into_owned()
         }) {
-            if exists {
+            if copied {
+                remove(&new)?
+            } else if exists {
                 relocate(&new, &old)?
             }
             return Err(e);
+        }
+        // Not before the new folder is the one in use: the sync would take files that are gone
+        // from the old one for deleted. What cannot be removed stays there.
+        if copied {
+            let _ = remove_copied(&old, &new);
         }
     }
     config::get_settings(config, lang)
@@ -651,6 +685,8 @@ mod tests {
         fs::write(&note, "one")?;
         copy_tree(&src, &dst)?;
         fs::write(&note, "two")?;
+        assert!(same_tree(&src, &dst).is_err());
+        assert!(copy_whole(&src, &dst).is_err() && dst.exists());
         assert!(remove_copied(&src, &dst).is_err());
         assert_eq!(fs::read_to_string(&note)?, "two");
         fs::write(dst.join("a.md"), "two")?;
@@ -673,5 +709,40 @@ mod tests {
         assert_eq!(fs::read_to_string(root.join("a.md"))?, "abc");
         assert!(copy_tree(&new, &root).is_err());
         fs::remove_dir_all(d)
+    }
+
+    /// Needs a folder on another drive in MDNOTE_TEST_OTHER_DRIVE.
+    #[test]
+    fn migrates_to_another_drive() -> io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let Some(other) = std::env::var_os("MDNOTE_TEST_OTHER_DRIVE").map(PathBuf::from) else { return Ok(()) };
+        let from = std::env::temp_dir().join(format!("mdnote-move-{}", std::process::id()));
+        let to = other.join(format!("mdnote-move-{}", std::process::id()));
+        fs::create_dir_all(&from)?;
+        fs::create_dir_all(&to)?;
+        let ini = from.join("config.ini");
+        let old = effective_root(&select_root_dir(&ini, &from, Lang::En)?, Lang::En)?;
+        fs::create_dir(old.join("dir"))?;
+        for name in ["a.md", "dir/b.md", "dir/c.md"] {
+            fs::write(old.join(name), name)?;
+        }
+        // One that cannot be deleted.
+        let held = fs::OpenOptions::new().read(true).share_mode(1).open(old.join("dir/b.md"))?;
+        let new = effective_root(&migrate_root_dir(&ini, &to, Lang::En)?, Lang::En)?;
+        assert_eq!(new, to.join("MDNote"));
+        for name in ["a.md", "dir/b.md", "dir/c.md"] {
+            assert_eq!(fs::read_to_string(new.join(name))?, name);
+        }
+        assert!(old.join("dir/b.md").exists());
+        drop(held);
+        // One that cannot be read: nothing has changed afterwards.
+        let held = fs::OpenOptions::new().read(true).share_mode(0).open(new.join("dir/b.md"))?;
+        fs::remove_dir_all(&old)?;
+        assert!(migrate_root_dir(&ini, &from, Lang::En).is_err());
+        assert!(!old.exists() && new.join("a.md").exists());
+        assert_eq!(effective_root(&config::load_settings(&ini)?, Lang::En)?, new);
+        drop(held);
+        fs::remove_dir_all(&from)?;
+        fs::remove_dir_all(&to)
     }
 }

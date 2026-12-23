@@ -1,8 +1,12 @@
 use crate::history::{History, hash};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
-    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+    io::{self, Read, Seek, Write},
+    os::windows::{
+        ffi::OsStrExt,
+        fs::OpenOptionsExt,
+        io::AsRawHandle,
+    },
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard},
 };
@@ -23,6 +27,22 @@ use windows::{
 pub(crate) fn lock() -> MutexGuard<'static, ()> {
     static FILES: Mutex<()> = Mutex::new(());
     FILES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A path for calls to Windows itself, which take more than 260 characters in this form only.
+pub(crate) fn wide(path: &Path) -> io::Result<HSTRING> {
+    let full = std::path::absolute(path)?;
+    let text = full.to_string_lossy();
+    if full.as_os_str().encode_wide().count() < 240 || text.starts_with(r"\\?\") {
+        return Ok(HSTRING::from(path));
+    }
+    let (prefix, rest) = match text.strip_prefix(r"\\") {
+        Some(_) => (r"\\?\UNC\", 2),
+        None => (r"\\?\", 0),
+    };
+    let mut out: Vec<u16> = prefix.encode_utf16().collect();
+    out.extend(full.as_os_str().encode_wide().skip(rest));
+    Ok(HSTRING::from_wide(&out))
 }
 
 fn track(h: &History, path: &Path) -> io::Result<()> {
@@ -134,7 +154,7 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
 pub(crate) fn create_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     let tmp = temporary(path, data)?;
     // MoveFileW fails if another writer won creation.
-    let result = unsafe { MoveFileW(&HSTRING::from(tmp.as_path()), &HSTRING::from(path)) };
+    let result = unsafe { MoveFileW(&wide(&tmp)?, &wide(path)?) };
     if result.is_err() {
         let _ = fs::remove_file(tmp);
     }
@@ -161,9 +181,9 @@ pub(crate) fn conflict_copy(path: &Path, data: &[u8]) -> io::Result<PathBuf> {
 fn replace(path: &Path, source: &Path, backup: &Path) -> io::Result<()> {
     unsafe {
         ReplaceFileW(
-            &HSTRING::from(path),
-            &HSTRING::from(source),
-            &HSTRING::from(backup),
+            &wide(path)?,
+            &wide(source)?,
+            &wide(backup)?,
             REPLACE_FILE_FLAGS(0),
             None,
             None,
@@ -175,14 +195,48 @@ fn replace(path: &Path, source: &Path, backup: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn replace_checked(path: &Path, data: &[u8], expected: &[u8]) -> io::Result<PathBuf> {
+/// Writes into the file itself; false if it was not touched.
+fn overwrite(path: &Path, data: &[u8], expected: &[u8]) -> io::Result<bool> {
+    let opened = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .open(path);
+    let Ok(mut f) = opened else { return Ok(false) };
+    let mut current = Vec::new();
+    if f.read_to_end(&mut current).is_err() || current != expected {
+        return Ok(false);
+    }
+    f.rewind()?;
+    f.write_all(data)?;
+    f.set_len(data.len() as u64)?;
+    f.sync_all()?;
+    Ok(true)
+}
+
+/// `held` keeps others from writing to the file since it was found to be `expected`.
+fn replace_checked(path: &Path, data: &[u8], expected: &[u8], held: File) -> io::Result<PathBuf> {
     let tmp = temporary(path, data)?;
     let backup = tmp.with_extension("backup");
-    replace(path, &tmp, &backup)?;
+    if let Err(e) = replace(path, &tmp, &backup) {
+        // It can fail after the original was moved away.
+        if !path.try_exists()? && backup.try_exists()? {
+            fs::rename(&backup, path)?;
+        }
+        // Another program may have the file open in a way that allows writing, but not replacing.
+        drop(held);
+        let written = overwrite(path, data, expected)
+            .map_err(|e| io::Error::other(format!("{e} ({})", tmp.display())))?;
+        if path.try_exists()? {
+            let _ = fs::remove_file(&tmp);
+        }
+        return if written { Ok(path.into()) } else { Err(e) };
+    }
     let (handle, old) = locked_read(&backup)
         .map_err(|e| io::Error::other(format!("{e} ({})", backup.display())))?;
     if old == expected {
-        fs::remove_file(backup)?;
+        // The note is saved; what is left of the old one is no reason to say otherwise.
+        let _ = fs::remove_file(backup);
         return Ok(path.into());
     }
     // Renaming can bypass the write lock. Restore the actual displaced version.
@@ -198,7 +252,7 @@ fn replace_checked(path: &Path, data: &[u8], expected: &[u8]) -> io::Result<Path
             copy.display()
         )));
     }
-    fs::remove_file(raced)?;
+    let _ = fs::remove_file(raced);
     Ok(copy)
 }
 
@@ -207,7 +261,7 @@ fn save(h: &History, path: &Path, content: &str, expected: Option<&str>) -> io::
     track(h, path)?;
     let data = content.as_bytes();
     let saved = match locked_read(path) {
-        Ok((_handle, current)) => {
+        Ok((held, current)) => {
             let marked;
             let text = if expected.is_some() {
                 strip_bom(&current)
@@ -228,7 +282,7 @@ fn save(h: &History, path: &Path, content: &str, expected: Option<&str>) -> io::
                 } else {
                     data
                 };
-                replace_checked(path, data, &current)?
+                replace_checked(path, data, &current, held)?
             }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -281,12 +335,12 @@ pub(crate) fn apply(
         return create_atomic(path, data.ok_or(io::ErrorKind::InvalidInput)?);
     };
     if let Some(data) = data {
-        let (_handle, actual) = locked_read(path)?;
+        let (held, actual) = locked_read(path)?;
         if actual != old {
             return Err(changed());
         }
         snapshot()?;
-        if replace_checked(path, data, old)? != path {
+        if replace_checked(path, data, old, held)? != path {
             return Err(changed());
         }
     } else {
@@ -359,14 +413,43 @@ mod tests {
     }
 
     #[test]
+    fn long_paths_can_be_saved() {
+        let s = Site::new();
+        let p = s.h.root.join(format!("{}.md", "n".repeat(165)));
+        write(&s.h, &p, "one").unwrap();
+        assert_eq!(write_checked(&s.h, &p, "two", "one").unwrap(), p);
+        assert_eq!(fs::read_to_string(&p).unwrap(), "two");
+        assert_eq!(s.history(p.file_name().unwrap().to_str().unwrap()), ["one"]);
+    }
+
+    #[test]
+    fn saves_while_open_elsewhere() {
+        let s = Site::new();
+        s.local("a.md", "one");
+        let p = s.h.root.join("a.md");
+        let names = || fs::read_dir(&s.h.root).unwrap().count();
+        // How the C runtime opens a file: others may read and write, but not delete.
+        let held = OpenOptions::new().read(true).share_mode(3).open(&p).unwrap();
+        assert_eq!(write_checked(&s.h, &p, "second", "one").unwrap(), p);
+        assert_eq!(write_checked(&s.h, &p, "3", "second").unwrap(), p);
+        assert_eq!((fs::read_to_string(&p).unwrap().as_str(), names()), ("3", 1));
+        drop(held);
+        // Nobody may write: an error, and nothing is left behind.
+        let held = OpenOptions::new().read(true).share_mode(1).open(&p).unwrap();
+        assert!(write_checked(&s.h, &p, "4", "3").is_err());
+        assert_eq!((fs::read_to_string(&p).unwrap().as_str(), names()), ("3", 1));
+        drop(held);
+    }
+
+    #[test]
     fn rename_bypassing_writer_lock_restores_external_edit() {
         let s = Site::new();
         let p = s.h.root.join("a.md");
         s.local("a.md", "first");
-        let (_handle, old) = locked_read(&p).unwrap();
+        let (held, old) = locked_read(&p).unwrap();
         s.local("race", "external");
         fs::rename(p.with_file_name("race"), &p).unwrap();
-        let copy = replace_checked(&p, b"mine", &old).unwrap();
+        let copy = replace_checked(&p, b"mine", &old, held).unwrap();
         assert_ne!(p, copy);
         assert_eq!(fs::read(&p).unwrap(), b"external");
         assert_eq!(fs::read(copy).unwrap(), b"mine");

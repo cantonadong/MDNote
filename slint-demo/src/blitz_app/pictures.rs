@@ -178,6 +178,7 @@ impl State {
     pub fn insert_pictures(&mut self, sources: Vec<Source>) {
         let Some(root) = self.shell.root() else { return };
         let tab = self.shell.active;
+        self.shell.storing += 1;
         shell::aside(
             move || {
                 let store = |source| match source {
@@ -200,6 +201,7 @@ impl State {
                 sources.into_iter().map(store).collect::<Vec<std::io::Result<String>>>()
             },
             move |ui, state, stored| {
+                state.shell.storing -= 1;
                 for src in stored {
                     match src {
                         Ok(src) if state.shell.active == tab => {

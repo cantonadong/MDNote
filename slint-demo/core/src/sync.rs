@@ -64,6 +64,22 @@ fn load(path: &Path) -> io::Result<(Manifest, Vec<u8>)> {
     Ok((m, bytes))
 }
 
+/// Whose the sync record is: deletions are told from it, so it must not be used for another
+/// notes folder or account.
+fn owner(root: &Path, url: &str, username: &str) -> io::Result<String> {
+    let root = std::path::absolute(root)?.to_string_lossy().to_lowercase();
+    Ok(hash(format!("{root}\n{}\n{username}", url.trim().trim_end_matches('/')).as_bytes()))
+}
+
+/// The notes folder was moved as it is, so its sync record stays good.
+pub fn root_moved(manifest: &Path, old: &Path, new: &Path, url: &str, username: &str) -> io::Result<()> {
+    let path = manifest.with_extension("owner");
+    if fs::read_to_string(&path).is_ok_and(|s| owner(old, url, username).is_ok_and(|o| o == s)) {
+        notes::write_atomic(&path, owner(new, url, username)?.as_bytes())?;
+    }
+    Ok(())
+}
+
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
@@ -461,6 +477,7 @@ pub fn test_connection(remote: &Remote) -> Result<(), String> {
 
 struct Pass<'a> {
     dav: Dav<'a>,
+    username: &'a str,
     h: &'a History,
     protected: &'a dyn Fn(&Path) -> bool,
     manifest: Manifest,
@@ -788,7 +805,18 @@ impl Pass<'_> {
     fn sync_files(&mut self, path: &Path) -> Result<(), String> {
         let lang = self.dav.lang;
         let (manifest, previous) = load(path).map_err(err)?;
-        self.manifest = manifest;
+        let owner_path = path.with_extension("owner");
+        let owner = owner(&self.h.root, &self.dav.base, self.username).map_err(err)?;
+        let recorded = match fs::read_to_string(&owner_path) {
+            Ok(s) => Some(s),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(err(e)),
+        };
+        // Without a record both sides are merged and nothing is deleted.
+        let foreign = recorded.as_ref().is_some_and(|s| *s != owner);
+        if !foreign {
+            self.manifest = manifest;
+        }
         let known = !self.manifest.is_empty();
         if known && !self.h.root.try_exists().map_err(err)? {
             return Err(lang
@@ -796,7 +824,7 @@ impl Pass<'_> {
                 .into());
         }
         fs::create_dir_all(&self.h.root).map_err(err)?;
-        let local = walk_local(&self.h.root).map_err(|e| {
+        let mut local = walk_local(&self.h.root).map_err(|e| {
             format!(
                 "{}{e}",
                 lang.pick("读取本地文件列表失败：", "Failed to read local file list: ")
@@ -808,19 +836,46 @@ impl Pass<'_> {
                 lang.pick("读取云端文件列表失败：", "Failed to read cloud file list: ")
             )
         })?;
+        // Names that differ in case only are one file here. If each side has one of them, or none,
+        // it goes by the cloud's name; otherwise none of them is touched.
+        let mut names: BTreeMap<String, [Vec<String>; 3]> = BTreeMap::new();
+        for (i, rel) in local
+            .iter()
+            .map(|rel| (0, rel))
+            .chain(remote.keys().map(|rel| (1, rel)))
+            .chain(self.manifest.keys().map(|rel| (2, rel)))
+        {
+            names.entry(rel.to_uppercase()).or_default()[i].push(rel.clone());
+        }
+        let mut clash = Vec::new();
+        for [here, there, known] in names.into_values() {
+            if here.len() > 1 || there.len() > 1 {
+                clash.extend(here.into_iter().chain(there).chain(known));
+                continue;
+            }
+            let Some(name) = there.first().or(here.first()).or(known.first()).cloned() else { continue };
+            if here.iter().any(|rel| *rel != name) {
+                local.remove(&here[0]);
+                local.insert(name.clone());
+            }
+            if !known.is_empty() && !known.contains(&name) {
+                if let Some(entry) = self.manifest.remove(&known[0]) {
+                    self.manifest.insert(name.clone(), entry);
+                }
+            }
+            for rel in known.iter().filter(|rel| **rel != name) {
+                self.manifest.remove(rel);
+            }
+        }
+        clash.sort_unstable();
+        clash.dedup();
         let paths: BTreeSet<_> = local
             .iter()
             .chain(remote.keys())
             .chain(self.manifest.keys())
             .cloned()
             .collect();
-        let mut names: BTreeMap<String, usize> = BTreeMap::new();
-        for rel in &paths {
-            *names.entry(rel.to_uppercase()).or_default() += 1;
-        }
-        // Names that differ in case only are one file here; none of them is touched.
-        let (clash, mut paths): (Vec<_>, Vec<_>) =
-            paths.into_iter().partition(|rel| names[&rel.to_uppercase()] > 1);
+        let mut paths: Vec<_> = paths.into_iter().filter(|rel| !clash.contains(rel)).collect();
         for rel in unusable.iter().chain(&clash) {
             self.errors.push(format!(
                 "{}{rel}",
@@ -850,14 +905,22 @@ impl Pass<'_> {
         }
         self.dav.check()?;
         let data = serde_json::to_vec(&self.manifest).map_err(err)?;
-        if data != previous {
-            notes::write_atomic(path, &data).map_err(|e| {
-                format!(
-                    "{}{e}",
-                    lang.pick("保存同步记录失败：", "Failed to save sync record: ")
-                )
-            })?;
-        }
+        (|| {
+            // Nobody's until both are written.
+            if foreign {
+                notes::write_atomic(&owner_path, b"")?;
+            }
+            if data != previous {
+                notes::write_atomic(path, &data)?;
+            }
+            if recorded.as_ref() != Some(&owner) {
+                notes::write_atomic(&owner_path, owner.as_bytes())?;
+            }
+            Ok(())
+        })()
+        .map_err(|e: io::Error| {
+            format!("{}{e}", lang.pick("保存同步记录失败：", "Failed to save sync record: "))
+        })?;
         Ok(())
     }
 }
@@ -877,6 +940,7 @@ pub fn perform(
 ) -> SyncResult {
     let mut pass = Pass {
         dav: Dav::new(remote, cancel, 30),
+        username: &remote.username,
         h: history,
         protected,
         manifest: Manifest::new(),
@@ -1495,7 +1559,7 @@ pub(crate) mod tests {
         assert!(s.history("large.png") == [data]);
     }
 
-    /// Names Windows cannot hold, or cannot tell apart, must not stop the rest.
+    /// Names Windows cannot hold must not stop the rest; what differs in case only is one note.
     #[test]
     fn unusable_names_are_skipped() {
         let s = Site::new();
@@ -1504,9 +1568,11 @@ pub(crate) mod tests {
         s.local("a.md", "local");
         s.local("fine.md", "fine");
         let r = s.run();
-        assert_eq!(r.errors.len(), 3, "{r:?}");
+        assert_eq!(r.errors.len(), 1, "{r:?}");
         assert_eq!(s.cloud_text("fine.md"), "fine");
-        assert_eq!((s.cloud_text("A.md"), s.local_text("a.md")), ("cloud".into(), "local".into()));
+        assert_eq!((s.cloud_text("A.md"), s.local_text("a.md")), ("cloud".into(), "cloud".into()));
+        let copy = notes::conflict_path(Path::new("A.md"), b"local").unwrap();
+        assert_eq!(s.cloud_text(copy.to_str().unwrap()), "local");
     }
 
     #[test]
@@ -1693,5 +1759,91 @@ pub(crate) mod tests {
             }
         }
         panic!("checkpoint loop did not finish");
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn another_root_or_account_deletes_nothing() {
+        let mut s = Site::new();
+        s.local("a.md", "one");
+        s.seed("b.md", "two");
+        let first = s.h.root.clone();
+        s.h.root = first.with_file_name("other");
+        fs::create_dir(&s.h.root).unwrap();
+        s.sync();
+        assert_eq!(names(&s.dav), ["a.md", "b.md"]);
+        assert_eq!(names(&s.h.root), ["a.md", "b.md"]);
+        // Another, empty account.
+        fs::remove_dir_all(&s.dav).unwrap();
+        fs::create_dir(&s.dav).unwrap();
+        s.remote.url.push_str("///");
+        assert_eq!(owner(&s.h.root, &s.remote.url, "test").unwrap(), fs::read_to_string(s.manifest.with_extension("owner")).unwrap());
+        fs::write(s.manifest.with_extension("owner"), owner(&s.h.root, "http://elsewhere", "test").unwrap()).unwrap();
+        s.sync();
+        assert_eq!(names(&s.dav), ["a.md", "b.md"]);
+        // Moved as it is: what was deleted since then still is.
+        let to = first.with_file_name("moved");
+        fs::rename(&s.h.root, &to).unwrap();
+        root_moved(&s.manifest, &s.h.root, &to, &s.remote.url, "test").unwrap();
+        s.h.root = to;
+        fs::remove_file(s.h.root.join("a.md")).unwrap();
+        s.sync();
+        assert_eq!(names(&s.dav), ["b.md"]);
+    }
+
+    #[test]
+    fn root_moved_during_sync_loses_nothing() {
+        let mut s = Site::new();
+        s.seed("a.md", "one");
+        s.cloud("z.md", "new in cloud");
+        let to = s.h.root.with_file_name("migrated");
+        let done = std::cell::Cell::new(false);
+        perform(
+            &s.remote,
+            &s.h,
+            &s.manifest,
+            &|_| {
+                if !done.replace(true) {
+                    fs::rename(&s.h.root, &to).unwrap();
+                }
+                false
+            },
+            &AtomicBool::new(false),
+        );
+        s.h.root = to;
+        s.sync();
+        assert_eq!(names(&s.dav), ["a.md", "z.md"]);
+        assert_eq!(names(&s.h.root), ["a.md", "z.md"]);
+    }
+
+    #[test]
+    fn a_name_in_another_case_stays_one_note() {
+        let s = Site::new();
+        s.seed("Note.md", "one");
+        let to = s.h.root.join("note.md");
+        fs::rename(s.h.root.join("Note.md"), &to).unwrap();
+        assert_eq!(s.sync(), 0);
+        s.local("note.md", "edited here");
+        s.sync();
+        assert_eq!(s.cloud_text("Note.md"), "edited here");
+        s.cloud("Note.md", "edited there");
+        s.sync();
+        assert_eq!(s.local_text("note.md"), "edited there");
+        assert_eq!((names(&s.h.root).len(), names(&s.dav).len()), (1, 1));
+        // Deleted here, then there.
+        fs::remove_file(&to).unwrap();
+        s.sync();
+        assert!(names(&s.dav).is_empty());
+        s.seed("Two.md", "two");
+        fs::rename(s.h.root.join("Two.md"), s.h.root.join("two.md")).unwrap();
+        fs::remove_file(s.dav.join("Two.md")).unwrap();
+        s.sync();
+        assert!(names(&s.h.root).is_empty());
+        assert_eq!(s.sync(), 0);
     }
 }

@@ -111,8 +111,9 @@ struct SyncState {
     local: u64,
     synced: u64,
     started: u64,
-    requested: bool,
     pending: bool,
+    /// The notes folder is being changed; no sync may begin.
+    held: bool,
 }
 
 pub(super) struct Shell {
@@ -133,6 +134,8 @@ pub(super) struct Shell {
     sync: SyncState,
     /// Notes with unsaved changes, which a sync must not replace.
     unsaved: Arc<Mutex<HashSet<PathBuf>>>,
+    /// Pictures being stored that no note mentions yet; until then none is cleaned up.
+    pub storing: usize,
     /// Everything that touches notes goes through one thread, in order.
     jobs: mpsc::Sender<Job>,
     toast: String,
@@ -260,6 +263,7 @@ impl Shell {
             find: Find { open: false, query: String::new(), matches: Vec::new(), active: None },
             sync: SyncState::default(),
             unsaved: Arc::default(),
+            storing: 0,
             jobs,
             toast: String::new(),
             toast_timer: slint::Timer::default(),
@@ -687,10 +691,15 @@ impl State {
     }
 
     fn clean_images(&self) {
+        if self.shell.storing > 0 {
+            return;
+        }
+        // File times lag a little behind the clock.
+        let taken = std::time::SystemTime::now() - Duration::from_secs(1);
         let (config, contents) = (self.shell.config.clone(), self.contents());
         if let Some(root) = self.shell.root() {
             let _ = self.shell.jobs.send(Box::new(move || {
-                let _ = images::cleanup_unused_images(&config, &root, &contents);
+                let _ = images::cleanup_unused_images(&config, &root, &contents, taken);
             }));
         }
     }
@@ -1173,7 +1182,13 @@ impl State {
 
     fn choose_root(&mut self, migrate: bool) {
         let (config, lang) = (self.shell.config.clone(), self.shell.lang);
+        if self.shell.sync.running {
+            let message = lang.pick("正在同步，请在同步完成后再试。", "A sync is running. Try again when it is done.");
+            return self.shell.say(message);
+        }
+        self.shell.sync.held = true;
         let old = self.shell.root();
+        let (from, manifest) = (old.clone(), self.shell.data.join("syncstate.json"));
         self.wait();
         dialog(
             move || {
@@ -1183,29 +1198,49 @@ impl State {
                     return Err(std::io::Error::other(READ_ONLY_COPY));
                 }
                 let settings = if migrate {
-                    workspace::migrate_root_dir(&config, &dir, lang)
+                    workspace::migrate_root_dir(&config, &dir, lang).inspect(|s| {
+                        if let Some(from) = from {
+                            let to = Path::new(&s.root_dir).join("MDNote");
+                            let _ = sync::root_moved(&manifest, &from, &to, &s.sync_url, &s.sync_username);
+                        }
+                    })
                 } else {
                     workspace::select_root_dir(&config, &dir, lang)
                 };
                 settings.map(Some)
             },
-            move |_, app, result: std::io::Result<Option<Settings>>| match result {
-                Ok(Some(settings)) => {
-                    app.shell.settings = settings;
-                    if let Some((old, new)) = old.zip(app.shell.root()).filter(|(old, new)| migrate && old != new) {
-                        for tab in &mut app.shell.tabs {
-                            if let Some(path) = tab.path.as_deref().and_then(|p| moved(p, &old, &new)) {
-                                tab.path = Some(path);
+            move |_, app, result: std::io::Result<Option<Settings>>| {
+                app.shell.sync.held = false;
+                match result {
+                    Ok(Some(settings)) => {
+                        app.shell.settings = settings;
+                        if let Some((old, new)) = old.zip(app.shell.root()).filter(|(old, new)| migrate && old != new) {
+                            for tab in &mut app.shell.tabs {
+                                if let Some(path) = tab.path.as_deref().and_then(|p| moved(p, &old, &new)) {
+                                    tab.path = Some(path);
+                                }
+                            }
+                            // What was to be saved to the old folder in the meantime.
+                            for id in app.shell.tabs.iter().filter(|t| t.path.is_some()).map(|t| t.id).collect::<Vec<_>>() {
+                                if app.dirty(id) {
+                                    app.save(id);
+                                }
+                            }
+                            if old.exists() {
+                                let message = lang.pick("已迁移，但旧目录未能完全删除：", "Moved, but the old folder could not be removed completely: ");
+                                app.shell.say(format!("{message}{}", old.display()));
                             }
                         }
+                        app.shell.tree = Tree::default();
+                        app.new_view();
+                        app.shell.refresh_tree();
+                        app.shell.remember_tabs();
                     }
-                    app.shell.tree = Tree::default();
-                    app.new_view();
-                    app.shell.refresh_tree();
-                    app.shell.remember_tabs();
+                    Ok(None) => {}
+                    Err(error) => app.shell.fail("toast.migrateFailed", error),
                 }
-                Ok(None) => {}
-                Err(error) => app.shell.fail("toast.migrateFailed", error),
+                app.plan_sync(false);
+                app.pending_sync();
             },
         );
     }
@@ -1491,7 +1526,7 @@ impl State {
                 self.save_sync(ui, verified, true);
             }
             "toggle-sync" => self.command(ui, "save-sync"),
-            "sync" => self.sync_now(true),
+            "sync" => self.sync_now(),
             "foreground" => self.toggle_foreground(ui),
             "update" => self.apply_update(ui),
             "update-later" => ui.set_update_ready(false),
@@ -1742,10 +1777,10 @@ impl State {
     }
 
     fn pending_sync(&mut self) {
-        if self.shell.sync.pending && !self.shell.sync.running {
+        if self.shell.sync.pending && !self.shell.sync.running && !self.shell.sync.held {
             self.shell.sync.pending = false;
             if self.shell.settings.sync_enabled && self.shell.configured() {
-                self.sync_now(false);
+                self.sync_now();
             }
         }
     }
@@ -1761,17 +1796,16 @@ impl State {
             .map_or(interval, |t| (chrono::Utc::now() - t.to_utc()).num_seconds());
         let wait = (interval - since).clamp(if start { 10 } else { 1 }, interval) as u64;
         self.shell.sync_timer.start(slint::TimerMode::SingleShot, Duration::from_secs(wait), || {
-            with_app(|_, app| app.sync_now(false));
+            with_app(|_, app| app.sync_now());
         });
     }
 
-    pub fn sync_now(&mut self, asked: bool) {
+    pub fn sync_now(&mut self) {
         let shell = &mut self.shell;
-        if shell.sync.running || !shell.configured() || shell.root().is_none() {
+        if shell.sync.running || shell.sync.held || !shell.configured() || shell.root().is_none() {
             return;
         }
         shell.sync.running = true;
-        shell.sync.requested = asked;
         shell.sync.started = shell.sync.local;
         let (config, manifest) = (shell.config.clone(), shell.data.join("syncstate.json"));
         let (history, unsaved) = (shell.history(), shell.unsaved.clone());
