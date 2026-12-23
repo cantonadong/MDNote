@@ -367,7 +367,11 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         } = *node.final_layout();
         let box_position = Vec2::new(location.x as f64, location.y as f64) * self.scale;
         let box_size = Size::new(size.width as f64, size.height as f64);
-        let border_box = Rect::from_origin_size(box_position.to_point(), box_size);
+        // MDNote patch: relative to the element, in device pixels, like `scrollable_overflow` and
+        // `transform`. Upstream added the position a second time, so nothing above the viewport
+        // was ever culled. The margin is for glyphs and shadows reaching out of their box.
+        let border_box = Rect::from_origin_size(Point::ZERO, box_size * self.scale)
+            .inflate(0.0, 32.0 * self.scale);
         let scaled_pb = (padding + border).map(f64::from);
         let content_position = kurbo::Point {
             x: scaled_pb.left,

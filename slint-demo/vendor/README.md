@@ -14,7 +14,8 @@ Each change is marked `MDNote patch` in the source.
   in-document bar being used) and hit testing (`document_scrollbar_at`, `document_scrollbar`)
   that share the paint geometry. `src/render/border.rs`: collapsed table borders snapped to device pixels from the
   table's unrounded position. `src/render.rs`: inline text drawn at its unrounded (subpixel)
-  position.
+  position. `src/render.rs`: elements above the viewport are culled
+  (upstream counted their position twice and painted all of them).
 - `blitz-dom` 0.3.0-beta.4 — `src/layout/construct.rs`, `src/layout/inline.rs`,
   `src/node/node.rs`: non-atomic inline elements reserve their inline-start/end
   margin + border + padding with zero-height Parley inline boxes (id = node id | bit 63), which
