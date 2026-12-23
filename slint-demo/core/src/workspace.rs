@@ -650,7 +650,8 @@ mod tests {
         assert_eq!(fs::read_to_string(&file)?, "{");
         let id = links::ensure_link_id(&root, &p)?;
         assert_eq!(links::resolve_link_id(&root, &id)?, p);
-        assert_eq!(fs::read_to_string(root.join(".mdnote-links.json.bak"))?, "{");
+        let kept = fs::read_dir(&root)?.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "bak")).unwrap();
+        assert_eq!(fs::read_to_string(kept)?, "{");
         assert!(markdown(&root.join(".md")) && !markdown(&root.join("md")));
         fs::remove_dir_all(root)
     }

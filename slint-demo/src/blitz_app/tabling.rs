@@ -712,7 +712,9 @@ impl State {
         let block = self.document.find(self.document.selection.focus.block);
         if whole || (self.document.selection.collapsed() && block.is_some_and(|b| b.kind.container())) {
             let revision = self.document.delete_backward(self.document.selection);
-            self.over.cleared = self.edit(revision, false);
+            let before = self.document.state();
+            self.edit(revision, false);
+            self.over.cleared = self.document.state() != before;
             self.over.all = None;
         } else if let Some((table, _)) = self.cells() {
             let head = self.over.table.cells.map(|c| c.head);

@@ -733,8 +733,7 @@ impl Pass<'_> {
                     self.agree(rel, a, info);
                     return Ok(false);
                 }
-                // What an upload that broke off left behind is the beginning of the local file.
-                if Some(hash(b).as_str()) == base || (Some(hash(a).as_str()) != base && a.starts_with(b)) {
+                if Some(hash(b).as_str()) == base {
                     self.cloud(rel, Some(b), Some(a))?;
                 } else {
                     if Some(hash(a).as_str()) != base {
@@ -1472,10 +1471,6 @@ pub(crate) mod tests {
                 assert_eq!(s.cloud_text("a.md"), "racing cloud");
             }
             s.recover("a.md", &["original", "new local"]);
-            if f == Fault::HalfPut {
-                assert_eq!((s.local_text("a.md"), s.cloud_text("a.md")), ("new local".into(), "new local".into()));
-                assert_eq!(names(&s.h.root), ["a.md"]);
-            }
             if f == Fault::Race {
                 assert_eq!(s.local_text("a.md"), "racing cloud");
             }
@@ -1616,6 +1611,18 @@ pub(crate) mod tests {
         );
         assert!(r.success);
         assert_eq!(s.sync(), 0);
+    }
+
+    #[test]
+    fn a_shorter_cloud_version_is_no_broken_upload() {
+        let s = Site::new();
+        s.seed("a.md", "ABC");
+        s.local("a.md", "ABCD");
+        s.cloud("a.md", "AB");
+        s.sync();
+        assert_eq!((s.local_text("a.md"), s.cloud_text("a.md")), ("AB".into(), "AB".into()));
+        let kept = names(&s.h.root).into_iter().find(|n| n != "a.md").unwrap();
+        assert_eq!(s.local_text(&kept), "ABCD");
     }
 
     #[test]

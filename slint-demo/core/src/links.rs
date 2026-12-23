@@ -20,7 +20,9 @@ pub(crate) fn load(root: &Path) -> io::Result<Registry> {
 pub(crate) fn save(root: &Path, m: &Registry) -> io::Result<()> {
     let path = root.join(FILE);
     if path.try_exists()? && read_json::<Registry>(&path).is_err() {
-        std::fs::copy(&path, root.join(format!("{FILE}.bak")))?;
+        // Never over anything, be it a link or an earlier one.
+        let aside = root.join(format!("{FILE}.{}.bak", random_hex::<8>()?));
+        io::copy(&mut std::fs::File::open(&path)?, &mut std::fs::File::create_new(aside)?)?;
     }
     atomic_write(&path, &serde_json::to_vec_pretty(m)?)
 }
