@@ -1,5 +1,7 @@
 # MDNote Rust + Slint Implementation Plan
 
+> **2026-12-23：执行顺序已由 [2026-12-23-native-rewrite-master.md](2026-12-23-native-rewrite-master.md) 取代。** 本文的功能清单、Ledger 和旧版对照方法仍然有效。
+
 > **For agentic workers:** Use superpowers:executing-plans to implement this plan task-by-task. 用户已要求开始，直接在本会话执行，不再请求计划批准。用户要求不运行测试，以下使用编译、代码审阅和启动核对；不把这些等同于测试通过。
 
 **Goal:** 用纯 Rust + Slint 还原 MDNote 的全部可视化编辑与视觉，兼容原有文件和功能。

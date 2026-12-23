@@ -1,5 +1,5 @@
 param(
-    [string]$LlvmBin = 'C:\Users\Me\AppData\Local\HookshotBuilder\versions\v2.0.7\HookshotBuilder\tools\llvm-mingw\bin'
+    [string]$LlvmBin = 'D:\Program\llvm-mingw\bin'
 )
 $ErrorActionPreference = 'Stop'
 Push-Location $PSScriptRoot
