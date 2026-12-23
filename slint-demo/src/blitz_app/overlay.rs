@@ -77,7 +77,7 @@ enum Press {
     /// The margin beside the text: where, and the block there.
     Margin { at: (f32, f32), block: BlockId, started: bool },
     /// The handle, or a picture: the rows it drags. Without that, the handle opens its menu.
-    Handle { at: (f32, f32), rows: (BlockId, BlockId), started: bool, menu: bool },
+    Handle { row: BlockId, at: (f32, f32), rows: (BlockId, BlockId), started: bool, menu: bool },
 }
 
 /// How far a selection made with the mouse goes at a time.
@@ -424,7 +424,7 @@ impl State {
                         (row, row)
                     }
                 };
-                self.over.press = Some(Press::Handle { at: (x, y), rows, started: false, menu: true });
+                self.over.press = Some(Press::Handle { row, at: (x, y), rows, started: false, menu: true });
             }
             2 => {
                 let Some(Press::Handle { at, rows, started, .. }) = &mut self.over.press else { return };
@@ -439,7 +439,7 @@ impl State {
                 self.moved = true;
             }
             _ => {
-                let Some(Press::Handle { rows, started, menu, .. }) = self.over.press.take() else { return };
+                let Some(Press::Handle { row, rows, started, menu, .. }) = self.over.press.take() else { return };
                 let drop = self.over.drop.take();
                 self.repaint = true;
                 if started {
@@ -449,7 +449,6 @@ impl State {
                         self.drop_rows(rows, target, after);
                     }
                 } else if step == 3 && menu {
-                    let row = self.handle_row(true).map_or(rows.0, |r| r.0);
                     self.open_block_menu(ui, "block-actions", row);
                 }
             }
@@ -459,7 +458,7 @@ impl State {
     /// A press on a picture, which may begin to drag it.
     pub fn hold_row(&mut self, row: BlockId, x: f32, y: f32) {
         self.over.chosen = None;
-        self.over.press = Some(Press::Handle { at: (x, y), rows: (row, row), started: false, menu: false });
+        self.over.press = Some(Press::Handle { row, at: (x, y), rows: (row, row), started: false, menu: false });
     }
 
     /// A picture is held; the pointer moved or let go. Returns whether that is so.
@@ -539,8 +538,10 @@ impl State {
 
     /// A menu was closed.
     pub fn menus_closed(&mut self) {
-        self.over.menu = None;
-        self.over.hover = None;
+        // A press beside the menu may be on the handle, which stays with its row until the pointer
+        // moves. (An entry of the menu has taken `menu` before.)
+        let row = self.over.menu.take();
+        self.over.hover = self.over.hover.filter(|h| Some(h.0) == row);
         self.over.colors = None;
         self.over.menu_picture = None;
         self.table_menu_closed();
