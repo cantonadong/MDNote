@@ -8,8 +8,9 @@ component HandleButton inherits Rectangle {
     in property <length> icon-size;
     in property <bool> held;
     in property <bool> lit;
+    in property <float> scale;
 
-    border-radius: 5px;
+    border-radius: 5px * root.scale;
     background: root.lit || root.held ? Theme.hover-bg-strong : transparent;
     Icon {
         x: (parent.width - self.width) / 2;
@@ -23,6 +24,7 @@ component HandleButton inherits Rectangle {
 // The "+" and the grip beside a row (.handle-group in Editor.svelte). It grows and shrinks with
 // the page, whose margin it stands in.
 export component BlockHandle inherits Rectangle {
+    // As large as on the screen, like where it stands.
     in property <length> row-height: 24px;
     in property <float> scale: 1;
     // Its menu is open.
@@ -36,15 +38,17 @@ export component BlockHandle inherits Rectangle {
     property <length> button: (root.large ? 30px : 28px) * root.scale;
 
     width: root.button * 2 + 1px;
-    height: root.row-height * root.scale;
+    height: root.row-height;
 
     add := HandleButton {
         x: 0px;
         y: (parent.height - self.height) / 2;
         width: root.button;
         height: root.button;
+        scale: root.scale;
         icon-name: "plus";
-        icon-size: (root.large ? 21px : 19px) * root.scale;
+        // A button has 6px of padding at its sides, which shrinks the icon.
+        icon-size: (root.large ? 18px : 16px) * root.scale;
         lit: add-area.has-hover || root.adding;
         add-area := HintArea {
             hint: Texts.get("block.add", Texts.language);
@@ -57,8 +61,9 @@ export component BlockHandle inherits Rectangle {
         y: (parent.height - self.height) / 2;
         width: root.button;
         height: root.button;
+        scale: root.scale;
         icon-name: "grip";
-        icon-size: (root.large ? 20px : 18px) * root.scale;
+        icon-size: (root.large ? 18px : 16px) * root.scale;
         lit: grip-area.has-hover;
         held: grip-area.pressed || root.acting;
         grip-area := HintArea {

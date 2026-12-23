@@ -154,6 +154,15 @@ fn refresh(ui: &BlitzWindow, state: &mut State) {
     ui.window().request_redraw();
 }
 
+/// A press beside an open menu closes that and does what it does without one, as in the old app.
+fn dismiss(ui: &BlitzWindow) {
+    let open = if ui.get_popup_outside() { ui.get_popup() } else { Default::default() };
+    if !open.is_empty() {
+        ui.set_popup(Default::default());
+    }
+    ui.set_dismissed(open);
+}
+
 /// Only the caret moved; the page stays as painted.
 fn refresh_caret(ui: &BlitzWindow, state: &mut State) {
     state.moved = true;
@@ -844,6 +853,9 @@ fn flush(ui: &BlitzWindow, state: &mut State) {
         ui.set_content_height(state.view.content_height());
         ui.set_scroll_y(state.view.scroll_y());
         debug_output(ui, state);
+        if state.view.moving() {
+            slint::Timer::single_shot(std::time::Duration::from_millis(15), || with_app(|ui, state| refresh(ui, state)));
+        }
     }
     if let Some(timing) = &mut state.timing {
         timing.layout = laid_out.as_secs_f64() * 1000.;
@@ -970,6 +982,7 @@ fn run_script(
                 let button = if command == "right" { Right } else { Left };
                 let window = ui.window();
                 let _ = window.dispatch_event_with_result(Event::PointerMoved { position });
+                dismiss(&ui);
                 for _ in 0..if command == "double" { 2 } else { 1 } {
                     let _ = window.dispatch_event_with_result(Event::PointerPressed { position, button });
                     let _ = window.dispatch_event_with_result(Event::PointerReleased { position, button });
@@ -979,6 +992,9 @@ fn run_script(
             "press" | "release" => {
                 use slint::platform::{PointerEventButton::Left as button, WindowEvent as Event};
                 let position = slint::LogicalPosition::new(num(1), num(2));
+                if command == "press" {
+                    dismiss(&ui);
+                }
                 let event = if command == "press" { Event::PointerPressed { position, button } } else { Event::PointerReleased { position, button } };
                 let _ = ui.window().dispatch_event_with_result(event);
             }
@@ -1510,6 +1526,11 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
             WindowEvent::CursorMoved { position, .. } => {
                 let position = position.to_logical(window.scale_factor() as f64);
                 mouse = slint::LogicalPosition::new(position.x, position.y);
+            }
+            WindowEvent::MouseInput { state: winit::event::ElementState::Pressed, .. } => {
+                if let Some(ui) = weak.upgrade() {
+                    dismiss(&ui);
+                }
             }
             // Slint scrolls less than two thirds as far as Chromium does.
             WindowEvent::MouseWheel { delta: winit::event::MouseScrollDelta::LineDelta(x, y), .. } => {

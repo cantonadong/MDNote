@@ -4,6 +4,8 @@ import { MenuSurface, MenuItem, MenuSwitchRow } from "overlay-controls.slint";
 
 // Image context menu (.image-menu). Centered horizontally at anchor-x.
 export component ImageMenu {
+    // How large it is shown: the zoom of the page it belongs to.
+    in property <float> k: 1;
     in property <length> anchor-x: 0px;
     in property <length> anchor-y: 0px;
     in property <length> menu-width: 180px;
@@ -22,14 +24,16 @@ export component ImageMenu {
     height: layout.preferred-height;
 
     MenuSurface {
+        k: root.k;
         width: parent.width;
         height: parent.height;
 
         layout := VerticalLayout {
-            padding: 4px + Theme.line;
-            spacing: 2px;
+            padding: 4px * root.k + Theme.line-of(root.k);
+            spacing: 2px * root.k;
 
             MenuItem {
+                k: root.k;
                 symbol: "⧉";
                 label: Texts.get("block.copy", Texts.language);
                 pad-x: 8px;
@@ -37,30 +41,35 @@ export component ImageMenu {
             }
 
             MenuSwitchRow {
+                k: root.k;
                 label: Texts.get("image.center", Texts.language);
                 checked: root.centered;
                 toggled => { root.toggle-centered(); }
             }
 
             MenuItem {
+                k: root.k;
                 label: Texts.get("image.resetSize", Texts.language);
                 pad-x: 8px;
                 clicked => { root.reset-size-clicked(); }
             }
 
             MenuItem {
+                k: root.k;
                 label: Texts.get("image.saveAs", Texts.language);
                 pad-x: 8px;
                 clicked => { root.save-as-clicked(); }
             }
 
             MenuItem {
+                k: root.k;
                 label: Texts.get("tabs.revealInExplorer", Texts.language);
                 pad-x: 8px;
                 clicked => { root.reveal-clicked(); }
             }
 
             MenuItem {
+                k: root.k;
                 label: Texts.get("image.delete", Texts.language);
                 pad-x: 8px;
                 danger: true;

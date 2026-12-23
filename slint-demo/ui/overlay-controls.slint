@@ -4,6 +4,8 @@ import { Icon } from "icon.slint";
 import { HintArea } from "tip.slint";
 
 export component MenuSurface inherits Rectangle {
+    // How large it is shown: the zoom of the page it belongs to.
+    in property <float> k: 1;
     in property <length> min-menu-width: 160px;
     in property <length> pad: 4px;
     in property <length> radius: 8px;
@@ -12,12 +14,12 @@ export component MenuSurface inherits Rectangle {
     in property <color> shadow-color: rgba(0, 0, 0, 0.15);
 
     background: Theme.content-bg;
-    border-width: Theme.line;
+    border-width: Theme.line-of(root.k);
     border-color: Theme.border;
-    border-radius: root.radius;
+    border-radius: root.radius * root.k;
     Shadow {
-        blur: root.shadow-blur;
-        down: root.shadow-y;
+        blur: root.shadow-blur * root.k;
+        down: root.shadow-y * root.k;
         strength: root.shadow-color.alpha / 255;
         paper: parent.background;
         radius: parent.border-radius;
@@ -31,37 +33,43 @@ export component MenuSurface inherits Rectangle {
 }
 
 export component MenuSeparator inherits Rectangle {
-    height: 9px;
+    // How large it is shown: the zoom of the page it belongs to.
+    in property <float> k: 1;
+    height: 9px * root.k;
     background: transparent;
     Rectangle {
-        x: 2px;
-        y: 4px;
-        width: max(0px, parent.width - 4px);
-        height: 1px;
+        x: 2px * root.k;
+        y: 4px * root.k;
+        width: max(0px, parent.width - 4px * root.k);
+        height: 1px * root.k;
         background: Theme.border;
     }
 }
 
 export component ToggleSwitch inherits Rectangle {
+    // How large it is shown: the zoom of the page it belongs to.
+    in property <float> k: 1;
     in property <bool> on: false;
-    width: 32px;
-    height: 18px;
-    border-radius: 9px;
+    width: 32px * root.k;
+    height: 18px * root.k;
+    border-radius: 9px * root.k;
     background: root.on ? Theme.accent : Theme.border;
     animate background { duration: 150ms; easing: ease-in-out; }
 
     Rectangle {
-        x: root.on ? 16px : 2px;
-        y: 2px;
-        width: 14px;
-        height: 14px;
-        border-radius: 7px;
+        x: root.on ? 16px * root.k : 2px * root.k;
+        y: 2px * root.k;
+        width: 14px * root.k;
+        height: 14px * root.k;
+        border-radius: 7px * root.k;
         background: #ffffff;
         animate x { duration: 150ms; easing: ease-in-out; }
     }
 }
 
 export component MenuItem inherits Rectangle {
+    // How large it is shown: the zoom of the page it belongs to.
+    in property <float> k: 1;
     in property <string> label;
     in property <string> icon-name: "";
     in property <string> symbol: "";
@@ -83,8 +91,8 @@ export component MenuItem inherits Rectangle {
 
     out property <bool> is-hovered: ta.has-hover;
 
-    border-radius: root.compact ? 4px : 5px;
-    height: Theme.text-height(root.font-size) + 2 * root.pad-y;
+    border-radius: root.compact ? 4px * root.k : 5px * root.k;
+    height: Theme.text-height(root.font-size * root.k) + 2 * (root.pad-y * root.k);
     opacity: root.enabled ? 1.0 : 0.4;
     background: !root.enabled
         ? transparent
@@ -96,34 +104,36 @@ export component MenuItem inherits Rectangle {
     property <color> icon-color: (root.danger && root.danger-icon-on-hover && ta.has-hover) ? #e03e3e : Theme.text-secondary;
 
     layout := HorizontalLayout {
-        padding-left: root.pad-x;
-        padding-right: root.pad-x;
-        padding-top: root.pad-y;
-        padding-bottom: root.pad-y;
-        spacing: root.item-gap;
+        padding-left: root.pad-x * root.k;
+        padding-right: root.pad-x * root.k;
+        padding-top: root.pad-y * root.k;
+        padding-bottom: root.pad-y * root.k;
+        spacing: root.item-gap * root.k;
 
         if root.symbol != "": Rectangle {
-            width: 14px;
+            width: 14px * root.k;
             Text {
-                y: (parent.height - self.height) / 2;
-                width: 14px;
-                height: 16px;
+                y: (parent.height - self.height) / 2 - 2px * root.k;
+                // Wider than its room, so that nothing of it is cut off.
+                x: -4px * root.k;
+                width: 22px * root.k;
+                height: 16px * root.k;
                 text: root.symbol;
                 // Segoe UI lacks them, and nothing falls back to this one.
                 font-family: "Segoe UI Symbol";
                 color: root.icon-color;
-                font-size: 16px;
+                font-size: 17px * root.k;
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }
         }
 
         if root.symbol == "" && root.icon-name != "": Rectangle {
-            width: root.icon-size;
+            width: root.icon-size * root.k;
             Icon {
                 y: (parent.height - self.height) / 2;
                 name: root.icon-name;
-                size: root.icon-size;
+                size: root.icon-size * root.k;
                 color: root.icon-color;
             }
         }
@@ -132,7 +142,7 @@ export component MenuItem inherits Rectangle {
             horizontal-stretch: 1;
             text: root.label;
             color: root.text-color;
-            font-size: root.font-size;
+            font-size: root.font-size * root.k;
             vertical-alignment: center;
             overflow: elide;
         }
@@ -140,7 +150,7 @@ export component MenuItem inherits Rectangle {
         if root.has-submenu: Text {
             text: "›";
             color: Theme.text-secondary;
-            font-size: 17px;
+            font-size: 17px * root.k;
             vertical-alignment: center;
         }
     }
@@ -156,6 +166,8 @@ export component MenuItem inherits Rectangle {
 }
 
 export component MenuSwitchRow inherits Rectangle {
+    // How large it is shown: the zoom of the page it belongs to.
+    in property <float> k: 1;
     in property <string> label;
     in property <bool> checked: false;
     in property <length> pad-x: 8px;
@@ -163,22 +175,22 @@ export component MenuSwitchRow inherits Rectangle {
 
     callback toggled();
 
-    height: 30px;
-    border-radius: 5px;
+    height: 30px * root.k;
+    border-radius: 5px * root.k;
     background: ta.has-hover ? Theme.hover-bg : transparent;
 
     layout := HorizontalLayout {
-        padding-left: root.pad-x;
-        padding-right: root.pad-x;
-        padding-top: root.pad-y;
-        padding-bottom: root.pad-y;
-        spacing: 12px;
+        padding-left: root.pad-x * root.k;
+        padding-right: root.pad-x * root.k;
+        padding-top: root.pad-y * root.k;
+        padding-bottom: root.pad-y * root.k;
+        spacing: 12px * root.k;
 
         Text {
             horizontal-stretch: 1;
             text: root.label;
             color: Theme.text-primary;
-            font-size: 13px;
+            font-size: 13px * root.k;
             vertical-alignment: center;
             overflow: elide;
         }
@@ -186,6 +198,7 @@ export component MenuSwitchRow inherits Rectangle {
         VerticalLayout {
             alignment: center;
             ToggleSwitch {
+                k: root.k;
                 on: root.checked;
             }
         }

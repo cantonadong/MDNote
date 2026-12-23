@@ -18,6 +18,10 @@ export global Theme {
     in-out property <float> scale: 1;
     // A line of 1px as Chromium draws it: whole device pixels, rounded down.
     out property <length> line: max(1, floor(root.scale)) / root.scale * 1px;
+    // The same in what is shown `k` times as large.
+    public pure function line-of(k: float) -> length {
+        return max(1, floor(root.scale * k + 0.001)) / root.scale * 1px;
+    }
     // The height of a line of Segoe UI, whose ascent and descent Chromium rounds.
     public pure function text-height(size: length) -> length {
         return (round(size / 1px * 1.0791 * root.scale) + round(size / 1px * 0.251 * root.scale)) / root.scale * 1px;

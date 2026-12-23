@@ -162,7 +162,6 @@ pub(super) struct Shell {
     shown_tabs: Rc<VecModel<TabItem>>,
     shown_rows: Rc<VecModel<TreeRow>>,
     shown_outline: Rc<VecModel<OutlineItem>>,
-    pub shown_marks: Rc<VecModel<crate::Spot>>,
     pub shown_bits: Rc<VecModel<crate::TableBit>>,
     shown: Option<(u64, bool, bool, bool, usize)>,
     emoji_target: Option<PathBuf>,
@@ -299,7 +298,6 @@ impl Shell {
             shown_tabs: Rc::default(),
             shown_rows: Rc::default(),
             shown_outline: Rc::default(),
-            shown_marks: Rc::default(),
             shown_bits: Rc::default(),
             shown: None,
             emoji_target: None,
@@ -2327,7 +2325,6 @@ pub(super) fn connect(ui: &BlitzWindow, state: &Rc<RefCell<State>>) {
         ui.set_tabs(shell.shown_tabs.clone().into());
         ui.set_rows(shell.shown_rows.clone().into());
         ui.set_outline_items(shell.shown_outline.clone().into());
-        ui.set_marks(shell.shown_marks.clone().into());
         ui.set_table_bits(shell.shown_bits.clone().into());
     }
     ui.on_handle_event(|step, x, y| {

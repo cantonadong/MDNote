@@ -1,3 +1,4 @@
+import { FieldMenu } from "field-menu.slint";
 import { Picture } from "picture.slint";
 import { Shadow, ChosenRow } from "shadow.slint";
 import { Theme } from "theme.slint";
@@ -143,10 +144,11 @@ component RowIconBox inherits Rectangle {
         vertical-alignment: center;
     }
     if (root.is-dir || (!root.has-emoji-image && root.emoji == "")) && root.has-image: Picture {
-        x: 1.5px;
-        y: 1.5px;
-        width: 15px;
-        height: 15px;
+        // On whole pixels, or its last row and column get lost.
+        x: round(1.5px / 1phx) * 1phx;
+        y: self.x;
+        width: floor(15px / 1phx) * 1phx;
+        height: self.width;
         original: root.icon-image;
     }
     if (root.is-dir || (!root.has-emoji-image && root.emoji == "")) && !root.has-image: Icon {
@@ -662,83 +664,99 @@ export component Sidebar inherits Rectangle {
                             border-radius: 3px;
                             clip: true;
 
-                            if row.is-renaming: TextInput {
-                                property <bool> was-focused: false;
+                            if row.is-renaming: FieldMenu {
                                 x: 4px + Theme.line;
                                 width: parent.width - 8px - 2 * Theme.line;
-                                selection-background-color: Theme.selected-bg;
-                                selection-foreground-color: #ffffff;
                                 height: parent.height;
-                                text <=> root.rename-text;
-                                font-size: 13.5px;
-                                color: Theme.text-primary;
-                                single-line: true;
-                                vertical-alignment: center;
-                                init => {
-                                    // It has the focus before a change of that would be noticed.
-                                    self.focus();
-                                    self.select-all();
-                                    self.was-focused = true;
-                                    tree.reveal(32px + row.top * 1px, row.height * 1px);
-                                }
-                                changed has-focus => {
-                                    if self.has-focus {
+                                cut => { renamer.cut(); renamer.focus(); }
+                                copy => { renamer.copy(); renamer.focus(); }
+                                paste => { renamer.paste(); renamer.focus(); }
+                                select-all => { renamer.select-all(); renamer.focus(); }
+                                renamer := TextInput {
+                                    property <bool> was-focused: false;
+                                    width: 100%;
+                                    selection-background-color: Theme.selected-bg;
+                                    selection-foreground-color: #ffffff;
+                                    height: 100%;
+                                    text <=> root.rename-text;
+                                    font-size: 13.5px;
+                                    color: Theme.text-primary;
+                                    single-line: true;
+                                    vertical-alignment: center;
+                                    init => {
+                                        // It has the focus before a change of that would be noticed.
+                                        self.focus();
+                                        self.select-all();
                                         self.was-focused = true;
-                                    } else if self.was-focused {
+                                        tree.reveal(32px + row.top * 1px, row.height * 1px);
+                                    }
+                                    changed has-focus => {
+                                        if self.has-focus {
+                                            self.was-focused = true;
+                                        } else if self.was-focused {
+                                            self.was-focused = false;
+                                            root.commit-rename(row.path, self.text);
+                                        }
+                                    }
+                                    accepted => {
                                         self.was-focused = false;
                                         root.commit-rename(row.path, self.text);
                                     }
-                                }
-                                accepted => {
-                                    self.was-focused = false;
-                                    root.commit-rename(row.path, self.text);
-                                }
-                                key-pressed(event) => {
-                                    if event.text == Key.Escape {
-                                        self.was-focused = false;
-                                        root.cancel-rename();
-                                        return accept;
+                                    key-pressed(event) => {
+                                        if event.text == Key.Escape {
+                                            self.was-focused = false;
+                                            root.cancel-rename();
+                                            return accept;
+                                        }
+                                        return reject;
                                     }
-                                    return reject;
                                 }
                             }
 
-                            if row.is-new-entry: TextInput {
-                                property <bool> was-focused: false;
+                            if row.is-new-entry: FieldMenu {
                                 x: 4px + Theme.line;
                                 width: parent.width - 8px - 2 * Theme.line;
-                                selection-background-color: Theme.selected-bg;
-                                selection-foreground-color: #ffffff;
                                 height: parent.height;
-                                text <=> root.new-entry-text;
-                                font-size: 13.5px;
-                                color: Theme.text-primary;
-                                single-line: true;
-                                vertical-alignment: center;
-                                init => {
-                                    self.focus();
-                                    self.was-focused = true;
-                                    tree.reveal(32px + row.top * 1px, row.height * 1px);
-                                }
-                                changed has-focus => {
-                                    if self.has-focus {
+                                cut => { namer.cut(); namer.focus(); }
+                                copy => { namer.copy(); namer.focus(); }
+                                paste => { namer.paste(); namer.focus(); }
+                                select-all => { namer.select-all(); namer.focus(); }
+                                namer := TextInput {
+                                    property <bool> was-focused: false;
+                                    width: 100%;
+                                    selection-background-color: Theme.selected-bg;
+                                    selection-foreground-color: #ffffff;
+                                    height: 100%;
+                                    text <=> root.new-entry-text;
+                                    font-size: 13.5px;
+                                    color: Theme.text-primary;
+                                    single-line: true;
+                                    vertical-alignment: center;
+                                    init => {
+                                        self.focus();
                                         self.was-focused = true;
-                                    } else if self.was-focused {
+                                        tree.reveal(32px + row.top * 1px, row.height * 1px);
+                                    }
+                                    changed has-focus => {
+                                        if self.has-focus {
+                                            self.was-focused = true;
+                                        } else if self.was-focused {
+                                            self.was-focused = false;
+                                            root.commit-new-entry(self.text);
+                                        }
+                                    }
+                                    accepted => {
                                         self.was-focused = false;
                                         root.commit-new-entry(self.text);
                                     }
-                                }
-                                accepted => {
-                                    self.was-focused = false;
-                                    root.commit-new-entry(self.text);
-                                }
-                                key-pressed(event) => {
-                                    if event.text == Key.Escape {
-                                        self.was-focused = false;
-                                        root.cancel-new-entry();
-                                        return accept;
+                                    key-pressed(event) => {
+                                        if event.text == Key.Escape {
+                                            self.was-focused = false;
+                                            root.cancel-new-entry();
+                                            return accept;
+                                        }
+                                        return reject;
                                     }
-                                    return reject;
                                 }
                             }
                         }

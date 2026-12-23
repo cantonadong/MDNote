@@ -1,3 +1,4 @@
+import { FieldMenu } from "field-menu.slint";
 import { Theme } from "theme.slint";
 import { Texts } from "texts.slint";
 import { Icon } from "icon.slint";
@@ -296,43 +297,51 @@ export component TabBar inherits Rectangle {
                         border-radius: 3px;
                         clip: true;
 
-                        rename-input := TextInput {
-                            property <bool> was-focused: false;
+                        FieldMenu {
                             x: 4px + Theme.line;
                             width: parent.width - 8px - 2 * Theme.line;
                             height: parent.height;
-                            text <=> root.rename-text;
-                            font-size: 13px;
-                            color: Theme.text-primary;
-                            single-line: true;
-                            vertical-alignment: center;
-                            selection-background-color: Theme.selected-bg;
-                            selection-foreground-color: #ffffff;
-                            // It has the focus before a change of that would be noticed.
-                            init => {
-                                self.focus();
-                                self.select-all();
-                                self.was-focused = true;
-                            }
-                            changed has-focus => {
-                                if self.has-focus {
+                            cut => { rename-input.cut(); rename-input.focus(); }
+                            copy => { rename-input.copy(); rename-input.focus(); }
+                            paste => { rename-input.paste(); rename-input.focus(); }
+                            select-all => { rename-input.select-all(); rename-input.focus(); }
+                            rename-input := TextInput {
+                                property <bool> was-focused: false;
+                                width: 100%;
+                                height: 100%;
+                                text <=> root.rename-text;
+                                font-size: 13px;
+                                color: Theme.text-primary;
+                                single-line: true;
+                                vertical-alignment: center;
+                                selection-background-color: Theme.selected-bg;
+                                selection-foreground-color: #ffffff;
+                                // It has the focus before a change of that would be noticed.
+                                init => {
+                                    self.focus();
+                                    self.select-all();
                                     self.was-focused = true;
-                                } else if self.was-focused {
+                                }
+                                changed has-focus => {
+                                    if self.has-focus {
+                                        self.was-focused = true;
+                                    } else if self.was-focused {
+                                        self.was-focused = false;
+                                        root.commit-rename(tab.id, self.text);
+                                    }
+                                }
+                                accepted => {
                                     self.was-focused = false;
                                     root.commit-rename(tab.id, self.text);
                                 }
-                            }
-                            accepted => {
-                                self.was-focused = false;
-                                root.commit-rename(tab.id, self.text);
-                            }
-                            key-pressed(event) => {
-                                if event.text == Key.Escape {
-                                    self.was-focused = false;
-                                    root.cancel-rename();
-                                    return accept;
+                                key-pressed(event) => {
+                                    if event.text == Key.Escape {
+                                        self.was-focused = false;
+                                        root.cancel-rename();
+                                        return accept;
+                                    }
+                                    return reject;
                                 }
-                                return reject;
                             }
                         }
                     }

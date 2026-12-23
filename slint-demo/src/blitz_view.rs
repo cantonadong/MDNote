@@ -3,7 +3,7 @@
 //! Blitz owns style, layout, viewport scrolling, hit testing and selection painting. The editing
 //! model stays in Rust (blocks.rs); this view only follows it, rebuilding what differs.
 
-use anyrender::ImageRenderer;
+use anyrender::{ImageRenderer, PaintScene};
 use anyrender_vello_cpu::VelloCpuImageRenderer;
 pub use blitz_paint::{BarState, ScrollbarPart};
 
@@ -50,8 +50,9 @@ const EDITOR_CSS: &str = include_str!(concat!(env!("OUT_DIR"), "/editor.css"));
 const HOST_CSS: &str = "
 html, body { height: auto; overflow: visible; }
 .editor-scroll { overflow: visible; }
-/* Nothing repaints the page while one runs, so it would stay at its first frame. */
-.tiptap *, .tiptap *::before, .tiptap *::after { transition: none !important; }
+
+/* The white is painted by `paint`, below the marks of chosen blocks. */
+html, body, .editor-scroll { background: transparent !important; }
 .tiptap { outline: none; white-space: pre-wrap; }
 .tiptap .code-language-select { display: flex; align-items: center; white-space: nowrap; }
 /* Chromium menulist internals (measured from the old app): 4px inner start padding, the widest
@@ -83,6 +84,22 @@ pub struct Caret {
 }
 
 /// A rectangle in view coordinates.
+/// The page on white, with marked areas (in the document, how dark, how far that is scrolled)
+/// between the two.
+fn paint(scene: &mut impl PaintScene, doc: &mut blitz_dom::BaseDocument, scale: f64, (w, h): (u32, u32), marks: (&[Area], f32, f32)) {
+    use peniko::{Color, Fill, kurbo::{Affine, Rect, RoundedRect}};
+    let whole = Rect::new(0., 0., w as f64, h as f64);
+    scene.fill(Fill::NonZero, Affine::IDENTITY, Color::WHITE, None, &whole);
+    let (areas, strength, scroll) = marks;
+    for area in areas {
+        let (x, y) = (area.x as f64, (area.y - scroll) as f64);
+        let edges = [x, y, x + area.width as f64, y + area.height as f64].map(|v| (v * scale).round());
+        let shape = RoundedRect::new(edges[0], edges[1], edges[2], edges[3], 4. * scale);
+        scene.fill(Fill::NonZero, Affine::IDENTITY, Color::new([35. / 255., 131. / 255., 226. / 255., strength]), None, &shape);
+    }
+    blitz_paint::paint_scene(scene, doc, scale, w, h, 0, 0);
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Area {
     pub x: f32,
@@ -224,6 +241,8 @@ pub struct BlitzView {
     /// Pictures were added since the page was last looked through for bad ones.
     new_pictures: bool,
     renderer: Option<(VelloCpuImageRenderer, u32, u32)>,
+    /// Marked areas behind the text, in the document, and how dark they are.
+    marks: (Vec<Area>, f32),
     /// The last frame, shared with Slint.
     frame: Option<SharedPixelBuffer<Rgba8Pixel>>,
     /// The editor pane (`.editor-scroll`) in logical px; the document gets this minus the
@@ -340,6 +359,7 @@ impl BlitzView {
             bad_images: HashSet::new(),
             new_pictures: false,
             renderer: None,
+            marks: Default::default(),
             frame: None,
             width: 0.,
             height: 0.,
@@ -694,6 +714,13 @@ impl BlitzView {
         }
     }
 
+    /// Whether something in the page is still on its way (the fades of 0.12 s), so that another
+    /// frame has to follow.
+    pub fn moving(&mut self) -> bool {
+        self.stale |= self.doc.is_animating();
+        self.stale
+    }
+
     /// Brings style, layout and the scroll range up to date with the DOM.
     pub fn layout(&mut self) {
         if !std::mem::take(&mut self.stale) || self.width == 0. {
@@ -809,10 +836,14 @@ impl BlitzView {
                 styles.extend(columns.into_iter().zip(widths.iter().map(|w| format!("width: {}px;", w - 1.))));
             }
             let wide = width.1 - width.0 > 1000.;
+            // The old width counted the pane's scrollbar in: half of that stands out at each side.
+            let bar = blitz_paint::scrollbar_thickness_px(self.bar_scale as f64) as f32 / self.scale;
+            let out = if self.bar { bar / 2. } else { 0. };
+            let (broad, inset) = (pane + 2. * out, from + out);
             let style = format!(
-                "width: {pane}px; max-width: {pane}px; margin-left: {}px; margin-right: 0px; \
-                 padding-left: {from}px; padding-right: 36px; box-sizing: border-box;",
-                -from
+                "width: {broad}px; max-width: {broad}px; margin-left: {}px; margin-right: 0px; \
+                 padding-left: {inset}px; padding-right: 36px; box-sizing: border-box;",
+                -inset
             );
             styles.push((wrapper, if wide { style } else { String::new() }));
         }
@@ -1218,7 +1249,7 @@ impl BlitzView {
         let mut buffer = Vec::new();
         let doc = &mut *self.doc;
         renderer.render_to_vec(
-            |scene| blitz_paint::paint_scene(scene, doc, scale as f64, w, h, 0, 0),
+            |scene| paint(scene, doc, scale as f64, (w, h), (&[], 0., 0.)),
             &mut buffer,
         );
         let _ = std::fs::write(format!("{path}.{w}x{h}.rgba"), &buffer);
@@ -1226,6 +1257,20 @@ impl BlitzView {
         self.apply_viewport();
         self.scroll_y = scroll;
         self.scroll_by(0.);
+    }
+
+    /// Marks areas (view coordinates) behind the text; returns whether that is a change.
+    pub fn set_marks(&mut self, mut areas: Vec<Area>, strength: f32) -> bool {
+        areas.iter_mut().for_each(|a| a.y += self.scroll_y);
+        let near = |a: &Area, b: &Area| {
+            [(a.x, b.x), (a.y, b.y), (a.width, b.width), (a.height, b.height)].iter().all(|(a, b)| (a - b).abs() < 0.05)
+        };
+        let old = &self.marks.0;
+        if areas.len() == old.len() && (areas.is_empty() || strength == self.marks.1) && areas.iter().zip(old).all(|(a, b)| near(a, b)) {
+            return false;
+        }
+        self.marks = (areas, strength);
+        true
     }
 
     pub fn render(&mut self) -> Image {
@@ -1250,11 +1295,12 @@ impl BlitzView {
         // `render` adds to what is already recorded; without this every frame repaints all
         // earlier ones underneath.
         renderer.reset();
+        let marks = (self.marks.0.as_slice(), self.marks.1, self.scroll_y);
         let doc = &mut *self.doc;
         let mut pixels = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
         renderer.render(
             |scene| {
-                blitz_paint::paint_scene(scene, doc, scale, doc_w, h, 0, 0);
+                paint(scene, doc, scale, (doc_w, h), marks);
                 if let Some((rect, visible, extent, offset)) = bar {
                     blitz_paint::paint_vertical_scrollbar(
                         scene, bar_scale, rect, visible, extent, offset, pane_state,

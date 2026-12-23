@@ -6,18 +6,20 @@ import { Icon } from "icon.slint";
 import { HintArea } from "tip.slint";
 
 component FormatButton inherits Rectangle {
+    // How large it is shown: the zoom of the page it belongs to.
+    in property <float> k: 1;
     in property <image> source;
     in property <string> hint;
     in property <length> icon-size: 18px;
     callback clicked();
 
-    width: 28px;
-    height: 28px;
-    border-radius: 5px;
+    width: 28px * root.k;
+    height: 28px * root.k;
+    border-radius: 5px * root.k;
     background: ta.has-hover ? Theme.hover-bg-strong : transparent;
     Picture {
-        width: root.icon-size;
-        height: root.icon-size;
+        width: (root.icon-size * root.k);
+        height: (root.icon-size * root.k);
         original: root.source;
     }
     ta := HintArea {
@@ -30,6 +32,8 @@ component FormatButton inherits Rectangle {
 // Floating inline-format toolbar (.selection-toolbar).
 // Positioned centered above (anchor-x, anchor-y) by gap.
 export component SelectionToolbar {
+    // How large it is shown: the zoom of the page it belongs to.
+    in property <float> k: 1;
     in property <length> anchor-x: 0px;
     in property <length> anchor-y: 0px;
     // 8px from the letters, which start lower than what marks them as selected.
@@ -42,20 +46,20 @@ export component SelectionToolbar {
     callback clear-formatting-clicked();
 
     x: root.anchor-x - self.width / 2;
-    y: root.anchor-y - self.height - root.gap;
+    y: root.anchor-y - self.height - (root.gap * root.k);
     width: bar-layout.preferred-width;
-    height: 34px + 2 * Theme.line;
+    height: 34px * root.k + 2 * Theme.line-of(root.k);
 
     Rectangle {
         width: parent.width;
         height: parent.height;
         background: Theme.content-bg;
-        border-width: Theme.line;
+        border-width: Theme.line-of(root.k);
         border-color: Theme.border;
-        border-radius: 8px;
+        border-radius: 8px * root.k;
         Shadow {
-            blur: 14px;
-            down: 4px;
+            blur: 14px * root.k;
+            down: 4px * root.k;
             strength: 0.18;
             paper: parent.background;
             radius: parent.border-radius;
@@ -66,37 +70,42 @@ export component SelectionToolbar {
         TouchArea {}
 
         bar-layout := HorizontalLayout {
-            padding: 3px + Theme.line;
+            padding: 3px * root.k + Theme.line-of(root.k);
             spacing: 0px;
 
             FormatButton {
+                k: root.k;
                 source: @image-url("icons/format-bold.png");
                 hint: Texts.get("editor.bold", Texts.language);
                 clicked => { root.toggle-format("bold"); }
             }
             FormatButton {
+                k: root.k;
                 source: @image-url("icons/format-italic.png");
                 hint: Texts.get("editor.italic", Texts.language);
                 clicked => { root.toggle-format("italic"); }
             }
             FormatButton {
+                k: root.k;
                 source: @image-url("icons/format-strike.png");
                 hint: Texts.get("editor.strike", Texts.language);
                 icon-size: 20px;
                 clicked => { root.toggle-format("strike"); }
             }
             text-color-btn := FormatButton {
+                k: root.k;
                 source: @image-url("icons/format-text-color.png");
                 hint: Texts.get("editor.textColor", Texts.language);
                 clicked => {
                     root.color-picker-requested(
                         "text",
                         self.absolute-position.x,
-                        self.absolute-position.y + self.height + 6px
+                        self.absolute-position.y + self.height + 6px * root.k
                     );
                 }
             }
             highlight-btn := FormatButton {
+                k: root.k;
                 source: @image-url("icons/format-highlight.png");
                 hint: Texts.get("editor.highlight", Texts.language);
                 icon-size: 22px;
@@ -104,29 +113,33 @@ export component SelectionToolbar {
                     root.color-picker-requested(
                         "highlight",
                         self.absolute-position.x,
-                        self.absolute-position.y + self.height + 6px
+                        self.absolute-position.y + self.height + 6px * root.k
                     );
                 }
             }
             FormatButton {
+                k: root.k;
                 source: @image-url("icons/format-wavy.png");
                 hint: Texts.get("editor.wavyUnderline", Texts.language);
                 icon-size: 20px;
                 clicked => { root.toggle-format("wavyUnderline"); }
             }
             FormatButton {
+                k: root.k;
                 source: @image-url("icons/format-underline.png");
                 hint: Texts.get("editor.underline", Texts.language);
                 icon-size: 20px;
                 clicked => { root.toggle-format("underline"); }
             }
             FormatButton {
+                k: root.k;
                 source: @image-url("icons/format-dot-underline.png");
                 hint: Texts.get("editor.dotUnderline", Texts.language);
                 icon-size: 20px;
                 clicked => { root.toggle-format("dotUnderline"); }
             }
             underline-color-btn := FormatButton {
+                k: root.k;
                 source: @image-url("icons/format-underline-color.png");
                 hint: Texts.get("editor.underlineColor", Texts.language);
                 icon-size: 20px;
@@ -134,11 +147,12 @@ export component SelectionToolbar {
                     root.color-picker-requested(
                         "underline",
                         self.absolute-position.x,
-                        self.absolute-position.y + self.height + 6px
+                        self.absolute-position.y + self.height + 6px * root.k
                     );
                 }
             }
             FormatButton {
+                k: root.k;
                 source: @image-url("icons/format-clear.png");
                 hint: Texts.get("editor.clearFormatting", Texts.language);
                 icon-size: 20px;

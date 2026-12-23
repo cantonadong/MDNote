@@ -122,6 +122,9 @@ export component BlitzWindow inherits Window {
     in property <[string]> suggestions;
     callback word-picked(string);
     callback word-known();
+    out property <bool> popup-outside;
+    // The menu that the last press closed.
+    in property <string> dismissed;
     in property <bool> text-menu-selected;
     in property <bool> text-menu-editable;
     callback text-command(string);
@@ -248,8 +251,6 @@ export component BlitzWindow inherits Window {
     in property <string> code-language;
     in property <float> code-width;
     callback language-picked(string);
-    in property <[Spot]> marks;
-    in property <bool> marks-faint;
     in property <Spot> faded-box;
     in property <Spot> drop-box;
     in property <Spot> marquee-box;
@@ -342,6 +343,10 @@ export component BlitzWindow inherits Window {
         if root.popup == "" { root.menu-opened("", ""); }
     }
     function open-menu(name: string, target: string, dir: bool, x: length, y: length) {
+        // What opened it closes it as well.
+        if name == "emoji" && root.dismissed == name && root.popup-target == target {
+            return;
+        }
         root.popup-target = target;
         root.popup-dir = dir;
         root.popup-x = x;
@@ -553,14 +558,6 @@ export component BlitzWindow inherits Window {
                                 border-radius: 4px;
                                 background: rgba(247, 247, 246, 0.5);
                             }
-                            for box in root.marks: Rectangle {
-                                x: box.x * 1px;
-                                y: box.y * 1px;
-                                width: box.width * 1px;
-                                height: box.height * 1px;
-                                border-radius: 4px;
-                                background: root.marks-faint ? rgba(35, 131, 226, 0.072) : rgba(35, 131, 226, 0.13);
-                            }
                             if root.marquee-box.width > 0: Rectangle {
                                 x: root.marquee-box.x * 1px;
                                 y: root.marquee-box.y * 1px;
@@ -599,9 +596,10 @@ export component BlitzWindow inherits Window {
                                 event(step, x, y) => { root.handle-event(step, x / 1px, y / 1px); }
                             }
                             if root.cell-menu: TableCellSelectionToolbar {
+                                k: root.zoom / 100;
                                 anchor-x: root.cell-menu-x * 1px;
                                 anchor-y: root.cell-menu-y * 1px;
-                                y: max(4px, self.anchor-y - self.height - 8px);
+                                y: max(4px, self.anchor-y - self.height - 8px * self.k);
                                 can-merge: root.cells-merge;
                                 can-split: root.cells-split;
                                 hovered(over) => { root.cell-menu-hovered(over); }
@@ -614,6 +612,7 @@ export component BlitzWindow inherits Window {
                                 delete-rows-and-cols-clicked => { root.table-command("delete-both"); }
                             }
                             if root.toolbar-visible: SelectionToolbar {
+                                k: root.zoom / 100;
                                 x: max(4px, min(area.width - self.width - 4px, self.anchor-x - self.width / 2));
                                 anchor-x: root.toolbar-x * 1px;
                                 anchor-y: root.toolbar-y * 1px;
@@ -659,6 +658,7 @@ export component BlitzWindow inherits Window {
                             background: Theme.text-primary;
                         }
                         if root.slash-open && root.editor-focused: SlashMenu {
+                            k: root.zoom / 100;
                             x: min(root.slash-x * 1px, area.width - self.width - 4px);
                             // Above the line where there is no room below it.
                             y: root.slash-y * 1px + self.height <= area.height - 4px ? root.slash-y * 1px
@@ -741,7 +741,11 @@ export component BlitzWindow inherits Window {
     }
 
     if root.popup != "": TouchArea {
+        init => { root.popup-outside = false; }
+        changed has-hover => { root.popup-outside = self.has-hover; }
         pointer-event(event) => {
+            if event.kind == PointerEventKind.move { root.popup-outside = true; }
+            // Only when the pointer has not moved since; blitz_app.rs `dismiss` does the others.
             if event.kind == PointerEventKind.down { root.popup = ""; }
         }
     }
@@ -792,6 +796,7 @@ export component BlitzWindow inherits Window {
     }
 
     if root.popup == "block-add" || root.popup == "block-actions": BlockMenu {
+        k: root.zoom / 100;
         x: root.on-screen(root.popup-x, self.width, root.width);
         y: max(area.absolute-position.y + 8px, min(root.popup-y, area.absolute-position.y + area.height - self.height - 8px));
         mode: root.popup == "block-add" ? "add" : "actions";
@@ -824,6 +829,7 @@ export component BlitzWindow inherits Window {
         picked(what) => { root.text-command(what); }
     }
     if root.popup == "image": ImageMenu {
+        k: root.zoom / 100;
         anchor-x: root.popup-x;
         anchor-y: root.popup-y;
         centered: root.image-centered;
@@ -835,6 +841,7 @@ export component BlitzWindow inherits Window {
         delete-clicked => { root.image-command("delete"); }
     }
     if root.popup == "table-row": TableRowMenu {
+        k: root.zoom / 100;
         x: root.on-screen(root.popup-x, self.width, root.width);
         y: root.on-screen(root.popup-y, self.height, root.height);
         row-count: root.table-lines;
@@ -843,6 +850,7 @@ export component BlitzWindow inherits Window {
         delete-row => { root.table-command("delete-row"); }
     }
     if root.popup == "table-column": TableColMenu {
+        k: root.zoom / 100;
         x: root.on-screen(root.popup-x, self.width, root.width);
         y: root.on-screen(root.popup-y, self.height, root.height);
         col-count: root.table-lines;

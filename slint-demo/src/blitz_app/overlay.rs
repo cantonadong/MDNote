@@ -90,6 +90,8 @@ pub enum Unit {
 
 pub struct Overlay {
     slash: Option<Slash>,
+    /// Which menu was opened last, and for what.
+    opened: (String, String),
     /// The row under the pointer, and the pointer's height.
     hover: Option<(BlockId, f32)>,
     /// The row an open menu of the handle is for.
@@ -124,6 +126,7 @@ impl Default for Overlay {
     fn default() -> Self {
         Self {
             slash: None,
+            opened: Default::default(),
             hover: None,
             menu: None,
             chosen: None,
@@ -219,6 +222,14 @@ impl Overlay {
     pub fn reset(&mut self) {
         let invalid = std::mem::take(&mut self.invalid);
         *self = Self { invalid, ..Self::default() };
+    }
+
+    /// Whether the press that opens this menu has just closed it.
+    fn reopens(&mut self, ui: &BlitzWindow, name: &str, of: String) -> bool {
+        let now = (name.to_string(), of);
+        let again = ui.get_dismissed() == name && self.opened == now;
+        self.opened = now;
+        again
     }
 }
 
@@ -509,10 +520,14 @@ impl State {
         };
         let line = self.handle_place(row, self.over.hover.filter(|h| h.0 == row).map(|h| h.1));
         let Some((area, button)) = line else { return };
+        // What opened it closes it as well.
+        if self.over.reopens(ui, name, row.to_string()) {
+            return;
+        }
         self.over.menu = Some(row);
         let zoom = self.zoom();
         let left = (self.column().x - MARGIN + 4.) * zoom;
-        let top = (area.y + area.height.min(button) + (area.height - button).max(0.) / 2.) * zoom + 2.;
+        let top = area.y + area.height.min(button) + (area.height - button).max(0.) / 2. + 2.;
         ui.set_block_items(entries(self.shell.lang, 0..TYPES.len()));
         ui.set_block_is_table(index.is_some());
         ui.set_block_has_index(index == Some(true));
@@ -779,6 +794,9 @@ impl State {
     }
 
     pub fn open_colors(&mut self, ui: &BlitzWindow, kind: &str, x: f32, y: f32) {
+        if self.over.reopens(ui, "colors", kind.into()) {
+            return;
+        }
         let marks = self.document.marks_for(self.document.selection);
         let current = match kind {
             "highlight" => marks.highlight,
@@ -981,6 +999,9 @@ impl State {
             Some(Kind::Code(language)) => language.clone().unwrap_or("plaintext".into()),
             _ => return,
         };
+        if self.over.reopens(ui, "language", block.to_string()) {
+            return;
+        }
         self.over.menu = Some(block);
         ui.set_code_language(language.into());
         ui.set_code_width(area.width * zoom);
@@ -1001,17 +1022,21 @@ impl State {
 
     // Showing it all.
 
-    /// Where the handle goes: its line (x is the handle's left edge), and the size of a button.
+    /// Where the handle goes: its line (x is the handle's left edge), and the size of a button, both
+    /// as large as on the screen: what the old app adds there did not grow with the page.
     fn handle_place(&mut self, row: BlockId, y: Option<f32>) -> Option<(Area, f32)> {
         let column = self.column();
+        let zoom = self.zoom();
         if self.document.find(row).is_some_and(|b| matches!(b.kind, Kind::Table { .. })) {
             let table = self.view.table_area(row)?;
-            let (top, bottom) = (table.y.max(0.), (table.y + table.height).min(self.view.height()));
+            let (top, bottom) = (table.y.max(0.) * zoom, (table.y + table.height).min(self.view.height()) * zoom);
+            let size = if 28. * zoom >= 30. { 30. } else { 28. };
             if bottom <= top {
                 return None;
             }
-            let x = table.x - 2. * 28. - 12.;
-            return Some((Area { x, y: (top + bottom - 28.) / 2., width: 0., height: 28. }, 28.));
+            let height = size * zoom;
+            let area = Area { x: table.x * zoom - 2. * size - 12., y: (top + bottom - height) / 2., width: 0., height };
+            return Some((area, height));
         }
         let (top, height) = if row == BELOW {
             let last = self.document.blocks.last()?.id;
@@ -1021,20 +1046,24 @@ impl State {
         } else {
             self.view.handle_line(row, y)?
         };
-        let shown = height.max(24.);
-        let area = Area { x: column.x - MARGIN + 2., y: top + (height - shown) / 2., width: 0., height: shown };
-        Some((area, if shown >= 30. { 30. } else { 28. }))
+        // From where the letters begin, not the line, and at least 24px down.
+        let block = self.document.find(row);
+        let text = block.is_none_or(|b| !b.kind.atom() && !matches!(b.kind, Kind::Code(_)));
+        let size = if !text { None } else { block.map_or(Some(16.), |b| self.view.font(leaves_of(b).first()?.id).map(|f| f.0)) };
+        let letters = size.map_or(height, |s| (s * 1.33).min(height));
+        let y = (top + (height - letters) / 2.) * zoom;
+        let area = Area { x: (column.x - MARGIN) * zoom + 2., y, width: 0., height: (letters * zoom).max(24.) };
+        Some((area, if area.height >= 30. { 30. } else { 28. } * zoom))
     }
 
     /// Only the handle, as the pointer moves.
     pub fn place_handle(&mut self, ui: &BlitzWindow) {
-        let zoom = self.zoom();
         let row = self.handle_row(ui.get_editor_focused());
         let place = row.and_then(|(row, y)| self.handle_place(row, y));
         ui.set_handle_visible(place.is_some());
         if let Some((area, _)) = place {
-            ui.set_handle_x(area.x * zoom);
-            ui.set_handle_y(area.y * zoom);
+            ui.set_handle_x(area.x);
+            ui.set_handle_y(area.y);
             ui.set_handle_height(area.height);
         }
     }
@@ -1106,10 +1135,10 @@ impl State {
             let ids: Vec<BlockId> = self.document.blocks.iter().map(|b| b.id).collect();
             let index = |id| ids.iter().position(|b| *b == id);
             if let Some((a, b)) = index(first).zip(index(last)) {
-                // Only what can be seen.
+                // Only what can be seen, or soon be scrolled to.
                 let height = self.view.height();
                 let areas = ids[a..=b].iter().filter_map(|id| self.view.area(*id));
-                marked.extend(areas.filter(|a| a.y < height && a.y + a.height > 0.).map(|a| wide(a, 4.)));
+                marked.extend(areas.filter(|a| a.y < 2. * height && a.y + a.height > -height).map(|a| wide(a, 4. / zoom)));
             }
         }
         let mut faded = None;
@@ -1125,7 +1154,8 @@ impl State {
                 label = self.drag_label(rows.0);
             }
         } else if let Some(row) = self.over.menu.filter(|_| ui.get_popup() == "block-actions") {
-            marked.extend(self.view.area(row).map(|a| wide(a, 4.)));
+            let by = 1. / zoom;
+            marked.extend(self.view.area(row).map(|a| Area { x: column.x - 8. * by, width: column.width + 16. * by, ..wide(a, 4. * by) }));
         }
         let mut line = None;
         if let Some((target, after)) = self.over.drop {
@@ -1142,9 +1172,11 @@ impl State {
             }
             _ => None,
         };
-        let marked: Vec<crate::Spot> = marked.into_iter().map(rect).collect();
-        shell::set(&self.shell.shown_marks, marked);
-        ui.set_marks_faint(label.is_some() && self.over.chosen.is_some());
+        let faint = label.is_some() && self.over.chosen.is_some();
+        if self.view.set_marks(marked, if faint { 0.072 } else { 0.13 }) {
+            self.repaint = true;
+            ui.window().request_redraw();
+        }
         ui.set_faded_box(faded.map(rect).unwrap_or_default());
         ui.set_drop_box(line.map(rect).unwrap_or_default());
         ui.set_marquee_box(marquee.map(rect).unwrap_or_default());

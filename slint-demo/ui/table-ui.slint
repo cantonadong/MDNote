@@ -392,6 +392,8 @@ export component TableCellSelectionOutline inherits Rectangle {
 }
 
 export component TableCellSelectionToolbar {
+    // How large it is shown: the zoom of the page it belongs to.
+    in property <float> k: 1;
     in property <length> anchor-x: 0px;
     in property <length> anchor-y: 0px;
     in property <bool> can-merge: false;
@@ -413,11 +415,12 @@ export component TableCellSelectionToolbar {
     }
 
     x: root.anchor-x - self.width / 2;
-    y: root.anchor-y - self.height - 8px;
-    width: max(120px, layout.preferred-width);
+    y: root.anchor-y - self.height - 8px * root.k;
+    width: max(120px * root.k, layout.preferred-width);
     height: layout.preferred-height;
 
     MenuSurface {
+        k: root.k;
         width: parent.width;
         height: parent.height;
         radius: 6px;
@@ -433,10 +436,11 @@ export component TableCellSelectionToolbar {
         }
 
         layout := VerticalLayout {
-            padding: 4px + Theme.line;
-            spacing: 2px;
+            padding: 4px * root.k + Theme.line-of(root.k);
+            spacing: 2px * root.k;
 
             MenuItem {
+                k: root.k;
                 compact: true;
                 pad-x: 9px;
                 pad-y: 6px;
@@ -449,6 +453,7 @@ export component TableCellSelectionToolbar {
                 clicked => { root.copy-clicked(); }
             }
             if root.can-merge: MenuItem {
+                k: root.k;
                 compact: true;
                 pad-x: 9px;
                 pad-y: 6px;
@@ -461,6 +466,7 @@ export component TableCellSelectionToolbar {
                 clicked => { root.merge-clicked(); }
             }
             if root.can-split: MenuItem {
+                k: root.k;
                 compact: true;
                 pad-x: 9px;
                 pad-y: 6px;
@@ -473,6 +479,7 @@ export component TableCellSelectionToolbar {
                 clicked => { root.split-clicked(); }
             }
             MenuItem {
+                k: root.k;
                 compact: true;
                 pad-x: 9px;
                 pad-y: 6px;
@@ -485,6 +492,7 @@ export component TableCellSelectionToolbar {
                 clicked => { root.clear-clicked(); }
             }
             MenuItem {
+                k: root.k;
                 compact: true;
                 pad-x: 9px;
                 pad-y: 6px;
@@ -499,6 +507,7 @@ export component TableCellSelectionToolbar {
                 clicked => { root.delete-rows-clicked(); }
             }
             MenuItem {
+                k: root.k;
                 compact: true;
                 pad-x: 9px;
                 pad-y: 6px;
@@ -513,6 +522,7 @@ export component TableCellSelectionToolbar {
                 clicked => { root.delete-cols-clicked(); }
             }
             MenuItem {
+                k: root.k;
                 compact: true;
                 pad-x: 9px;
                 pad-y: 6px;
@@ -633,34 +643,40 @@ export component TableHeaderMenu {
 }
 
 export component TableRowMenu {
+    // How large it is shown: the zoom of the page it belongs to.
+    in property <float> k: 1;
     in property <int> row-count: 1;
 
     callback insert-above();
     callback insert-below();
     callback delete-row();
 
-    width: max(180px, layout.preferred-width);
+    width: max(180px * root.k, layout.preferred-width);
     height: layout.preferred-height;
 
     MenuSurface {
+        k: root.k;
         width: parent.width;
         height: parent.height;
 
         layout := VerticalLayout {
-            padding: 4px + Theme.line;
-            spacing: 1px;
+            padding: 4px * root.k + Theme.line-of(root.k);
+            spacing: 1px * root.k;
 
             MenuItem {
+                k: root.k;
                 icon-name: "row-insert-above";
                 label: Texts.get("table.insertRowAbove", Texts.language);
                 clicked => { root.insert-above(); }
             }
             MenuItem {
+                k: root.k;
                 icon-name: "row-insert-below";
                 label: Texts.get("table.insertRowBelow", Texts.language);
                 clicked => { root.insert-below(); }
             }
             MenuItem {
+                k: root.k;
                 icon-name: "trash";
                 danger: true;
                 danger-icon-on-hover: true;
@@ -673,34 +689,40 @@ export component TableRowMenu {
 }
 
 export component TableColMenu {
+    // How large it is shown: the zoom of the page it belongs to.
+    in property <float> k: 1;
     in property <int> col-count: 1;
 
     callback insert-left();
     callback insert-right();
     callback delete-col();
 
-    width: max(180px, layout.preferred-width);
+    width: max(180px * root.k, layout.preferred-width);
     height: layout.preferred-height;
 
     MenuSurface {
+        k: root.k;
         width: parent.width;
         height: parent.height;
 
         layout := VerticalLayout {
-            padding: 4px + Theme.line;
-            spacing: 1px;
+            padding: 4px * root.k + Theme.line-of(root.k);
+            spacing: 1px * root.k;
 
             MenuItem {
+                k: root.k;
                 icon-name: "col-insert-left";
                 label: Texts.get("table.insertColLeft", Texts.language);
                 clicked => { root.insert-left(); }
             }
             MenuItem {
+                k: root.k;
                 icon-name: "col-insert-right";
                 label: Texts.get("table.insertColRight", Texts.language);
                 clicked => { root.insert-right(); }
             }
             MenuItem {
+                k: root.k;
                 icon-name: "trash";
                 danger: true;
                 danger-icon-on-hover: true;

@@ -11,36 +11,41 @@ export struct BlockMenuItem {
 
 // As wide as the longest name needs. Like in Chromium, a scrollbar is not reckoned with.
 component Widest inherits VerticalLayout {
+    // How large it is shown: the zoom of the page it belongs to.
+    in property <float> k: 1;
     in property <[BlockMenuItem]> items;
     visible: false;
     height: 0px;
     width: self.preferred-width;
-    padding-left: 4px + 10px + 14px + 10px + Theme.line;
-    padding-right: 10px + 4px + Theme.line;
+    padding-left: 4px * root.k + 10px * root.k + 14px * root.k + 10px * root.k + Theme.line-of(root.k);
+    padding-right: 10px * root.k + 4px * root.k + Theme.line-of(root.k);
     for item in root.items: Text {
         text: item.label;
-        font-size: 13px;
+        font-size: 13px * root.k;
     }
 }
 
 // The kinds of blocks one below the other, scrolled together with the space around them.
 component Kinds inherits ScrollArea {
+    // How large it is shown: the zoom of the page it belongs to.
+    in property <float> k: 1;
     in property <[BlockMenuItem]> items;
     in property <int> chosen: -1;
-    property <length> item-height: Theme.text-height(13px) + 14px;
-    out property <length> whole: root.items.length * root.item-height + 8px;
+    property <length> item-height: Theme.text-height(13px * root.k) + 14px * root.k;
+    out property <length> whole: root.items.length * root.item-height + 8px * root.k;
     callback picked(string);
     callback pointed(int, bool);
 
     public function show-row(i: int) {
-        root.reveal(4px + i * root.item-height, root.item-height);
+        root.reveal(4px * root.k + i * root.item-height, root.item-height);
     }
 
     content-height: root.whole;
     for item[i] in root.items: MenuItem {
-        x: 4px;
-        y: 4px + i * root.item-height;
-        width: root.room - 8px;
+        k: root.k;
+        x: 4px * root.k;
+        y: 4px * root.k + i * root.item-height;
+        width: root.room - 8px * root.k;
         icon-name: item.icon;
         label: item.label;
         highlighted: i == root.chosen;
@@ -51,6 +56,8 @@ component Kinds inherits ScrollArea {
 
 // Block handle menu (.block-menu) in "add" or "actions" mode.
 export component BlockMenu {
+    // How large it is shown: the zoom of the page it belongs to.
+    in property <float> k: 1;
     // "add" or "actions"
     in property <string> mode: "add";
     in property <[BlockMenuItem]> items;
@@ -75,18 +82,19 @@ export component BlockMenu {
     property <int> format-sub-hover-count: 0;
     property <bool> format-menu-open: root.format-entry-hovered || root.format-sub-hover-count > 0;
     property <length> menu-width: probe.width;
-    probe := Widest { items: root.items; }
-    property <length> list-height: min(320px, root.items.length * (Theme.text-height(13px) + 14px) + 8px + 2 * Theme.line);
+    probe := Widest { k: root.k; items: root.items; }
+    property <length> list-height: min(320px * root.k, root.items.length * (Theme.text-height(13px * root.k) + 14px * root.k) + 8px * root.k + 2 * Theme.line-of(root.k));
 
     width: root.mode == "actions"
-        ? max(160px, actions-layout.preferred-width)
-        : max(160px, root.menu-width);
+        ? max(160px * root.k, actions-layout.preferred-width)
+        : max(160px * root.k, root.menu-width);
     height: root.mode == "actions"
         ? actions-layout.preferred-height
         : root.list-height;
 
     // Actions mode uses overflow-visible style so the "change format" submenu can extend sideways.
     MenuSurface {
+        k: root.k;
         width: parent.width;
         height: parent.height;
         shadow-blur: 20px;
@@ -95,16 +103,18 @@ export component BlockMenu {
 
         actions-layout := VerticalLayout {
             visible: root.mode == "actions";
-            padding: 4px + Theme.line;
+            padding: 4px * root.k + Theme.line-of(root.k);
             spacing: 0px;
 
             MenuItem {
+                k: root.k;
                 symbol: "⧉";
                 label: Texts.get("block.copy", Texts.language);
                 clicked => { root.copy-clicked(); }
             }
 
             if root.is-table && root.table-has-index-column: MenuItem {
+                k: root.k;
                 icon-name: "trash";
                 label: Texts.get("table.deleteIndexColumn", Texts.language);
                 danger: true;
@@ -112,30 +122,35 @@ export component BlockMenu {
             }
 
             if root.is-table && !root.table-has-index-column: MenuItem {
+                k: root.k;
                 icon-name: "plus";
                 label: Texts.get("table.addIndexColumn", Texts.language);
                 clicked => { root.toggle-table-index-column(); }
             }
 
             if root.is-table: MenuItem {
+                k: root.k;
                 icon-name: "columns";
                 label: Texts.get("table.fitColumnsToContent", Texts.language);
                 clicked => { root.fit-table-columns(); }
             }
 
             if root.is-table: MenuItem {
+                k: root.k;
                 icon-name: "columns";
                 label: Texts.get("table.distributeColumnsEvenly", Texts.language);
                 clicked => { root.distribute-table-columns(); }
             }
 
             if root.is-code-block: MenuItem {
+                k: root.k;
                 icon-name: "clear-formatting";
                 label: Texts.get("block.clear", Texts.language);
                 clicked => { root.clear-code-block(); }
             }
 
             if root.is-code-block: MenuItem {
+                k: root.k;
                 icon-name: "trash";
                 label: Texts.get("block.delete", Texts.language);
                 danger: true;
@@ -143,6 +158,7 @@ export component BlockMenu {
             }
 
             format-entry := MenuItem {
+                k: root.k;
                 icon-name: "text";
                 label: Texts.get("block.changeFormat", Texts.language);
                 has-submenu: true;
@@ -152,12 +168,14 @@ export component BlockMenu {
             }
 
             MenuItem {
+                k: root.k;
                 icon-name: "clear-formatting";
                 label: Texts.get("block.clearFormat", Texts.language);
                 clicked => { root.clear-format-clicked(); }
             }
 
             MenuItem {
+                k: root.k;
                 icon-name: "trash";
                 label: Texts.get("block.delete", Texts.language);
                 danger: true;
@@ -166,19 +184,21 @@ export component BlockMenu {
         }
 
         if root.mode == "add": Kinds {
-            x: Theme.line;
-            y: Theme.line;
-            width: parent.width - 2 * Theme.line;
-            height: parent.height - 2 * Theme.line;
+            k: root.k;
+            x: Theme.line-of(root.k);
+            y: Theme.line-of(root.k);
+            width: parent.width - 2 * Theme.line-of(root.k);
+            height: parent.height - 2 * Theme.line-of(root.k);
             items: root.items;
             picked(key) => { root.item-clicked(key); }
         }
     }
 
     if root.mode == "actions" && root.format-menu-open: MenuSurface {
+        k: root.k;
         x: root.submenu-on-left ? -(self.width) : parent.width;
-        y: min(format-entry.y - 4px, root.space-below - self.height);
-        width: max(160px, root.menu-width);
+        y: min(format-entry.y - 4px * root.k, root.space-below - self.height);
+        width: max(160px * root.k, root.menu-width);
         height: root.list-height;
         shadow-blur: 20px;
         shadow-y: 6px;
@@ -191,10 +211,11 @@ export component BlockMenu {
         }
 
         Kinds {
-            x: Theme.line;
-            y: Theme.line;
-            width: parent.width - 2 * Theme.line;
-            height: parent.height - 2 * Theme.line;
+            k: root.k;
+            x: Theme.line-of(root.k);
+            y: Theme.line-of(root.k);
+            width: parent.width - 2 * Theme.line-of(root.k);
+            height: parent.height - 2 * Theme.line-of(root.k);
             items: root.items;
             pointed(i, h) => {
                 if h { root.format-sub-hover-count += 1; }
@@ -207,10 +228,12 @@ export component BlockMenu {
 
 // Slash command popup (.slash-menu). Filtering and highlight state stay outside.
 export component SlashMenu {
+    // How large it is shown: the zoom of the page it belongs to.
+    in property <float> k: 1;
     in property <[BlockMenuItem]> items;
     in property <int> highlight-index: 0;
     property <length> menu-width: probe.width;
-    probe := Widest { items: root.items; }
+    probe := Widest { k: root.k; items: root.items; }
 
     callback item-clicked(string);
     callback highlight-changed(int);
@@ -222,35 +245,37 @@ export component SlashMenu {
         }
     }
 
-    width: max(160px, root.menu-width);
+    width: max(160px * root.k, root.menu-width);
     height: root.items.length == 0
-        ? 40px
-        : min(320px, root.items.length * (Theme.text-height(13px) + 14px) + 8px + 2 * Theme.line);
+        ? 40px * root.k
+        : min(320px * root.k, root.items.length * (Theme.text-height(13px * root.k) + 14px * root.k) + 8px * root.k + 2 * Theme.line-of(root.k));
 
     // The keys come from the editor, which keeps the focus.
     Rectangle {
         MenuSurface {
+            k: root.k;
             width: parent.width;
             height: parent.height;
             shadow-blur: 20px;
             shadow-y: 6px;
 
             if root.items.length == 0: Text {
-                x: 14px;
-                width: parent.width - 28px;
+                x: 14px * root.k;
+                width: parent.width - 28px * root.k;
                 height: parent.height;
                 text: Texts.get("block.slashEmpty", Texts.language);
                 color: Theme.text-secondary;
-                font-size: 12.5px;
+                font-size: 12.5px * root.k;
                 vertical-alignment: center;
                 overflow: elide;
             }
 
             list := Kinds {
-                x: Theme.line;
-                y: Theme.line;
-                width: parent.width - 2 * Theme.line;
-                height: parent.height - 2 * Theme.line;
+                k: root.k;
+                x: Theme.line-of(root.k);
+                y: Theme.line-of(root.k);
+                width: parent.width - 2 * Theme.line-of(root.k);
+                height: parent.height - 2 * Theme.line-of(root.k);
                 visible: root.items.length > 0;
                 items: root.items;
                 chosen: root.highlight-index;

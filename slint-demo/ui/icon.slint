@@ -1,23 +1,27 @@
 import { Theme } from "theme.slint";
 
-component Dot {
-    in property <float> cx;
-    in property <float> cy;
-    in property <float> r;
-    in property <length> icon-size;
-    in property <color> fill;
-    x: (root.cx - root.r) * (root.icon-size / 24);
-    y: (root.cy - root.r) * (root.icon-size / 24);
-    width: root.r * 2 * (root.icon-size / 24);
-    height: self.width;
-    Rectangle {
-        width: 100%;
-        height: 100%;
-        border-radius: self.width / 2;
-        background: root.fill;
-    }
+component Dots inherits Path {
+    width: 100%;
+    height: 100%;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke-width: 0px;
 }
 
+// Slint makes a path smaller by the width of its line, which a browser does not.
+component Lines inherits Path {
+    in property <length> thick;
+    in property <length> size;
+    x: -root.thick / 2;
+    y: -root.thick / 2;
+    width: root.size + root.thick;
+    height: root.size + root.thick;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    fill: transparent;
+    stroke-width: root.thick;
+    stroke-line-cap: round;
+}
 export component Icon {
     in property <string> name;
     in property <length> size: 16px;
@@ -37,39 +41,11 @@ export component Icon {
         || root.name == "toggle" || root.name == "wavy-underline"
         || root.is-heading;
 
-    // Special filled dot grips & dot-only icons use Rectangle circles for crisp rasterization.
-    if root.name == "grip": Rectangle {
-        width: 100%; height: 100%;
-        Dot { cx: 9; cy: 6; r: 1.6; icon-size: root.size; fill: root.color; }
-        Dot { cx: 15; cy: 6; r: 1.6; icon-size: root.size; fill: root.color; }
-        Dot { cx: 9; cy: 12; r: 1.6; icon-size: root.size; fill: root.color; }
-        Dot { cx: 15; cy: 12; r: 1.6; icon-size: root.size; fill: root.color; }
-        Dot { cx: 9; cy: 18; r: 1.6; icon-size: root.size; fill: root.color; }
-        Dot { cx: 15; cy: 18; r: 1.6; icon-size: root.size; fill: root.color; }
-    }
-    if root.name == "grip4": Rectangle {
-        width: 100%; height: 100%;
-        Dot { cx: 9; cy: 9; r: 1.6; icon-size: root.size; fill: root.color; }
-        Dot { cx: 15; cy: 9; r: 1.6; icon-size: root.size; fill: root.color; }
-        Dot { cx: 9; cy: 15; r: 1.6; icon-size: root.size; fill: root.color; }
-        Dot { cx: 15; cy: 15; r: 1.6; icon-size: root.size; fill: root.color; }
-    }
-    if root.name == "grip-row": Rectangle {
-        width: 100%; height: 100%;
-        Dot { cx: 12; cy: 8; r: 2; icon-size: root.size; fill: root.color; }
-        Dot { cx: 12; cy: 16; r: 2; icon-size: root.size; fill: root.color; }
-    }
-    if root.name == "grip-col": Rectangle {
-        width: 100%; height: 100%;
-        Dot { cx: 8; cy: 12; r: 2; icon-size: root.size; fill: root.color; }
-        Dot { cx: 16; cy: 12; r: 2; icon-size: root.size; fill: root.color; }
-    }
-    if root.name == "more-horizontal": Rectangle {
-        width: 100%; height: 100%;
-        Dot { cx: 5; cy: 12; r: 1.2; icon-size: root.size; fill: root.color; }
-        Dot { cx: 12; cy: 12; r: 1.2; icon-size: root.size; fill: root.color; }
-        Dot { cx: 19; cy: 12; r: 1.2; icon-size: root.size; fill: root.color; }
-    }
+    if root.name == "grip": Dots { fill: root.color; commands: "M 7.4 6 a 1.6 1.6 0 1 0 3.2 0 a 1.6 1.6 0 1 0 -3.2 0 Z M 13.4 6 a 1.6 1.6 0 1 0 3.2 0 a 1.6 1.6 0 1 0 -3.2 0 Z M 7.4 12 a 1.6 1.6 0 1 0 3.2 0 a 1.6 1.6 0 1 0 -3.2 0 Z M 13.4 12 a 1.6 1.6 0 1 0 3.2 0 a 1.6 1.6 0 1 0 -3.2 0 Z M 7.4 18 a 1.6 1.6 0 1 0 3.2 0 a 1.6 1.6 0 1 0 -3.2 0 Z M 13.4 18 a 1.6 1.6 0 1 0 3.2 0 a 1.6 1.6 0 1 0 -3.2 0 Z"; }
+    if root.name == "grip4": Dots { fill: root.color; commands: "M 7.4 9 a 1.6 1.6 0 1 0 3.2 0 a 1.6 1.6 0 1 0 -3.2 0 Z M 13.4 9 a 1.6 1.6 0 1 0 3.2 0 a 1.6 1.6 0 1 0 -3.2 0 Z M 7.4 15 a 1.6 1.6 0 1 0 3.2 0 a 1.6 1.6 0 1 0 -3.2 0 Z M 13.4 15 a 1.6 1.6 0 1 0 3.2 0 a 1.6 1.6 0 1 0 -3.2 0 Z"; }
+    if root.name == "grip-row": Dots { fill: root.color; commands: "M 10 8 a 2 2 0 1 0 4 0 a 2 2 0 1 0 -4 0 Z M 10 16 a 2 2 0 1 0 4 0 a 2 2 0 1 0 -4 0 Z"; }
+    if root.name == "grip-col": Dots { fill: root.color; commands: "M 6 12 a 2 2 0 1 0 4 0 a 2 2 0 1 0 -4 0 Z M 14 12 a 2 2 0 1 0 4 0 a 2 2 0 1 0 -4 0 Z"; }
+    if root.name == "more-horizontal": Dots { fill: root.color; commands: "M 3.8 12 a 1.2 1.2 0 1 0 2.4 0 a 1.2 1.2 0 1 0 -2.4 0 Z M 10.8 12 a 1.2 1.2 0 1 0 2.4 0 a 1.2 1.2 0 1 0 -2.4 0 Z M 17.8 12 a 1.2 1.2 0 1 0 2.4 0 a 1.2 1.2 0 1 0 -2.4 0 Z"; }
     if root.name == "toggle": Path {
         width: 100%; height: 100%;
         viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
@@ -79,22 +55,16 @@ export component Icon {
     }
     if root.name == "wavy-underline": Rectangle {
         width: 100%; height: 100%;
-        Path {
-            width: 100%; height: 100%;
-            viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
-            fill: transparent;
+        Lines {
+            size: root.size;
+            thick: root.size / 12;
             stroke: root.color;
-            stroke-width: root.size / 12;
-            stroke-line-cap: round;
             commands: "M 6 4 v 7 a 5 5 0 0 0 10 0 V 4";
         }
-        Path {
-            width: 100%; height: 100%;
-            viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
-            fill: transparent;
+        Lines {
+            size: root.size;
+            thick: root.size * 1.6 / 24;
             stroke: root.color;
-            stroke-width: root.size * 1.6 / 24;
-            stroke-line-cap: round;
             commands: "M 4 19.5 c 1.2 -1.5 2.4 -1.5 3.6 0 s 2.4 1.5 3.6 0 s 2.4 -1.5 3.6 0 s 2.4 1.5 3.6 0";
         }
     }
@@ -114,17 +84,10 @@ export component Icon {
         vertical-alignment: center;
     }
 
-    if !root.is-special: Path {
-        width: 100%;
-        height: 100%;
-        viewbox-x: 0;
-        viewbox-y: 0;
-        viewbox-width: 24;
-        viewbox-height: 24;
-        fill: transparent;
+    if !root.is-special: Lines {
+        size: root.size;
+        thick: root.size / 12;
         stroke: root.color;
-        stroke-width: root.size / 12;
-        stroke-line-cap: round;
         commands:
             root.name == "new" ? "M 14 2 H 6 a 2 2 0 0 0 -2 2 v 16 a 2 2 0 0 0 2 2 h 12 a 2 2 0 0 0 2 -2 V 8 l -6 -6 Z M 14 2 v 6 h 6 M 12 12 v 6 M 9 15 h 6"
             : root.name == "open" ? "M 3 7 a 2 2 0 0 1 2 -2 h 4 l 2 2 h 8 a 2 2 0 0 1 2 2 v 7 a 2 2 0 0 1 -2 2 H 5 a 2 2 0 0 1 -2 -2 V 7 Z"

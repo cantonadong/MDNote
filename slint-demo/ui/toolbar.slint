@@ -73,6 +73,9 @@ export component Toolbar inherits Rectangle {
     background: Theme.content-bg;
 
     HorizontalLayout {
+        // The line below is not part of it.
+        y: 0px;
+        height: parent.height - 1px;
         padding-left: 10px;
         padding-right: 10px;
         spacing: 2px;

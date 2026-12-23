@@ -1133,6 +1133,33 @@ impl ElementCx<'_, '_> {
             let transform =
                 self.transform * Affine::translate((pos.x * self.scale, pos.y * self.scale));
 
+            // MDNote patch: Blink draws these itself, in whole pixels from the font's ascent
+            // (LayoutListMarker, ListMarkerPainter).
+            if let Marker::Char(shape @ ('•' | '◦' | '▪')) = marker
+                && let Some(line) = layout.lines().next()
+            {
+                // Of Segoe UI, not of the font the marker would be written in.
+                let font = self.style.clone_font_size().used_size().px() as f64;
+                let ascent = (font * self.scale * 1.0791).round();
+                let offset = (ascent * 2. / 3.).floor();
+                let size = ((offset + 1.) / 2.).floor();
+                let whole = self.transform.translation();
+                let content = whole.x + (pos.x - x_offset as f64) * self.scale;
+                let baseline = whole.y + pos.y * self.scale + line.metrics().baseline as f64;
+                let inset = (item_layout.padding.left + item_layout.border.left) as f64 * self.scale;
+                let x = (content - inset - offset - 7.).round();
+                let y = (baseline - ascent).round() + ((ascent - offset) * 1.5).floor() + 1.;
+                let rect = Rect::new(x, y, x + size, y + size);
+                let color = self.style.get_inherited_text().color.as_srgb_color();
+                let at = Affine::IDENTITY;
+                match shape {
+                    '•' => scene.fill(Fill::NonZero, at, color, None, &rect.to_ellipse()),
+                    '▪' => scene.fill(Fill::NonZero, at, color, None, &rect),
+                    _ => scene.stroke(&Stroke::new(1.), at, color, None, &rect.inset(-0.5).to_ellipse()),
+                }
+                return;
+            }
+
             let mut draw_text_context = self.context.draw_text_context.borrow_mut();
             crate::text::stroke_text(
                 scene,
