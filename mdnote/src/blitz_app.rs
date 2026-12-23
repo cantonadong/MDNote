@@ -1152,7 +1152,7 @@ fn scripted(ui: &BlitzWindow, state: &mut State, command: &str, rest: &str) -> u
 /// real notes.
 fn is_test_copy(path: &Path) -> bool {
     let full = |p: &Path| std::fs::canonicalize(p).ok();
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../build/slint-workspace");
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../build/test-workspace");
     // What does not exist yet is judged by its folder.
     let Some(path) = full(path).or_else(|| full(path.parent()?)) else { return false };
     [full(&workspace), full(&std::env::temp_dir())].into_iter().flatten().any(|dir| path.starts_with(dir))

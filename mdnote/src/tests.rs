@@ -300,7 +300,7 @@ fn edit(document: &mut Document, random: &mut Random) {
 fn files() -> Vec<String> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut files = vec![SAMPLE.to_owned(), NESTED.to_owned()];
-    for folder in ["docs", "build/slint-workspace"] {
+    for folder in ["docs", "build/test-workspace"] {
         for entry in std::fs::read_dir(root.join(folder)).into_iter().flatten().flatten() {
             if entry.path().extension().is_some_and(|e| e == "md") {
                 files.push(std::fs::read_to_string(entry.path()).unwrap());
@@ -567,7 +567,6 @@ fn written_like_the_old_app() {
 #[test]
 fn random_paragraphs_survive_saving() {
     let mut random = Random(7);
-    let mut dump = String::new();
     for round in 0..4000 * rounds() {
         let mut document = Document::parse("前\n\nx\n\n后\n".into());
         let block = std::sync::Arc::make_mut(&mut document.blocks[1]);
@@ -580,7 +579,6 @@ fn random_paragraphs_survive_saving() {
         // `serialize` reads the result back itself and refuses anything that differs.
         let saved = serialize(&document).unwrap_or_else(|e| panic!("round {round}: {e}: {:?}", document.blocks[1].text));
         assert!(saved.starts_with("前\n\n") && saved.ends_with("\n\n后\n"), "{saved:?}");
-        dump.push_str(&format!("{}\u{1}{}\u{2}", saved, Document::parse(saved.clone()).blocks[1].html().0));
         // Saving what was read again changes nothing.
         let mut again = Document::parse(saved.clone());
         assert_eq!(again.blocks.len(), 3, "{saved:?}");
@@ -589,10 +587,6 @@ fn random_paragraphs_survive_saving() {
         let mut third = Document::parse(second.clone());
         std::sync::Arc::make_mut(&mut third.blocks[1]).source = None;
         assert_eq!(serialize(&third).unwrap(), second, "round {round}");
-    }
-    // For tools/check-markdown-it.cjs, which reads the same text with the old app's parser.
-    if let Ok(path) = std::env::var("MDNOTE_TEST_DUMP") {
-        std::fs::write(path, dump).unwrap();
     }
 }
 

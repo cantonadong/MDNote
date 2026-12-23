@@ -1290,7 +1290,7 @@ mod tests {
     mod menu {
         use super::*;
 
-        const EDITOR: &str = include_str!("../../../frontend/src/lib/components/Editor.svelte");
+        const EDITOR: &str = include_str!("../../old/Editor.svelte");
 
         fn handler(name: &str) -> &'static str {
             EDITOR.split_once(&format!("function {name}(")).unwrap().1.split("\n  function ").next().unwrap()
@@ -1325,7 +1325,7 @@ mod tests {
 
         #[test]
         fn whole_table_hover_menu_offers_add_or_delete_index_column() {
-            let labels = include_str!("../../../frontend/src/lib/i18n.svelte.ts");
+            let labels = include_str!("../../old/i18n.svelte.ts");
             for s in [
                 "handleFormatIcon === \"table\"",
                 "handleTableHasIndexColumn()",

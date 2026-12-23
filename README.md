@@ -158,12 +158,12 @@ Requirements: Windows 10/11, Rust with the `stable-x86_64-pc-windows-gnu` toolch
 
 ```powershell
 .\build.bat              # builds build\bin\MDNote.exe and replaces the one that is there
-.\slint-demo\test.ps1    # runs the tests
+.\mdnote\test.ps1        # runs the tests
 ```
 
 The app is written in Rust, with Slint for the window and Blitz for the document. It uses no
-WebView. Three files of the former Svelte frontend remain under `frontend/src`: the build
-takes the editor's styles from them, and a test the texts.
+WebView. The source is in `mdnote`; `mdnote/old` holds three files of the 2.5 frontend: the build
+takes the editor's styles from them, and tests the texts.
 
 ## License
 

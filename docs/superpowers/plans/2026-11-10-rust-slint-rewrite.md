@@ -258,3 +258,5 @@ Files: `slint-demo/src/sync.rs`, `slint-demo/src/export.rs`, `slint-demo/src/upd
 ### 2026-12-24 切换为正式版
 
 用户验收通过并要求切换。保存限制只对自动测试和脚本驱动的运行保留；正式运行可写真实笔记，笔记根目录找不到时不清空已打开的标签。`build.bat` 改为编译 Rust 版，不再强制结束运行中的程序。旧版 Go 和 Svelte 源码已移除（见提交 f28432e 及更早的历史），只留编译和测试要读的 `app.css`、`Editor.svelte`、`i18n.svelte.ts`。`tools/check-markdown-it.cjs` 需要旧前端的依赖，要用时从历史里取出。
+
+之后源码目录 `slint-demo` 改名为 `mdnote`，`build/slint-workspace` 改名为 `build/test-workspace`，旧前端留用的三个文件移到 `mdnote/old`。以上记录里的旧名字未改。

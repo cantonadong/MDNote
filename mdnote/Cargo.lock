@@ -2979,23 +2979,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "mdnote-core"
-version = "0.1.0"
-dependencies = [
- "base64 0.23.1",
- "chrono",
- "percent-encoding",
- "quick-xml 0.38.4",
- "serde",
- "serde_json",
- "sha2",
- "spellbook",
- "ureq",
- "windows",
-]
-
-[[package]]
-name = "mdnote-slint-demo"
+name = "mdnote"
 version = "3.0.0"
 dependencies = [
  "anyrender",
@@ -3022,6 +3006,22 @@ dependencies = [
  "slint-build",
  "unicode-segmentation",
  "url",
+ "windows",
+]
+
+[[package]]
+name = "mdnote-core"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "chrono",
+ "percent-encoding",
+ "quick-xml 0.38.4",
+ "serde",
+ "serde_json",
+ "sha2",
+ "spellbook",
+ "ureq",
  "windows",
 ]
 

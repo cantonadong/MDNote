@@ -2698,7 +2698,7 @@ pub(super) fn connect(ui: &BlitzWindow, state: &Rc<RefCell<State>>) {
 }
 
 /// Tests and scripted runs write only copies, never the user's notes.
-const READ_ONLY_COPY: &str = "测试运行只写入 build\\slint-workspace 和临时文件夹内的副本";
+const READ_ONLY_COPY: &str = "测试运行只写入 build\\test-workspace 和临时文件夹内的副本";
 
 fn guarded() -> bool {
     cfg!(any(test, debug_assertions)) || std::env::var_os("MDNOTE_BLITZ_SCRIPT").is_some()

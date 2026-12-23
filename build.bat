@@ -3,11 +3,11 @@ setlocal
 
 cd /d "%~dp0"
 set "TARGET=%~dp0build\bin\MDNote.exe"
-set "BUILT=%~dp0slint-demo\target\release\mdnote-slint-demo.exe"
+set "BUILT=%~dp0mdnote\target\release\mdnote.exe"
 if not defined LLVM_BIN set "LLVM_BIN=D:\Program\llvm-mingw\bin"
 set "PATH=%LLVM_BIN%;%PATH%"
 set "RUSTFLAGS=-C linker=ld.lld.exe -C linker-flavor=ld -C link-self-contained=yes"
-set "CARGO_TARGET_DIR=%~dp0slint-demo\target"
+set "CARGO_TARGET_DIR=%~dp0mdnote\target"
 
 where cargo.exe >nul 2>nul
 if errorlevel 1 (
@@ -22,7 +22,7 @@ if errorlevel 1 (
 
 echo [1/2] Building...
 rem Built before anything is closed: a failed build leaves the running program alone.
-pushd slint-demo
+pushd mdnote
 cargo +stable-x86_64-pc-windows-gnu build --release
 set "RESULT=%ERRORLEVEL%"
 popd

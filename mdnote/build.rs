@@ -84,13 +84,13 @@ fn main() {
     resources();
 
     // Reuse the current editor's stylesheet so the Blitz view matches the existing look.
-    // The old frontend stays as the visual reference until replacement sign-off (see spec).
-    let frontend = Path::new("../frontend/src");
-    let app_css = frontend.join("app.css");
-    let editor = frontend.join("lib/components/Editor.svelte");
+    // `old` keeps what is still read of the Svelte frontend of 2.5.
+    let old = Path::new("old");
+    let app_css = old.join("app.css");
+    let editor = old.join("Editor.svelte");
     println!("cargo:rerun-if-changed={}", app_css.display());
     println!("cargo:rerun-if-changed={}", editor.display());
-    let mut css = fs::read_to_string(&app_css).expect("read frontend/src/app.css");
+    let mut css = fs::read_to_string(&app_css).expect("read old/app.css");
     css.push('\n');
     let editor = fs::read_to_string(&editor).expect("read Editor.svelte");
     // Task checkboxes are spans in the Blitz DOM (Stylo's servo build leaves `appearance`
