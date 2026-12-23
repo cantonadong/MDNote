@@ -678,7 +678,7 @@ fn enter_and_joining() {
     let back = |d: &Document| d.delete_backward(d.selection).unwrap();
     let s = String::from;
     assert_eq!(run("## ab", 0, 2, &split), [(h(), s("ab")), (p(), s(""))]);
-    assert_eq!(run("## ab", 0, 1, &split), [(h(), s("a")), (h(), s("b"))]);
+    assert_eq!(run("## ab", 0, 1, &split), [(h(), s("a")), (p(), s("b"))]);
     assert_eq!(run("## ab", 0, 0, &split), [(p(), s("")), (h(), s("ab"))]);
     assert_eq!(run("## ab\n\nc", 1, 0, &back), [(h(), s("abc"))]);
     assert_eq!(run("<p data-mdnote-empty=\"true\"></p>\n\n## c", 1, 0, &back), [(h(), s("c"))]);

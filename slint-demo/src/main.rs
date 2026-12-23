@@ -22,6 +22,7 @@ mod storage;
 mod tests;
 mod text;
 mod tiptap_dom;
+mod typing;
 
 slint::include_modules!();
 

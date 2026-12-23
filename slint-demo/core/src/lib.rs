@@ -38,3 +38,5 @@ pub mod outline;
 pub mod search;
 /// Word count (wordcount.ts).
 pub mod wordcount;
+/// Typed web and mail addresses (linkifyjs).
+pub mod linkify;

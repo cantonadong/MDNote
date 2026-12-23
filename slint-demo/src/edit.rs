@@ -59,7 +59,7 @@ impl<'a> Draft<'a> {
     }
 
     /// The kind of the container at `path`; `None` for the document itself.
-    fn container(&self, path: &[usize]) -> Option<&Kind> {
+    pub(crate) fn container(&self, path: &[usize]) -> Option<&Kind> {
         (!path.is_empty()).then(|| &self.get(path).kind)
     }
 
@@ -126,7 +126,7 @@ impl<'a> Draft<'a> {
     }
 
     /// Deletes everything between two ordered positions; returns where the caret goes.
-    fn delete(&mut self, a: Pos, b: Pos) -> Result<Pos, ReadOnly> {
+    pub(crate) fn delete(&mut self, a: Pos, b: Pos) -> Result<Pos, ReadOnly> {
         let order: Vec<(BlockId, bool, usize)> =
             leaves(&self.blocks).iter().map(|l| (l.id, l.kind.is_text(), l.text.len())).collect();
         let index = |id| order.iter().position(|l| l.0 == id).ok_or(ReadOnly);
@@ -409,7 +409,7 @@ impl<'a> Draft<'a> {
     }
 
     /// Enter with a collapsed caret.
-    fn enter(&mut self, caret: Pos) -> Result<Pos, ReadOnly> {
+    pub(crate) fn enter(&mut self, caret: Pos) -> Result<Pos, ReadOnly> {
         let path = self.path(caret.block)?;
         let (index, parent) = (path[path.len() - 1], &path[..path.len() - 1]);
         let leaf = self.get(&path).clone();
@@ -499,15 +499,14 @@ impl<'a> Draft<'a> {
                 _ => {}
             }
         }
-        // After the end of a heading comes a paragraph; before its start, too.
+        // What a heading is split into goes on as a paragraph; so does an empty line before it.
         let left = leaf.text.slice(0, caret.offset);
         let right = leaf.text.slice(caret.offset, leaf.text.len());
         let (new, old_is_right) = if left.is_empty() && !right.is_empty() {
             (self.paragraph(left), true)
         } else {
             self.edit(&path).text = left;
-            let kind = if right.is_empty() { Kind::Paragraph } else { leaf.kind.clone() };
-            (self.block(kind, right, Vec::new()), false)
+            (self.paragraph(right), false)
         };
         let after = Pos { block: if old_is_right { leaf.id } else { new.id }, offset: 0 };
         let mut second = path.clone();
@@ -808,7 +807,8 @@ impl Document {
         let mut position = start;
         for line in text[start..].split_inclusive('\n') {
             let old = [selection.anchor.offset, selection.focus.offset];
-            if position <= b.offset && (position < b.offset || position == start) {
+            // Taking tabs out includes the line that the selection ends at the start of.
+            if position < b.offset || position == start || (out && position == b.offset) {
                 if out {
                     let cut = if line.starts_with('\t') {
                         1
