@@ -551,10 +551,8 @@ fn round_layout_to_device_pixels(tree: &mut LayoutPassState<'_>, root: taffy::No
         l.size.height = ey - ry;
         l.scrollbar_size.width = r(u.scrollbar_size.width);
         l.scrollbar_size.height = r(u.scrollbar_size.height);
-        l.border.left = r(x + u.border.left) - rx;
-        l.border.right = ex - r(x + u.size.width - u.border.right);
-        l.border.top = r(y + u.border.top) - ry;
-        l.border.bottom = ey - r(y + u.size.height - u.border.bottom);
+        // Lines are whole device pixels, rounded down as in Chromium, wherever they are.
+        l.border = u.border.map(|v| if v > 0.0 { (v * dpr + 0.01).floor().max(1.0) / dpr } else { v });
         l.padding.left = r(x + u.padding.left) - rx;
         l.padding.right = ex - r(x + u.size.width - u.padding.right);
         l.padding.top = r(y + u.padding.top) - ry;

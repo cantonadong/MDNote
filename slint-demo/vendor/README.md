@@ -15,7 +15,8 @@ Each change is marked `MDNote patch` in the source.
   that share the paint geometry. `src/render/border.rs`: collapsed table borders snapped to device pixels from the
   table's unrounded position. `src/render.rs`: inline text drawn at its unrounded (subpixel)
   position. `src/render.rs`: elements above the viewport are culled
-  (upstream counted their position twice and painted all of them).
+  (upstream counted their position twice and painted all of them). `src/gradient.rs`: the
+  lengths of a radial gradient's stops scaled to device pixels.
 - `blitz-dom` 0.3.0-beta.4 — `src/layout/construct.rs`, `src/layout/inline.rs`,
   `src/node/node.rs`: non-atomic inline elements reserve their inline-start/end
   margin + border + padding with zero-height Parley inline boxes (id = node id | bit 63), which
@@ -24,7 +25,8 @@ Each change is marked `MDNote patch` in the source.
   padding is not.
   `src/resolve.rs`: relayout until `overflow: auto` boxes that overflow have their scrollbar
   gutter (`LayoutData::scrollbars`); layout rounded to the device pixel grid with LayoutUnit-like
-  (1/64 px) truncation instead of whole CSS px, recording the subpixel remainder for text.
+  (1/64 px) truncation instead of whole CSS px, recording the subpixel remainder for text;
+  borders are whole device pixels wide wherever they are.
   `src/node/node.rs`: collapsed-border table cells flagged so their borders are not counted twice.
   `src/document.rs`: recascade on scale change (border widths snap to device pixels).
 - `stylo_taffy` 0.3.0-beta.4 — `src/wrapper.rs`: `overflow: auto` only reserves a gutter once

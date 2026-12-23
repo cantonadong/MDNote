@@ -64,6 +64,8 @@ html, body { height: auto; overflow: visible; }
    the editor pane that is this document's viewport; the host sets the variable. */
 .editor-content-col-wrapper { padding-bottom: var(--mdnote-30vh, 30vh); }
 .tiptap .mdnote-composing { text-decoration: underline; }
+/* While a cell is measured the notice has no baseline, and room would be left below it. */
+.editor-content-col .tiptap figure.mdnote-image figcaption[data-role=missing] { vertical-align: top; }
 /* Blitz hands decorations on to inline elements only, not to the blocks inside. */
 .editor-content-col .tiptap ul[data-type=taskList] li[data-checked=true] > div :is(p, h1, h2, h3, h4, h5, h6) { text-decoration: line-through; }
 
