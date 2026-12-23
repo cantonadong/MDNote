@@ -18,7 +18,7 @@ use crate::{
     typing::Typed,
 };
 use overlay::{Overlay, Unit};
-pub use shell::{averaged, shrunk};
+pub use shell::averaged;
 use shell::{Shell, with_app};
 use pictures::{Resize, Source};
 use spelling::Spelling;
