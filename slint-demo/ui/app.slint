@@ -645,9 +645,10 @@ export component BlitzWindow inherits Window {
                             }
                         }
                         if root.has-caret && root.editor-focused && root.blink: Rectangle {
-                            x: root.caret-x * 1px;
+                            // Whole device pixels.
+                            x: round(root.caret-x * Theme.scale) / Theme.scale * 1px;
                             y: root.caret-y * 1px;
-                            width: 1px;
+                            width: max(1, round(Theme.scale)) / Theme.scale * 1px;
                             height: root.caret-height * 1px;
                             background: Theme.text-primary;
                         }

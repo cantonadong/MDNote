@@ -751,7 +751,18 @@ fn flush(ui: &BlitzWindow, state: &mut State) {
 fn show_caret(ui: &BlitzWindow, state: &mut State, place: Option<Place>) {
     let visible = state.composition.is_some() || (state.document.selection.collapsed() && state.cells().is_none());
     let zoom = state.zoom();
-    let caret = place.and_then(|p| state.view.caret(p)).map(|c| Caret { x: c.x * zoom, y: c.y * zoom, height: c.height * zoom });
+    let scale = ui.window().scale_factor();
+    let caret = place.and_then(|p| {
+        let line = state.view.caret(p)?;
+        // Chromium's is as high as the font's letters reach, not as the line.
+        let (size, _) = state.view.font(p.block)?;
+        let code = state.document.find(p.block).is_some_and(|b| matches!(b.kind, Kind::Code(_)));
+        let (up, down) = if code { (0.928, 0.234) } else { (1.0791, 0.251) };
+        let device = size * zoom * scale;
+        let height = ((device * up).round() + (device * down).round()) / scale;
+        let y = line.y * zoom + (line.height * zoom - height) / 2.;
+        Some(Caret { x: line.x * zoom, y: (y * scale).round() / scale, height })
+    });
     ui.set_has_caret(caret.is_some() && visible);
     if let Some(caret) = &caret {
         ui.set_caret_x(caret.x);
