@@ -330,6 +330,7 @@ fn dpi(hwnd: HWND) -> u32 {
     }
 }
 
+/// Takes over the least size of the window and what it needs to be in front.
 pub fn install_foreground(hwnd: HWND) -> io::Result<()> {
     if mode(hwnd).is_some() {
         return Ok(());
@@ -545,6 +546,20 @@ fn hit_test(r: RECT, x: i32, y: i32, dpi: u32) -> u32 {
     }
 }
 
+/// The size of an ordinary window around `client`.
+fn framed(hwnd: HWND, mut client: RECT) -> (i32, i32) {
+    unsafe {
+        let _ = AdjustWindowRectExForDpi(
+            &mut client,
+            WINDOW_STYLE(GetWindowLongW(hwnd, GWL_STYLE) as u32),
+            false,
+            WINDOW_EX_STYLE(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32),
+            dpi(hwnd),
+        );
+    }
+    (client.right - client.left, client.bottom - client.top)
+}
+
 unsafe extern "system" fn window_proc(
     hwnd: HWND,
     msg: u32,
@@ -585,6 +600,21 @@ unsafe extern "system" fn window_proc(
                     };
                     return LRESULT(hit as isize);
                 }
+                // winit asks for the size there is whenever the layout changes, and adds a frame
+                // to it, which there is none of now.
+                WM_WINDOWPOSCHANGING if lp.0 != 0 => {
+                    let pos = &mut *(lp.0 as *mut WINDOWPOS);
+                    let mut client = RECT::default();
+                    if pos.flags.contains(SWP_NOMOVE)
+                        && !pos.flags.contains(SWP_NOSIZE)
+                        && GetClientRect(hwnd, &mut client).is_ok()
+                    {
+                        let framed = framed(hwnd, client);
+                        if (pos.cx, pos.cy) == framed {
+                            pos.flags |= SWP_NOSIZE;
+                        }
+                    }
+                }
                 WM_GETMINMAXINFO if lp.0 != 0 => {
                     let result = DefSubclassProc(hwnd, msg, wp, lp);
                     let d = dpi(hwnd) as i32;
@@ -600,6 +630,17 @@ unsafe extern "system" fn window_proc(
         let result = DefSubclassProc(hwnd, msg, wp, lp);
         if let Some(state) = mode(hwnd) {
             match msg {
+                // Not left to winit, which resizes the window with every change of its limits.
+                WM_GETMINMAXINFO if lp.0 != 0 && state.ordinary.get().is_none() => {
+                    let d = dpi(hwnd) as i32;
+                    let least = RECT {
+                        right: 900 * d / 96,
+                        bottom: 600 * d / 96,
+                        ..Default::default()
+                    };
+                    let (x, y) = framed(hwnd, least);
+                    (*(lp.0 as *mut MINMAXINFO)).ptMinTrackSize = POINT { x, y };
+                }
                 WM_SIZE | WM_WINDOWPOSCHANGED | WM_DPICHANGED if state.ordinary.get().is_some() => {
                     state.edges(hwnd)
                 }

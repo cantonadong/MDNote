@@ -83,8 +83,9 @@ export component BlitzWindow inherits Window {
     in property <string> window-title: "MDNote";
     preferred-width: 1280px;
     preferred-height: 800px;
-    min-width: root.foreground ? 320px : 900px;
-    min-height: root.foreground ? 360px : 600px;
+    // The least size is platform.rs's to set: Slint and winit resize the window over theirs.
+    min-width: 0px;
+    min-height: 0px;
     background: Theme.content-bg;
     default-font-family: "Segoe UI";
     default-font-size: 14px;

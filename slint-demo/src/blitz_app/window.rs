@@ -86,15 +86,8 @@ impl State {
     pub fn toggle_foreground(&mut self, ui: &BlitzWindow) {
         let Some(hwnd) = window_handle(ui) else { return };
         let on = !ui.get_foreground();
-        let least = |on: bool| {
-            let size = if on { (320., 360.) } else { (900., 600.) };
-            ui.window().with_winit_window(|w| w.set_min_inner_size(Some(winit::dpi::LogicalSize::new(size.0, size.1))));
-        };
         let lang = self.shell.lang;
         let result = platform::install_foreground(hwnd).and_then(|_| {
-            if on {
-                least(true);
-            }
             let (left, right) = if on { (ui.get_sidebar_size() as f64, ui.get_outline_size() as f64) } else { (0., 0.) };
             platform::update_foreground(hwnd, left, right, on, on, lang)
         });
@@ -102,7 +95,6 @@ impl State {
             Ok(()) => ui.set_foreground(on),
             Err(error) => self.shell.say(error.to_string()),
         }
-        least(ui.get_foreground());
         self.repaint = true;
     }
 

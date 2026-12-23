@@ -791,7 +791,7 @@ fn debug_output(ui: &BlitzWindow, state: &mut State) {
 /// `dump PATH` (last frame as raw RGBA), `quit`; `type TEXT` (one key per character),
 /// `key [ctrl+][shift+]NAME`, `preedit TEXT` / `commit TEXT` (input method), `text PATH` (the
 /// status line), `times PATH` (key-to-frame log), `do NAME` (a button), `open PATH`, `tree PATH`,
-/// `find TEXT`, `click|right|double X Y` (anywhere in the window), `keys TEXT` (to what has the
+/// `find TEXT`, `click|right|double|press|over|release X Y` (anywhere in the window), `keys TEXT` (to what has the
 /// focus), `shot PATH` (the window as raw RGBA). Steps are 100 ms apart unless `wait`ed.
 fn run_script(
     weak: slint::Weak<BlitzWindow>,
@@ -834,6 +834,12 @@ fn run_script(
                     let _ = window.dispatch_event_with_result(Event::PointerPressed { position, button });
                     let _ = window.dispatch_event_with_result(Event::PointerReleased { position, button });
                 }
+            }
+            "press" | "release" => {
+                use slint::platform::{PointerEventButton::Left as button, WindowEvent as Event};
+                let position = slint::LogicalPosition::new(num(1), num(2));
+                let event = if command == "press" { Event::PointerPressed { position, button } } else { Event::PointerReleased { position, button } };
+                let _ = ui.window().dispatch_event_with_result(event);
             }
             "over" => {
                 let position = slint::LogicalPosition::new(num(1), num(2));
@@ -1321,7 +1327,12 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
 
     let weak = ui.as_weak();
     let data = state.clone();
+    let mut maximize = maximized;
     ui.window().on_winit_window_event(move |_, event| {
+        // Not before the first frame, with which the window gets its ordinary size.
+        if matches!(event, WindowEvent::RedrawRequested) && std::mem::take(&mut maximize) {
+            slint::Timer::single_shot(std::time::Duration::ZERO, || shell::with_window(|ui| ui.window().set_maximized(true)));
+        }
         let (Some(ui), Ok(mut state)) = (weak.upgrade(), data.try_borrow_mut()) else {
             return EventResult::Propagate;
         };
@@ -1419,9 +1430,6 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
         // Tabs, toolbar and status bar; the side panels as they start.
         ui.window().set_size(slint::LogicalSize::new(w, h));
     }
-    if maximized {
-        ui.window().set_maximized(true);
-    }
 
     // Loaded images (from the loader thread) repaint the page.
     let weak = ui.as_weak();
@@ -1460,6 +1468,14 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
         );
         run_script(ui.as_weak(), state.clone(), steps, 0, 500);
     }
+    slint::Timer::single_shot(std::time::Duration::ZERO, || {
+        shell::with_window(|ui| {
+
+            if let Some(hwnd) = shell::window_handle(ui) {
+                let _ = mdnote_core::platform::install_foreground(hwnd);
+            }
+        });
+    });
     ui.run()?;
     Ok(())
 }
