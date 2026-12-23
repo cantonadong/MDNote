@@ -279,7 +279,9 @@ impl Shell {
         let settings = allowed(read);
         if settings.root_dir != wanted {
             // Its drive may only be away: what was open must not be forgotten.
-            trouble = Some(format!("{wanted}: {READ_ONLY_COPY}"));
+            let lang = Lang::resolve(&settings.language, &system);
+            let why = if guarded() { READ_ONLY_COPY } else { lang.pick("找不到笔记根目录", "Notes root folder not found") };
+            trouble = Some(format!("{wanted}: {why}"));
         }
         if !settings.root_dir.is_empty() {
             // Moves the pictures of old versions.
@@ -2695,16 +2697,22 @@ pub(super) fn connect(ui: &BlitzWindow, state: &Rc<RefCell<State>>) {
     });
 }
 
-/// During development only copies are written, never the user's notes.
-const READ_ONLY_COPY: &str = "开发版只写入 build\\slint-workspace 和临时文件夹内的副本";
+/// Tests and scripted runs write only copies, never the user's notes.
+const READ_ONLY_COPY: &str = "测试运行只写入 build\\slint-workspace 和临时文件夹内的副本";
 
-fn may_write(path: &Path) -> bool {
-    is_test_copy(path)
+fn guarded() -> bool {
+    cfg!(any(test, debug_assertions)) || std::env::var_os("MDNOTE_BLITZ_SCRIPT").is_some()
 }
 
-/// Everything that changes notes starts from the root, so this keeps to copies.
+fn may_write(path: &Path) -> bool {
+    !guarded() || is_test_copy(path)
+}
+
+/// Everything that changes notes starts from the root: without one that is there (or, in a
+/// test, is a copy) nothing is changed.
 pub(super) fn allowed(mut settings: Settings) -> Settings {
-    if !may_write(Path::new(&settings.root_dir)) {
+    let root = Path::new(&settings.root_dir);
+    if !may_write(root) || !root.is_dir() {
         settings.root_dir.clear();
     }
     settings

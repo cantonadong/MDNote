@@ -153,50 +153,17 @@ Available settings include:
 
 ## Build From Source
 
-### Requirements
-
-- Windows 10/11
-- Go
-- Node.js and npm
-- Wails CLI v2
-
-### Install Dependencies
+Requirements: Windows 10/11, Rust with the `stable-x86_64-pc-windows-gnu` toolchain, and
+[llvm-mingw](https://github.com/mstorsjo/llvm-mingw) (set `LLVM_BIN` to its `bin` directory).
 
 ```powershell
-cd frontend
-npm install
+.\build.bat              # builds build\bin\MDNote.exe and replaces the one that is there
+.\slint-demo\test.ps1    # runs the tests
 ```
 
-### Run Checks
-
-```powershell
-cd frontend
-npm run check
-```
-
-### Build Windows Executable
-
-```powershell
-wails build
-```
-
-The executable is generated at:
-
-```text
-build/bin/MDNote.exe
-```
-
-## Development Notes
-
-The app is built with:
-
-- Wails
-- Go
-- Svelte
-- TypeScript
-- Tiptap / ProseMirror
-
-Generated Wails bindings live under `frontend/src/lib/wailsjs`.
+The app is written in Rust, with Slint for the window and Blitz for the document. It uses no
+WebView. Three files of the former Svelte frontend remain under `frontend/src`: the build
+takes the editor's styles from them, and a test the texts.
 
 ## License
 

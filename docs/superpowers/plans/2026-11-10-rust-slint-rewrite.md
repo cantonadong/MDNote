@@ -254,3 +254,7 @@ Files: `slint-demo/src/sync.rs`, `slint-demo/src/export.rs`, `slint-demo/src/upd
 **仍未验证**：真实中文输入法；真实 InfiniCloud；TouchDict 在窗口最前时的真实取词；从 2.5 真实复制表格；连续 8 小时运行。
 
 **验收目录**：工作树 `build/wt/l` 的 `build/slint-workspace/acceptance-4`。
+
+### 2026-12-24 切换为正式版
+
+用户验收通过并要求切换。保存限制只对自动测试和脚本驱动的运行保留；正式运行可写真实笔记，笔记根目录找不到时不清空已打开的标签。`build.bat` 改为编译 Rust 版，不再强制结束运行中的程序。旧版 Go 和 Svelte 源码已移除（见提交 f28432e 及更早的历史），只留编译和测试要读的 `app.css`、`Editor.svelte`、`i18n.svelte.ts`。`tools/check-markdown-it.cjs` 需要旧前端的依赖，要用时从历史里取出。
