@@ -65,6 +65,8 @@ struct CellPress {
     choosing: bool,
 }
 
+const FADE: std::time::Duration = std::time::Duration::from_millis(120);
+
 #[derive(Default)]
 pub struct Tabling {
     /// The table with the pointer, its row and column, and what is under the pointer.
@@ -78,6 +80,8 @@ pub struct Tabling {
     /// The menu of the chosen cells: shown, and whether it stays until the pointer moves.
     menu: bool,
     pinned: bool,
+    /// Since when the bars of a picture are fading away.
+    leaving: Option<std::time::Instant>,
     hiding: slint::Timer,
     /// What the row or column menu is for.
     target: Option<(BlockId, usize)>,
@@ -939,7 +943,24 @@ impl State {
                 _ => {}
             }
         }
-        for a in self.picture_bars() {
+        let bars = self.picture_bars();
+        if bars.is_empty() {
+            // They fade away where they were.
+            use slint::Model;
+            let last: Vec<TableBit> = self.shell.shown_bits.iter().filter(|b| b.kind == 13).collect();
+            let since = *self.over.table.leaving.get_or_insert_with(std::time::Instant::now);
+            if !last.is_empty() && since.elapsed() < FADE {
+                if last.iter().any(|b| !b.lit) {
+                    slint::Timer::single_shot(FADE, || shell::with_app(|ui, state| state.place_table(ui)));
+                }
+                bits.extend(last.into_iter().map(|b| TableBit { lit: true, ..b }));
+            } else if last.is_empty() {
+                self.over.table.leaving = None;
+            }
+        } else {
+            self.over.table.leaving = None;
+        }
+        for a in bars {
             let at = |v: f32| v * zoom;
             let (x, y, width, height) = (at(a.x), at(a.y), at(a.width), at(a.height));
             bits.push(TableBit { kind: 13, lit: false, x, y, width, height, text: Default::default() });

@@ -54,6 +54,7 @@ export component HintArea inherits TouchArea {
     changed mouse-y => {
         if self.has-hover { Tips.follow(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
     }
+    changed hint => { if self.has-hover && Tips.text != "" { Tips.text = root.hint; } }
     changed pressed => { if self.pressed { Tips.hide(); } }
 }
 
