@@ -536,7 +536,20 @@ impl State {
                 let Some(column) = self.view.column(place) else { return };
                 let x = goal.unwrap_or(column);
                 self.goal_x = Some(x);
-                self.view.line_move(place, key == NamedKey::ArrowUp, x)
+                let up = key == NamedKey::ArrowUp;
+                let mut next = self.view.line_move(place, up, x);
+                // With Ctrl, on to the next paragraph.
+                while ctrl && let Some(at) = next.filter(|n| n.block == place.block && n.offset != place.offset) {
+                    let (from, to) = (at.offset.min(place.offset), at.offset.max(place.offset));
+                    if block.text.slice(from, to).text().contains('\n') {
+                        break;
+                    }
+                    match self.view.line_move(at, up, x) {
+                        Some(further) if further != at => next = Some(further),
+                        _ => break,
+                    }
+                }
+                next
             }
             NamedKey::PageUp | NamedKey::PageDown => {
                 let Some(caret) = self.view.caret(place) else { return };
@@ -1417,6 +1430,17 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
             if beyond != 0. {
                 state.view.scroll_by(beyond);
                 refresh(&ui, state);
+                // And goes on while the pointer stays there.
+                let weak = ui.as_weak();
+                let data = data_for_repeat.clone();
+                state.repeat.start(slint::TimerMode::SingleShot, std::time::Duration::from_millis(50), move || {
+                    let held = data.try_borrow().ok().filter(|s| s.dragging && s.composition.is_none()).map(|s| (s.pointer, s.zoom()));
+                    if let (Some(ui), Some(((x, y), zoom))) = (weak.upgrade(), held) {
+                        ui.invoke_pointer(x * zoom, y * zoom, 1, false);
+                    }
+                });
+            } else {
+                state.repeat.stop();
             }
         }
         let end = match state.view.hit(x, y) {

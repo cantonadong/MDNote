@@ -123,6 +123,8 @@ pub struct BlitzDomPainter<'dom, 'a> {
     pub(crate) draw_text_context: RefCell<DrawTextContext>,
     /// Cached selection ranges for O(1) lookup: node_id -> (start_offset, end_offset)
     pub(crate) selection_ranges: HashMap<NodeId, (usize, usize)>,
+    /// Where the selection ends (MDNote patch).
+    pub(crate) selection_last: Option<NodeId>,
 
     // Pre-computed `Scene`s for each CustomWidget
     pub(crate) custom_widget_scenes: &'a CustomWidgetSceneMap,
@@ -139,8 +141,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         initial_y: f64,
         custom_widget_scenes: &'a CustomWidgetSceneMap,
     ) -> Self {
-        let selection_ranges: HashMap<NodeId, (usize, usize)> = dom
-            .get_text_selection_ranges()
+        let ranges = dom.get_text_selection_ranges();
+        let selection_last = ranges.last().map(|range| range.0);
+        let selection_ranges: HashMap<NodeId, (usize, usize)> = ranges
             .into_iter()
             .map(|(node_id, start, end)| (node_id, (start, end)))
             .collect();
@@ -163,6 +166,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             layer_manager,
             draw_text_context: RefCell::new(DrawTextContext::default()),
             selection_ranges,
+            selection_last,
             custom_widget_scenes,
         }
     }
@@ -994,13 +998,14 @@ impl ElementCx<'_, '_> {
                     code = n.element_data().is_some_and(|e| &*e.name.local == "pre");
                     node = n.parent.and_then(|id| self.context.dom.get_node(id));
                 }
+                let goes_on = self.context.selection_last != Some(self.node.id) && !text_layout.text.is_empty() && sel_end >= text_layout.text.len();
                 let active = crate::SELECTION_ACTIVE.load(std::sync::atomic::Ordering::Relaxed);
                 let (back, front) = match (code, active) {
                     (true, _) => (Color::from_rgb8(0x37, 0x6b, 0xce), Color::WHITE),
                     (_, true) => (Color::from_rgb8(0x33, 0x67, 0xd1), Color::WHITE),
                     _ => (Color::from_rgb8(0xc8, 0xc8, 0xc8), Color::from_rgb8(0x32, 0x32, 0x32)),
                 };
-                let boxes = crate::text::draw_text_selection(scene, &text_layout.layout, transform, sel_start, sel_end, back);
+                let boxes = crate::text::draw_text_selection(scene, &text_layout.layout, transform, sel_start, sel_end, back, goes_on);
                 (front, boxes)
             });
 

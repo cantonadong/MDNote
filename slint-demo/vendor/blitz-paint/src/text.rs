@@ -547,6 +547,7 @@ fn flush_line_decorations(
     win_ascent_ratios: &mut WinAscentCache,
     inline_root_id: NodeId,
     line_baseline: f32,
+    color: Option<Color>,
 ) {
     // Draw innermost boxes first so ancestors' decorations paint on top, matching the
     // per-run drawing order this replaced (`stack.iter().rev()`).
@@ -572,7 +573,7 @@ fn flush_line_decorations(
         if width <= 0.0 {
             continue;
         }
-        let brush = anyrender::Paint::from(deco.color);
+        let brush = anyrender::Paint::from(color.unwrap_or(deco.color));
 
         // `text-decoration-inset` shortens (or, when negative, extends) the line from the
         // inline-start/end edges. Percentages resolve against the decoration line length
@@ -890,7 +891,19 @@ pub(crate) fn stroke_text<'a>(
             win_ascent_ratios,
             inline_root_id,
             line.metrics().baseline,
+            None,
         );
+        // MDNote patch: over the selection they have the colour of its text.
+        if let Some((color, boxes)) = selected.filter(|_| !deco_boxes.is_empty()) {
+            let baseline = line.metrics().baseline;
+            for (_, x0, x1) in boxes.iter().filter(|b| b.0 == line_index) {
+                let reach = 400.0 * scale;
+                let part = Rect::new(*x0, baseline as f64 - reach, *x1, baseline as f64 + reach);
+                scene.push_clip_layer(Fill::NonZero, transform, &part);
+                flush_line_decorations(scene, transform, scale, deco_boxes, win_ascent_ratios, inline_root_id, baseline, Some(*color));
+                scene.pop_layer();
+            }
+        }
     }
 }
 
@@ -903,14 +916,20 @@ pub(crate) fn draw_text_selection(
     selection_start: usize,
     selection_end: usize,
     color: Color,
+    goes_on: bool,
 ) -> Vec<(usize, f64, f64)> {
     let anchor = Cursor::from_byte_index(layout, selection_start, Affinity::Downstream);
     let focus = Cursor::from_byte_index(layout, selection_end, Affinity::Downstream);
     let selection = Selection::new(anchor, focus);
 
+    // Chromium shows the end of a block that the selection goes beyond as a space.
+    let last = layout.len().saturating_sub(1);
+    let size = layout.get(last).and_then(|line| line.runs().last().map(|run| run.font_size() as f64));
+    let space = if goes_on { size.unwrap_or(0.0) * 0.274 } else { 0.0 };
     let mut boxes = Vec::new();
     selection.geometry_with(layout, |rect, line_idx| {
-        let rect = kurbo::Rect::new(rect.x0, rect.y0, rect.x1, rect.y1);
+        let more = if line_idx == last { space } else { 0.0 };
+        let rect = kurbo::Rect::new(rect.x0, rect.y0, rect.x1 + more, rect.y1);
         scene.fill(Fill::NonZero, transform, color, None, &rect);
         boxes.push((line_idx, rect.x0, rect.x1));
     });

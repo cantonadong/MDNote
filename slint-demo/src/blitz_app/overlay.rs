@@ -512,7 +512,7 @@ impl State {
         self.over.menu = Some(row);
         let zoom = self.zoom();
         let left = (self.column().x - MARGIN + 4.) * zoom;
-        let top = (area.y + area.height.min(button)) * zoom + 2.;
+        let top = (area.y + area.height.min(button) + (area.height - button).max(0.) / 2.) * zoom + 2.;
         ui.set_block_items(entries(self.shell.lang, 0..TYPES.len()));
         ui.set_block_is_table(index.is_some());
         ui.set_block_has_index(index == Some(true));
@@ -1049,7 +1049,7 @@ impl State {
 
         let hinting = self.hinting();
         if hinting {
-            let block = self.document.selection.focus.block;
+            let block = self.document.selection.anchor.block;
             let caret = self.view.caret(Place { block, offset: 0, upstream: false });
             if let Some((caret, (size, weight))) = caret.zip(self.view.font(block)) {
                 ui.set_hint_x(caret.x * zoom);
@@ -1086,7 +1086,9 @@ impl State {
         if focused && !busy && self.over.all != Some(selection) && !selection.collapsed() && self.foreign.is_none() && ui.get_popup().is_empty() {
             let span: Vec<_> = self.document.span(selection).iter().map(|(b, from, to)| (b.id, *from, *to)).collect();
             if let Some((left, right)) = self.view.text_extent(&span) {
-                let start = span.iter().find(|(_, from, to)| from < to).map(|(id, from, _)| (*id, *from));
+                // Above where the selection starts, even if that is the end of a line.
+                let first = span.first().filter(|(id, ..)| self.document.find(*id).is_some_and(|b| b.kind.is_text()));
+                let start = first.or(span.iter().find(|(_, from, to)| from < to)).map(|(id, from, _)| (*id, *from));
                 let top = start.and_then(|(block, offset)| self.view.caret(Place { block, offset, upstream: false }));
                 toolbar = top.map(|top| ((left + right) / 2., top.y));
             }
@@ -1179,12 +1181,13 @@ impl State {
         Some(self.shell.lang.text(&format!("block.{key}")).into())
     }
 
-    /// Whether the placeholder shows: with the caret in a top-level block that is empty.
+    /// Whether the placeholder shows: with the selection starting in a top-level block that is empty.
     fn hinting(&self) -> bool {
-        if self.composition.is_some() || self.foreign.is_some() || !self.document.selection.collapsed() {
+        if self.composition.is_some() || self.foreign.is_some() {
             return false;
         }
-        let caret = blocks::find(&self.document.blocks, self.document.selection.focus.block);
+        // Also while selecting from there.
+        let caret = blocks::find(&self.document.blocks, self.document.selection.anchor.block);
         let Some(block) = caret.map(|path| &self.document.blocks[path[0]]) else { return false };
         let empty = leaves_of(block).iter().all(|l| l.kind.is_text() && !matches!(l.kind, Kind::Code(_)) && l.text.is_empty());
         empty && !matches!(block.kind, Kind::Table { .. })
