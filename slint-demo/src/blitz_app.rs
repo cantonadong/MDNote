@@ -1,28 +1,95 @@
-//! `--blitz` entry: validates Blitz rendering, hit testing, selection and caret placement inside
-//! Slint before the editing core is moved onto it. Read-only: nothing here writes the note.
+//! `--blitz` entry: the native editor. Input goes to the block model (blocks.rs); Blitz shows the
+//! result. Text blocks can be edited, everything else is still read-only.
 
 use crate::{
     BlitzWindow,
-    blitz_view::{BarHit, BlitzView, ScrollbarPart},
-    document::Document,
-    storage,
+    blitz_view::{BarHit, BlitzView, Hit, Place, ScrollbarPart},
+    blocks::{self, Document, Mark, Marks, Pos, ReadOnly, Revision, Rich, Selection, Splice, Underline},
+    markdown_out, storage,
 };
 use blitz_dom::NodeId;
-use slint::ComponentHandle;
-use std::{cell::RefCell, path::PathBuf, rc::Rc, time::Instant};
+use slint::{
+    ComponentHandle,
+    winit_030::{
+        EventResult, WinitWindowAccessor,
+        winit::{
+            self,
+            event::{Ime, WindowEvent},
+            keyboard::{Key, ModifiersState, NamedKey},
+        },
+    },
+};
+use std::{
+    cell::RefCell,
+    path::{Path, PathBuf},
+    rc::Rc,
+    time::Instant,
+};
+
+const READ_ONLY: &str = "选区包含暂不支持编辑的内容（只读），未作修改";
+
+/// One end of a mouse selection.
+#[derive(Clone, Copy, PartialEq)]
+enum End {
+    Text(Pos),
+    /// Inside a read-only block: can be selected and copied, not edited.
+    ReadOnly(NodeId, usize),
+}
+
+/// An input method's pending text. It exists in the view only, never in the model or history.
+struct Composition {
+    /// Takes the view back to the model.
+    revert: Vec<Splice>,
+    caret: Place,
+}
 
 struct State {
+    document: Document,
     view: BlitzView,
-    anchor: Option<(NodeId, usize)>,
-    focus: Option<(NodeId, usize)>,
+    path: PathBuf,
+    /// Development safety: only copies inside the test workspace may be written.
+    writable: bool,
+    /// Set while the selection has an end in read-only content; the model's selection is then
+    /// not what is shown.
+    foreign: Option<(End, End)>,
+    /// The caret belongs to the end of a soft-wrapped line.
+    upstream: bool,
+    /// Column that up/down aim for, view x.
+    goal_x: Option<f32>,
+    /// Formatting switched on or off for the next typed text.
+    typing: Option<Marks>,
+    composition: Option<Composition>,
     dragging: bool,
-    label: String,
+    modifiers: ModifiersState,
+    clipboard: Option<arboard::Clipboard>,
+    /// The clipboard's sequence number after the last copy from here, and that text with its
+    /// formatting.
+    copied: Option<(u32, Vec<Rich>)>,
+    notice: Option<String>,
+    /// What the next redraw has to do.
+    repaint: bool,
+    reveal: bool,
+    moved: bool,
+    ime_allowed: bool,
+    timing: Option<Timing>,
+    verify: bool,
     dumped: Option<(f32, f32)>,
     /// The scrollbar part being pressed (editor pane or in-document).
     bar_press: Option<BarPress>,
     pointer: (f32, f32),
     /// Chromium's press-and-hold auto-repeat for arrows and track (250 ms, then every 50 ms).
     repeat: slint::Timer,
+}
+
+/// Debug figures (MDNOTE_DEBUG_TIMING): milliseconds of the last edit, layout and paint, and
+/// every key-to-frame time for the log.
+#[derive(Default)]
+struct Timing {
+    input: Option<Instant>,
+    edit: f64,
+    layout: f64,
+    paint: f64,
+    log: Vec<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -62,53 +129,529 @@ fn hover_bar(ui: &BlitzWindow, state: &mut State, hit: Option<BarHit>) -> bool {
     state.view.set_bar_state(hit, None)
 }
 
-/// Runs scripted input step `i` after `delay_ms`, through the same callbacks as real input.
-/// Steps (logical px): `move|down|drag|up X Y`, `leave`, `wheel X Y DX DY`, `wait MS`,
-/// `dump PATH` (last frame as raw RGBA), `quit`. Steps are 100 ms apart unless `wait`ed.
-fn run_script(
-    weak: slint::Weak<BlitzWindow>,
-    state: Rc<RefCell<State>>,
-    steps: Rc<Vec<String>>,
-    i: usize,
-    delay_ms: u64,
-) {
-    slint::Timer::single_shot(std::time::Duration::from_millis(delay_ms), move || {
-        let Some(ui) = weak.upgrade() else { return };
-        let Some(step) = steps.get(i) else { return };
-        let words: Vec<&str> = step.split_whitespace().collect();
-        let num = |k: usize| words.get(k).and_then(|w| w.parse::<f32>().ok()).unwrap_or(0.);
-        let mut next = 100;
-        match words.first().copied() {
-            Some("move") => ui.invoke_pointer(num(1), num(2), 3, false),
-            Some("down") => ui.invoke_pointer(num(1), num(2), 0, false),
-            Some("drag") => ui.invoke_pointer(num(1), num(2), 1, false),
-            Some("up") => ui.invoke_pointer(num(1), num(2), 2, false),
-            Some("leave") => ui.invoke_pointer(-1., -1., 4, false),
-            Some("wheel") => ui.invoke_scrolled(num(1), num(2), num(3), num(4)),
-            Some("wait") => next = num(1) as u64,
-            Some("dump") => {
-                if let (Some(path), Ok(state)) = (words.get(1), state.try_borrow()) {
-                    state.view.dump_frame(path);
-                }
-                next = 0;
-            }
-            Some("quit") => {
-                let _ = slint::quit_event_loop();
-                return;
-            }
-            _ => {}
+/// Asks for one repaint. The work happens when the window is redrawn, after all input that is
+/// already waiting, so any number of requests in between cost a single frame.
+fn refresh(ui: &BlitzWindow, state: &mut State) {
+    state.repaint = true;
+    ui.window().request_redraw();
+}
+
+/// Only the caret moved; the page stays as painted.
+fn refresh_caret(ui: &BlitzWindow, state: &mut State) {
+    state.moved = true;
+    ui.window().request_redraw();
+}
+
+impl State {
+    fn place(&self) -> Option<Place> {
+        if let Some(composition) = &self.composition {
+            return Some(composition.caret);
         }
-        run_script(weak, state, steps, i + 1, next);
+        let focus = self.document.selection.focus;
+        let index = self.document.index(focus.block)?;
+        let block = &self.document.blocks[index];
+        (self.foreign.is_none() && block.editable()).then(|| Place {
+            index,
+            offset: focus.offset.min(block.text.len()),
+            upstream: self.upstream,
+        })
+    }
+
+    /// Paints the current selection. Node ids change with edits, so this follows every one.
+    fn show_selection(&mut self) {
+        let range = if self.composition.is_some() {
+            None
+        } else if let Some((anchor, focus)) = self.foreign {
+            let point = |state: &mut Self, end: End| match end {
+                End::ReadOnly(node, offset) => Some((node, offset)),
+                End::Text(pos) => {
+                    let index = state.document.index(pos.block)?;
+                    state.view.text_point(index, pos.offset, false)
+                }
+            };
+            point(self, anchor).zip(point(self, focus))
+        } else if self.document.selection.collapsed() {
+            None
+        } else {
+            self.document.span(self.document.selection).and_then(|span| {
+                // Blocks without text (images) at the ends have no position; go inwards.
+                let start = (span.start..=span.end).find_map(|i| {
+                    self.view.text_point(i, if i == span.start { span.from } else { 0 }, false)
+                });
+                let end = (span.start..=span.end).rev().find_map(|i| {
+                    let whole = self.document.blocks[i].text.len();
+                    self.view.text_point(i, if i == span.end { span.to } else { whole }, true)
+                });
+                start.zip(end)
+            })
+        };
+        self.view.select(range);
+    }
+
+    fn cancel_composition(&mut self) -> bool {
+        let Some(composition) = self.composition.take() else { return false };
+        for splice in &composition.revert {
+            self.view.apply(splice, None);
+        }
+        self.show_selection();
+        true
+    }
+
+    /// Carries out an edit in the model and the view.
+    fn edit(&mut self, revision: Result<Revision, ReadOnly>, merge: bool) -> bool {
+        let started = Instant::now();
+        let revision = match revision {
+            Ok(revision) if self.foreign.is_none() => revision,
+            _ => {
+                self.notice = Some(READ_ONLY.into());
+                return false;
+            }
+        };
+        let splices = revision.splices.clone();
+        self.document.commit(revision, merge);
+        self.follow(&splices);
+        if let Some(timing) = &mut self.timing {
+            timing.edit = started.elapsed().as_secs_f64() * 1000.;
+        }
+        true
+    }
+
+    fn follow(&mut self, splices: &[Splice]) {
+        for splice in splices {
+            self.view.apply(splice, None);
+        }
+        self.notice = None;
+        self.typing = None;
+        self.goal_x = None;
+        self.upstream = false;
+        self.reveal = true;
+        self.repaint = true;
+        self.show_selection();
+        if self.verify && !splices.is_empty() {
+            self.verify_layout();
+        }
+    }
+
+    /// Debug aid (MDNOTE_VERIFY_LAYOUT): the page after an edit against one built from scratch.
+    fn verify_layout(&mut self) {
+        if let Some(message) = self.view.compare(&self.document.blocks) {
+            eprintln!("layout mismatch: {message}");
+            self.notice = Some(format!("增量排版不一致：{message}"));
+        }
+    }
+
+    fn marks(&self) -> Marks {
+        self.typing.clone().unwrap_or_else(|| self.document.marks_for(self.document.selection))
+    }
+
+    fn insert(&mut self, text: &str, merge: bool) {
+        let revision = self.document.replace(self.document.selection, text, &self.marks());
+        self.edit(revision, merge);
+    }
+
+    fn enter(&mut self) {
+        // Formatting carries on in the new paragraph, links do not.
+        let marks = Marks { link: None, ..self.marks() };
+        let revision = self.document.split(self.document.selection);
+        if self.edit(revision, false) {
+            let focus = self.document.selection.focus;
+            let empty = self.document.index(focus.block).is_some_and(|i| self.document.blocks[i].text.is_empty());
+            self.typing = (empty && marks != Marks::default()).then_some(marks);
+        }
+    }
+
+    fn toggle(&mut self, mark: Mark) {
+        let selection = self.document.selection;
+        if selection.collapsed() && self.foreign.is_none() {
+            let mut marks = self.marks();
+            if !marks.code {
+                marks.set(mark, !marks.has(mark));
+                self.typing = Some(marks);
+            }
+            return;
+        }
+        let revision = self.document.toggle_mark(selection, mark);
+        self.edit(revision, false);
+    }
+
+    /// Shows the input method's pending text in place of the selection.
+    fn compose(&mut self, text: &str, cursor: Option<(usize, usize)>) {
+        if text.is_empty() {
+            if self.cancel_composition() {
+                self.repaint = true;
+            }
+            return;
+        }
+        let revision = if self.foreign.is_some() {
+            Err(ReadOnly)
+        } else {
+            self.document.replace(self.document.selection, text, &self.marks())
+        };
+        let Ok(revision) = revision else {
+            self.notice = Some(READ_ONLY.into());
+            return;
+        };
+        let Some(splice) = revision.splices.first() else { return };
+        let end = revision.after.focus.offset;
+        let start = end - text.len();
+        // Text changes within one block replace each other; anything else starts over.
+        let simple = |s: &Splice| s.removed.len() == 1 && s.inserted.len() == 1;
+        if !self.composition.as_ref().is_some_and(|c| c.revert.iter().all(simple)) {
+            self.cancel_composition();
+        }
+        self.view.apply(splice, Some((start, end)));
+        let at = cursor.map_or(text.len(), |c| c.1).min(text.len());
+        self.composition = Some(Composition {
+            revert: vec![Splice {
+                parent: None,
+                at: splice.at,
+                removed: splice.inserted.clone(),
+                inserted: splice.removed.clone(),
+            }],
+            caret: Place { index: splice.at, offset: start + at, upstream: false },
+        });
+        self.show_selection();
+        self.reveal = true;
+        self.repaint = true;
+    }
+
+    /// Moves the caret, or the selection's end with `extend`.
+    fn go(&mut self, place: Place, extend: bool) {
+        let pos = Pos { block: self.document.blocks[place.index].id, offset: place.offset };
+        let selection = &mut self.document.selection;
+        let had = !selection.collapsed() || self.foreign.is_some();
+        if !extend {
+            selection.anchor = pos;
+        }
+        selection.focus = pos;
+        self.foreign = None;
+        self.upstream = place.upstream;
+        self.typing = None;
+        self.reveal = true;
+        self.moved = true;
+        if had || extend {
+            self.repaint = true;
+            self.show_selection();
+        }
+    }
+
+    fn move_caret(&mut self, key: NamedKey, ctrl: bool, extend: bool) {
+        let goal = self.goal_x.take();
+        let selection = self.document.selection;
+        if let (false, false, Some(span)) = (extend, selection.collapsed(), self.document.span(selection)) {
+            let (index, offset) = match key {
+                NamedKey::ArrowLeft => (span.start, span.from),
+                NamedKey::ArrowRight => (span.end, span.to),
+                _ => (usize::MAX, 0),
+            };
+            if self.document.blocks.get(index).is_some_and(|b| b.editable()) {
+                return self.go(Place { index, offset, upstream: false }, false);
+            }
+        }
+        let blocks = &self.document.blocks;
+        let editable = |mut range: &mut dyn Iterator<Item = usize>| Iterator::find(&mut range, |i| blocks[*i].editable());
+        let first = |index| Place { index, offset: 0, upstream: false };
+        let last = |index: usize| Place { index, offset: blocks[index].text.len(), upstream: false };
+        let Some(index) = self.document.index(selection.focus.block) else { return };
+        let place = Place {
+            index,
+            offset: selection.focus.offset.min(blocks[index].text.len()),
+            upstream: self.upstream,
+        };
+        if ctrl && matches!(key, NamedKey::Home | NamedKey::End) {
+            let target = if key == NamedKey::Home {
+                editable(&mut (0..blocks.len())).map(first)
+            } else {
+                editable(&mut (0..blocks.len()).rev()).map(last)
+            };
+            return target.into_iter().for_each(|p| self.go(p, extend));
+        }
+        let target = match key {
+            NamedKey::ArrowLeft if place.offset > 0 && blocks[index].editable() => {
+                let text = blocks[index].text.text();
+                Some(Place { index, offset: blocks::previous_grapheme(&text, place.offset), upstream: false })
+            }
+            NamedKey::ArrowLeft => editable(&mut (0..index).rev()).map(last),
+            NamedKey::ArrowRight if place.offset < blocks[index].text.len() => {
+                let text = blocks[index].text.text();
+                Some(Place { index, offset: blocks::next_grapheme(&text, place.offset), upstream: false })
+            }
+            NamedKey::ArrowRight => editable(&mut (index + 1..blocks.len())).map(first),
+            NamedKey::Home => self.view.line_edge(place, false),
+            NamedKey::End => self.view.line_edge(place, true),
+            NamedKey::ArrowUp | NamedKey::ArrowDown => {
+                let Some(caret) = self.view.caret(place) else { return };
+                let x = goal.unwrap_or(caret.x);
+                self.goal_x = Some(x);
+                self.view.line_move(place, key == NamedKey::ArrowUp, x)
+            }
+            NamedKey::PageUp | NamedKey::PageDown => {
+                let Some(caret) = self.view.caret(place) else { return };
+                let x = goal.unwrap_or(caret.x);
+                self.goal_x = Some(x);
+                let page = self.view.page_height() * if key == NamedKey::PageUp { -1. } else { 1. };
+                self.view.scroll_by(page);
+                self.repaint = true;
+                let y = caret.y.clamp(0., self.view.height());
+                match self.view.hit(x, y) {
+                    Some(Hit::Text(place)) => Some(place),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(place) = target {
+            self.go(place, extend);
+        }
+    }
+
+    fn select_all(&mut self) {
+        self.document.select_all();
+        self.foreign = None;
+        // A read-only block has no text in the model; alone, it would look like a caret.
+        if let [only] = self.document.blocks.as_slice() {
+            if !only.editable() {
+                let ends = self.view.text_point(0, 0, false).zip(self.view.text_point(0, 0, true));
+                self.foreign = ends.map(|(a, b)| (End::ReadOnly(a.0, a.1), End::ReadOnly(b.0, b.1)));
+            }
+        }
+        self.typing = None;
+        self.repaint = true;
+        self.moved = true;
+        self.show_selection();
+    }
+
+    fn copy(&mut self) -> bool {
+        let selection = self.document.selection;
+        let mut parts = Vec::new();
+        let mut text = String::new();
+        if self.foreign.is_some() {
+            text = self.view.selected_text();
+        } else if let Some(span) = self.document.span(selection).filter(|_| !selection.collapsed()) {
+            let blocks = &self.document.blocks[span.start..=span.end];
+            if blocks.iter().all(|b| b.editable()) {
+                for (i, block) in blocks.iter().enumerate() {
+                    let from = if i == 0 { span.from } else { 0 };
+                    let to = if i + 1 == blocks.len() { span.to } else { block.text.len() };
+                    parts.push(block.text.slice(from, to));
+                }
+                text = parts.iter().map(Rich::text).collect::<Vec<_>>().join("\n");
+            } else {
+                text = self.view.selected_text();
+            }
+        }
+        if text.is_empty() && parts.len() < 2 {
+            return false;
+        }
+        let done = self.clipboard.as_mut().is_some_and(|c| c.set_text(text.replace('\n', "\r\n")).is_ok());
+        if done {
+            self.copied = (!parts.is_empty()).then(|| (clipboard_number(), parts));
+        } else {
+            self.notice = Some("写入剪贴板失败".into());
+        }
+        done
+    }
+
+    fn paste(&mut self, plain: bool) {
+        let Some(text) = self.clipboard.as_mut().and_then(|c| c.get_text().ok()) else { return };
+        let text = text.replace("\r\n", "\n");
+        let parts = match &self.copied {
+            Some((number, parts)) if !plain && *number == clipboard_number() => parts.clone(),
+            _ => blocks::paragraphs(&text, &self.marks()),
+        };
+        if parts.iter().all(Rich::is_empty) {
+            return;
+        }
+        let revision = self.document.replace_rich(self.document.selection, &parts);
+        self.edit(revision, false);
+    }
+
+    /// Whether the note's own file now holds everything. Not so after a conflict: then the
+    /// window has to stay, or nobody would learn where the changes went.
+    fn save(&mut self) -> bool {
+        if !self.writable {
+            self.notice = Some("开发版只保存 build\\slint-workspace 内的副本，未写入".into());
+            return false;
+        }
+        if !self.document.dirty() {
+            return true;
+        }
+        let result = markdown_out::serialize(&self.document).and_then(|content| {
+            storage::save(&self.path, &content, &self.document.saved)
+                .map(|path| (content, path))
+                .map_err(|e| e.to_string())
+        });
+        match result {
+            Ok((content, path)) => {
+                self.document.mark_saved(content);
+                self.notice = Some(if path == self.path {
+                    "已保存".into()
+                } else {
+                    format!("文件已被其他程序修改，你的内容另存为 {}", path.display())
+                });
+                std::mem::replace(&mut self.path, path) == self.path
+            }
+            Err(error) => {
+                self.notice = Some(format!("保存失败，修改仍保留：{error}"));
+                false
+            }
+        }
+    }
+
+    fn undo(&mut self, redo: bool) {
+        let splices = if redo { self.document.redo() } else { self.document.undo() };
+        if !splices.is_empty() {
+            self.foreign = None;
+            self.follow(&splices);
+        }
+    }
+}
+
+/// Changes whenever any program writes to the clipboard.
+fn clipboard_number() -> u32 {
+    unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+}
+
+/// Handles a pressed key; returns whether the editor used it.
+fn key(state: &mut State, logical: &Key, text: Option<&str>) -> bool {
+    // While composing, keys belong to the input method.
+    if state.composition.is_some() {
+        return false;
+    }
+    let (ctrl, shift, alt) =
+        (state.modifiers.control_key(), state.modifiers.shift_key(), state.modifiers.alt_key());
+    if ctrl && !alt {
+        if let Key::Character(letter) = logical {
+            match (letter.to_lowercase().as_str(), shift) {
+                ("s", false) => {
+                    state.save();
+                }
+                ("s", true) => state.toggle(Mark::Strike),
+                ("z", redo) => state.undo(redo),
+                ("y", _) => state.undo(true),
+                ("b", _) => state.toggle(Mark::Bold),
+                ("i", _) => state.toggle(Mark::Italic),
+                ("u", _) => state.toggle(Mark::Underline(Underline::Solid)),
+                ("a", _) => state.select_all(),
+                ("c", _) => {
+                    state.copy();
+                }
+                ("x", _) => {
+                    if state.copy() {
+                        let revision = state.document.delete_backward(state.document.selection);
+                        state.edit(revision, false);
+                    }
+                }
+                ("v", plain) => state.paste(plain),
+                _ => return false,
+            }
+            return true;
+        }
+    }
+    match logical {
+        Key::Named(NamedKey::Backspace) => {
+            let revision = state.document.delete_backward(state.document.selection);
+            state.edit(revision, false);
+        }
+        Key::Named(NamedKey::Delete) => {
+            let revision = state.document.delete_forward(state.document.selection);
+            state.edit(revision, false);
+        }
+        Key::Named(NamedKey::Enter) if shift => state.insert("\n", false),
+        Key::Named(NamedKey::Enter) => state.enter(),
+        Key::Named(
+            named @ (NamedKey::ArrowLeft
+            | NamedKey::ArrowRight
+            | NamedKey::ArrowUp
+            | NamedKey::ArrowDown
+            | NamedKey::Home
+            | NamedKey::End
+            | NamedKey::PageUp
+            | NamedKey::PageDown),
+        ) => state.move_caret(*named, ctrl, shift),
+        _ => match text {
+            Some(text)
+                if ctrl == alt && !state.modifiers.super_key() && !text.is_empty() && !text.chars().any(char::is_control) =>
+            {
+                state.insert(text, true);
+            }
+            _ => return false,
+        },
+    }
+    true
+}
+
+/// Applies pending changes to the window; runs once per redraw.
+fn flush(ui: &BlitzWindow, state: &mut State) {
+    let (repaint, moved) = (std::mem::take(&mut state.repaint), std::mem::take(&mut state.moved));
+    if !repaint && !moved {
+        return;
+    }
+    let started = Instant::now();
+    state.view.layout();
+    let place = state.place();
+    let scrolled = std::mem::take(&mut state.reveal) && place.is_some_and(|p| state.view.reveal(p));
+    let laid_out = started.elapsed();
+    if repaint || scrolled {
+        let frame = state.view.render();
+        ui.set_frame(frame);
+        ui.set_content_height(state.view.content_height());
+        ui.set_scroll_y(state.view.scroll_y());
+        debug_output(ui, state);
+    }
+    if let Some(timing) = &mut state.timing {
+        timing.layout = laid_out.as_secs_f64() * 1000.;
+        timing.paint = (started.elapsed() - laid_out).as_secs_f64() * 1000.;
+        if let Some(input) = timing.input.take() {
+            timing.log.push(format!(
+                "{:.3}\t{:.3}\t{:.3}\t{:.3}",
+                input.elapsed().as_secs_f64() * 1000.,
+                timing.edit,
+                timing.layout,
+                timing.paint
+            ));
+        }
+    }
+    show_caret(ui, state, place);
+    let dirty = state.document.dirty();
+    let name = state.path.file_stem().unwrap_or_default().to_string_lossy();
+    ui.set_window_title(format!("{}{name} · MDNote · 原生重写开发版", if dirty { "● " } else { "" }).into());
+    let mut status = state.notice.clone().unwrap_or_else(|| {
+        format!("{} · {}", state.path.display(), if dirty { "未保存" } else { "已保存" })
+    });
+    if let Some(t) = &state.timing {
+        status.push_str(&format!(" · 编辑 {:.1} 排版 {:.1} 绘制 {:.1} ms", t.edit, t.layout, t.paint));
+    }
+    ui.set_status(status.into());
+}
+
+fn show_caret(ui: &BlitzWindow, state: &mut State, place: Option<Place>) {
+    let visible = state.composition.is_some() || state.document.selection.collapsed();
+    let caret = place.and_then(|p| state.view.caret(p));
+    ui.set_has_caret(caret.is_some() && visible);
+    if let Some(caret) = &caret {
+        ui.set_caret_x(caret.x);
+        ui.set_caret_y(caret.y);
+        ui.set_caret_height(caret.height);
+        ui.invoke_show_caret();
+    }
+    let allowed = place.is_some() && ui.get_editor_focused();
+    ui.window().with_winit_window(|window| {
+        if std::mem::replace(&mut state.ime_allowed, allowed) != allowed {
+            window.set_ime_allowed(allowed);
+        }
+        if let Some(caret) = &caret {
+            window.set_ime_cursor_area(
+                winit::dpi::LogicalPosition::new(caret.x, caret.y + ui.get_area_y()),
+                winit::dpi::LogicalSize::new(2., caret.height),
+            );
+        }
     });
 }
 
-fn refresh(ui: &BlitzWindow, state: &mut State) {
-    let started = Instant::now();
-    let frame = state.view.render();
-    let elapsed = started.elapsed();
+fn debug_output(ui: &BlitzWindow, state: &mut State) {
     if let Ok(path) = std::env::var("MDNOTE_BLITZ_FULL") {
-        // Once per scale/content height: the dump's own viewport change requests a redraw,
-        // which would otherwise loop here forever and starve the event loop.
+        // Once per scale/content height, not on every frame.
         let key = (ui.window().scale_factor(), state.view.content_height());
         if state.dumped != Some(key) {
             state.dumped = Some(key);
@@ -120,29 +663,134 @@ fn refresh(ui: &BlitzWindow, state: &mut State) {
             .unwrap_or_else(|_| ".tiptap > *, .tiptap table, .tiptap td, .tiptap th".into());
         let _ = std::fs::write(path, state.view.layout_report(&selector));
     }
-    ui.set_frame(frame);
-    ui.set_content_height(state.view.content_height());
-    ui.set_scroll_y(state.view.scroll_y());
-    caret(ui, state);
-    ui.set_status(
-        format!(
-            "{} · Blitz CPU 渲染 {:.1} ms · 只读验证，不写入文件",
-            state.label,
-            elapsed.as_secs_f64() * 1000.
-        )
-        .into(),
-    );
 }
 
-fn caret(ui: &BlitzWindow, state: &State) {
-    let caret = state.focus.and_then(|(node, offset)| state.view.caret(node, offset));
-    ui.set_has_caret(caret.is_some());
-    if let Some(caret) = caret {
-        ui.set_caret_x(caret.x);
-        ui.set_caret_y(caret.y);
-        ui.set_caret_height(caret.height);
-        ui.set_blink(true);
+/// Runs scripted input step `i` after `delay_ms`, through the same code as real input.
+/// Steps (logical px): `move|down|drag|up X Y`, `leave`, `wheel X Y DX DY`, `wait MS`,
+/// `dump PATH` (last frame as raw RGBA), `quit`; `type TEXT` (one key per character),
+/// `key [ctrl+][shift+]NAME`, `preedit TEXT` / `commit TEXT` (input method), `text PATH` (the
+/// status line), `times PATH` (key-to-frame log). Steps are 100 ms apart unless `wait`ed.
+fn run_script(
+    weak: slint::Weak<BlitzWindow>,
+    state: Rc<RefCell<State>>,
+    steps: Rc<Vec<String>>,
+    i: usize,
+    delay_ms: u64,
+) {
+    slint::Timer::single_shot(std::time::Duration::from_millis(delay_ms), move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let Some(step) = steps.get(i) else { return };
+        let (command, rest) = step.split_once(' ').unwrap_or((step, ""));
+        let words: Vec<&str> = step.split_whitespace().collect();
+        let num = |k: usize| words.get(k).and_then(|w| w.parse::<f32>().ok()).unwrap_or(0.);
+        let mut next = 100;
+        match command {
+            "move" => ui.invoke_pointer(num(1), num(2), 3, false),
+            "down" => ui.invoke_pointer(num(1), num(2), 0, false),
+            "drag" => ui.invoke_pointer(num(1), num(2), 1, false),
+            "up" => ui.invoke_pointer(num(1), num(2), 2, false),
+            "leave" => ui.invoke_pointer(-1., -1., 4, false),
+            "wheel" => ui.invoke_scrolled(num(1), num(2), num(3), num(4)),
+            "wait" => next = num(1) as u64,
+            "quit" => {
+                let _ = slint::quit_event_loop();
+                return;
+            }
+            _ => {
+                let mut state = state.borrow_mut();
+                let state = &mut *state;
+                next = scripted(&ui, state, command, rest);
+            }
+        }
+        run_script(weak, state, steps, i + 1, next);
+    });
+}
+
+fn scripted(ui: &BlitzWindow, state: &mut State, command: &str, rest: &str) -> u64 {
+    match command {
+        "type" => {
+            // One character per frame, so every key's time is measured.
+            for ch in rest.chars() {
+                let text = ch.to_string();
+                let started = Instant::now();
+                key(state, &Key::Character(text.as_str().into()), Some(&text));
+                if let Some(timing) = &mut state.timing {
+                    timing.input = Some(started);
+                }
+                flush(ui, state);
+            }
+        }
+        "key" => {
+            let mut name = rest;
+            let mut modifiers = ModifiersState::empty();
+            while let Some((modifier, tail)) = name.split_once('+') {
+                modifiers |= match modifier {
+                    "ctrl" => ModifiersState::CONTROL,
+                    _ => ModifiersState::SHIFT,
+                };
+                name = tail;
+            }
+            let logical = match name {
+                "Enter" => Key::Named(NamedKey::Enter),
+                "Backspace" => Key::Named(NamedKey::Backspace),
+                "Delete" => Key::Named(NamedKey::Delete),
+                "Left" => Key::Named(NamedKey::ArrowLeft),
+                "Right" => Key::Named(NamedKey::ArrowRight),
+                "Up" => Key::Named(NamedKey::ArrowUp),
+                "Down" => Key::Named(NamedKey::ArrowDown),
+                "Home" => Key::Named(NamedKey::Home),
+                "End" => Key::Named(NamedKey::End),
+                "PageUp" => Key::Named(NamedKey::PageUp),
+                "PageDown" => Key::Named(NamedKey::PageDown),
+                name => Key::Character(name.into()),
+            };
+            let started = Instant::now();
+            let old = std::mem::replace(&mut state.modifiers, modifiers);
+            key(state, &logical, None);
+            state.modifiers = old;
+            if let Some(timing) = &mut state.timing {
+                timing.input = Some(started);
+            }
+            state.moved = true;
+            flush(ui, state);
+        }
+        "preedit" => {
+            state.compose(rest, None);
+            flush(ui, state);
+        }
+        "commit" => {
+            state.cancel_composition();
+            state.insert(rest, false);
+            flush(ui, state);
+        }
+        "dump" => {
+            state.view.dump_frame(rest);
+            return 0;
+        }
+        "text" => {
+            let caret = (ui.get_caret_x(), ui.get_caret_y(), ui.get_has_caret());
+            let _ = std::fs::write(rest, format!("{}\n{caret:?}\n{:?}", ui.get_status(), state.document.selection));
+            return 0;
+        }
+        "times" => {
+            if let Some(timing) = &mut state.timing {
+                let _ = std::fs::write(rest, timing.log.join("\n"));
+                timing.log.clear();
+            }
+            return 0;
+        }
+        _ => {}
     }
+    100
+}
+
+/// Only copies in the development workspace (or a temporary folder) may be written, never the
+/// real notes.
+fn is_test_copy(path: &Path) -> bool {
+    let full = |p: &Path| std::fs::canonicalize(p).ok();
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../build/slint-workspace");
+    let Some(path) = full(path) else { return false };
+    [full(&workspace), full(&std::env::temp_dir())].into_iter().flatten().any(|dir| path.starts_with(dir))
 }
 
 pub fn run(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
@@ -154,19 +802,33 @@ pub fn run(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         .select()?;
     let ui = BlitzWindow::new()?;
     let document = Document::parse(storage::read(&path)?);
-    let markup: String = document.sections.iter().map(|s| s.markup()).collect();
-    let body = crate::tiptap_dom::render(&markup);
     if let Ok(path) = std::env::var("MDNOTE_BLITZ_DOM") {
+        let body: String = document.blocks.iter().map(|b| b.html().0).collect();
         let _ = std::fs::write(path, &body);
     }
     // Settings are not migrated yet; the managed Images folder can be given for checking.
     let images_dir = std::env::var_os("MDNOTE_IMAGES_DIR").map(PathBuf::from);
     let state = Rc::new(RefCell::new(State {
-        view: BlitzView::new(&body, images_dir),
-        anchor: None,
-        focus: None,
+        view: BlitzView::new(&document.blocks, images_dir),
+        document,
+        writable: is_test_copy(&path),
+        path,
+        foreign: None,
+        upstream: false,
+        goal_x: None,
+        typing: None,
+        composition: None,
         dragging: false,
-        label: path.display().to_string(),
+        modifiers: ModifiersState::default(),
+        clipboard: arboard::Clipboard::new().ok(),
+        copied: None,
+        notice: None,
+        repaint: true,
+        reveal: false,
+        moved: false,
+        ime_allowed: false,
+        timing: std::env::var_os("MDNOTE_DEBUG_TIMING").map(|_| Timing::default()),
+        verify: std::env::var_os("MDNOTE_VERIFY_LAYOUT").is_some(),
         dumped: None,
         bar_press: None,
         pointer: (0., 0.),
@@ -202,6 +864,7 @@ pub fn run(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     ui.on_scrolled(move |x, y, dx, dy| {
         let Some(ui) = weak.upgrade() else { return };
         let mut state = data.borrow_mut();
+        state.view.layout();
         if state.view.wheel(x, y, dx, dy) {
             // Content moved under the pointer: re-hit the bars.
             if state.bar_press.is_none() {
@@ -218,6 +881,7 @@ pub fn run(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     ui.on_pointer(move |x, y, kind, shift| {
         let Some(ui) = weak.upgrade() else { return };
         let mut state = data.borrow_mut();
+        let state = &mut *state;
         state.pointer = (x, y);
         if let Ok(path) = std::env::var("MDNOTE_DEBUG_POINTER") {
             use std::io::Write;
@@ -234,7 +898,7 @@ pub fn run(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
                         + (along(press.hit, (x, y)) - press.start_along) * press.ratio;
                     let current = state.view.bar_offset(press.hit.target);
                     if state.view.scroll_bar_by(press.hit.target, target - current) {
-                        refresh(&ui, &mut state);
+                        refresh(&ui, state);
                     }
                 }
                 2 => {
@@ -242,8 +906,8 @@ pub fn run(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
                     state.repeat.stop();
                     // Released over a part: it shows the hover colour again.
                     let hit = state.view.bar_at(x, y);
-                    hover_bar(&ui, &mut state, hit);
-                    refresh(&ui, &mut state);
+                    hover_bar(&ui, state, hit);
+                    refresh(&ui, state);
                 }
                 _ => {}
             }
@@ -261,7 +925,7 @@ pub fn run(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
                 // The pressed part alone is active (hover colour; arrows also shrink).
                 state.view.set_bar_state(Some(hit), Some(hit));
                 if hit.part != ScrollbarPart::Thumb {
-                    bar_step(&mut state, hit);
+                    bar_step(state, hit);
                     let weak = ui.as_weak();
                     let data = data_for_repeat.clone();
                     let first = std::time::Duration::from_millis(250);
@@ -289,14 +953,14 @@ pub fn run(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
                         }
                     });
                 }
-                refresh(&ui, &mut state);
+                refresh(&ui, state);
                 return;
             }
         }
         if kind == 3 || kind == 4 {
             let hit = if kind == 4 { None } else { hit };
-            if hover_bar(&ui, &mut state, hit) {
-                refresh(&ui, &mut state);
+            if hover_bar(&ui, state, hit) {
+                refresh(&ui, state);
             }
             return;
         }
@@ -308,20 +972,155 @@ pub fn run(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
                 state.dragging = false;
                 return;
             }
-            1 if !state.dragging => return,
-            0 => state.dragging = true,
+            // While composing, the view's blocks are not the model's.
+            1 if !state.dragging || state.composition.is_some() => return,
+            0 => {
+                state.dragging = true;
+                if state.cancel_composition() {
+                    // Make the input method drop its pending text as well.
+                    ui.window().with_winit_window(|w| w.set_ime_allowed(false));
+                    state.ime_allowed = false;
+                    refresh(&ui, state);
+                }
+            }
             _ => {}
         }
-        let Some(position) = state.view.text_position(x, y) else {
-            return;
-        };
-        if kind == 0 && !(shift && state.anchor.is_some()) {
-            state.anchor = Some(position);
+        if kind == 1 {
+            // Selecting past the edge scrolls.
+            let beyond = if y < 0. { y } else { (y - state.view.height()).max(0.) };
+            if beyond != 0. {
+                state.view.scroll_by(beyond);
+                refresh(&ui, state);
+            }
         }
-        state.focus = Some(position);
-        let anchor = state.anchor.unwrap_or(position);
-        state.view.select(anchor, position);
-        refresh(&ui, &mut state);
+        let end = match state.view.hit(x, y) {
+            Some(Hit::Text(place)) => {
+                if kind == 0 || state.foreign.is_none() {
+                    state.upstream = place.upstream;
+                }
+                End::Text(Pos { block: state.document.blocks[place.index].id, offset: place.offset })
+            }
+            Some(Hit::ReadOnly(node, offset)) => End::ReadOnly(node, offset),
+            Some(Hit::Trailing) if kind == 0 && !shift => {
+                let revision = state.document.append_paragraph();
+                state.foreign = None;
+                state.edit(revision, false);
+                refresh(&ui, state);
+                return;
+            }
+            _ => return,
+        };
+        let selection = state.document.selection;
+        let anchor = match state.foreign {
+            _ if kind == 0 && !shift => end,
+            Some((anchor, _)) => anchor,
+            None => End::Text(selection.anchor),
+        };
+        let before = (selection, state.foreign);
+        match (anchor, end) {
+            (End::Text(anchor), End::Text(focus)) => {
+                state.document.selection = Selection { anchor, focus };
+                state.foreign = None;
+            }
+            ends => state.foreign = Some(ends),
+        }
+        state.goal_x = None;
+        state.typing = None;
+        state.notice = None;
+        if before != (state.document.selection, state.foreign) {
+            // A caret that was and stays one needs no new page.
+            let plain = |(s, f): (Selection, Option<_>)| s.collapsed() && f.is_none();
+            if !plain(before) || !plain((state.document.selection, state.foreign)) {
+                state.show_selection();
+                refresh(&ui, state);
+            }
+        }
+        refresh_caret(&ui, state);
+    });
+
+    let weak = ui.as_weak();
+    let data = state.clone();
+    ui.on_confirm_action(move |action| {
+        let Some(ui) = weak.upgrade() else { return };
+        ui.set_confirm_visible(false);
+        ui.invoke_focus_editor();
+        let mut state = data.borrow_mut();
+        if action == 2 || (action == 1 && state.save()) {
+            let _ = ui.hide();
+        } else {
+            refresh_caret(&ui, &mut state);
+        }
+    });
+
+    let weak = ui.as_weak();
+    let data = state.clone();
+    ui.window().on_winit_window_event(move |_, event| {
+        let (Some(ui), Ok(mut state)) = (weak.upgrade(), data.try_borrow_mut()) else {
+            return EventResult::Propagate;
+        };
+        let state = &mut *state;
+        let active = ui.get_editor_focused() && !ui.get_confirm_visible();
+        match event {
+            WindowEvent::RedrawRequested => flush(&ui, state),
+            WindowEvent::ModifiersChanged(modifiers) => state.modifiers = modifiers.state(),
+            WindowEvent::CloseRequested if state.document.dirty() => {
+                state.cancel_composition();
+                ui.set_confirm_message("笔记有未保存修改。是否保存后关闭？".into());
+                ui.set_confirm_visible(true);
+                refresh(&ui, state);
+                return EventResult::PreventDefault;
+            }
+            WindowEvent::Focused(focused) => {
+                state.dragging = false;
+                if !focused {
+                    state.modifiers = ModifiersState::default();
+                    if state.cancel_composition() {
+                        state.repaint = true;
+                    }
+                }
+                // The caret and the input method follow the focus Slint is about to update.
+                let weak = weak.clone();
+                let data = data.clone();
+                slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+                    if let (Some(ui), Ok(mut state)) = (weak.upgrade(), data.try_borrow_mut()) {
+                        refresh_caret(&ui, &mut state);
+                    }
+                });
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                // The logical size may stay the same, so `resized` alone would miss it.
+                let weak = weak.clone();
+                slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.invoke_resized();
+                    }
+                });
+            }
+            WindowEvent::Ime(ime) if active => {
+                match ime {
+                    Ime::Preedit(text, cursor) => state.compose(text, *cursor),
+                    Ime::Commit(text) => {
+                        state.cancel_composition();
+                        state.insert(text, false);
+                    }
+                    _ => return EventResult::Propagate,
+                }
+                refresh_caret(&ui, state);
+                return EventResult::PreventDefault;
+            }
+            WindowEvent::KeyboardInput { event, .. } if active && event.state.is_pressed() => {
+                let started = Instant::now();
+                if key(state, &event.logical_key, event.text.as_deref()) {
+                    if let Some(timing) = &mut state.timing {
+                        timing.input.get_or_insert(started);
+                    }
+                    refresh_caret(&ui, state);
+                    return EventResult::PreventDefault;
+                }
+            }
+            _ => {}
+        }
+        EventResult::Propagate
     });
 
     // Debug aid: match the old app's editor pane size ("771x661") for side-by-side checks.
@@ -339,6 +1138,7 @@ pub fn run(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     let data = state.clone();
     crate::image_net::RedrawShell::set_handler(move || {
         if let (Some(ui), Ok(mut state)) = (weak.upgrade(), data.try_borrow_mut()) {
+            state.view.invalidate();
             refresh(&ui, &mut state);
         }
     });
@@ -347,6 +1147,7 @@ pub fn run(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     slint::Timer::single_shot(std::time::Duration::ZERO, move || {
         if let Some(ui) = weak.upgrade() {
             ui.invoke_resized();
+            ui.invoke_focus_editor();
         }
     });
 
@@ -363,28 +1164,12 @@ pub fn run(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         let steps: Rc<Vec<String>> = Rc::new(
             script
                 .split(';')
-                .map(|s| s.trim().to_owned())
+                .map(|s| s.trim_start().to_owned())
                 .filter(|s| !s.is_empty())
                 .collect(),
         );
         run_script(ui.as_weak(), state.clone(), steps, 0, 500);
     }
-    // A DPI change keeps the logical size, so `resized` does not fire; re-layout on scale change.
-    let weak = ui.as_weak();
-    let last_scale = std::cell::Cell::new(0.0f32);
-    let scale_timer = slint::Timer::default();
-    scale_timer.start(
-        slint::TimerMode::Repeated,
-        std::time::Duration::from_millis(250),
-        move || {
-            if let Some(ui) = weak.upgrade() {
-                let scale = ui.window().scale_factor();
-                if scale != last_scale.replace(scale) {
-                    ui.invoke_resized();
-                }
-            }
-        },
-    );
     ui.run()?;
     Ok(())
 }

@@ -9,10 +9,15 @@ use text::{TextEngine, TextLayout};
 mod app;
 mod blitz_app;
 mod blitz_view;
+mod blocks;
+#[allow(dead_code)] // The old entry's model; goes away with it.
 mod document;
 mod highlight;
 mod image_net;
+mod markdown_out;
 mod storage;
+#[cfg(test)]
+mod tests;
 mod text;
 mod tiptap_dom;
 

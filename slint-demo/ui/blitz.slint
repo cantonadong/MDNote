@@ -1,9 +1,11 @@
-// Blitz rendering check window: the document area is an image painted by Blitz;
+import { Button, VerticalBox, HorizontalBox } from "std-widgets.slint";
+
+// The document area is an image painted by Blitz;
 // the caret is drawn by Slint so blinking does not repaint the page; the pane scrollbar is
 // painted by Blitz in the same frame (Chromium Fluent look).
 export component BlitzWindow inherits Window {
     title: root.window-title;
-    in property <string> window-title: "MDNote · Blitz 渲染验证";
+    in property <string> window-title: "MDNote · 原生重写开发版";
     preferred-width: 1000px;
     preferred-height: 700px;
     min-width: 640px;
@@ -17,7 +19,19 @@ export component BlitzWindow inherits Window {
     in property <float> caret-y;
     in property <float> caret-height;
     in property <bool> has-caret;
-    in-out property <bool> blink: true;
+    property <bool> blink: true;
+    out property <bool> editor-focused: editor-focus.has-focus;
+    out property <float> area-y: area.absolute-position.y / 1px;
+    in-out property <bool> confirm-visible;
+    in property <string> confirm-message;
+    // 0 = cancel, 1 = save, 2 = discard
+    callback confirm-action(int);
+    callback focus-editor();
+    focus-editor => { editor-focus.focus(); }
+    // Shows the caret now and starts a full blink interval.
+    callback show-caret();
+    show-caret => { root.blink = true; blinker.restart(); }
+    forward-focus: editor-focus;
     in-out property <string> status;
     in property <bool> over-bar;
     out property <float> area-width: area.width / 1px;
@@ -26,15 +40,16 @@ export component BlitzWindow inherits Window {
     // (x, y, dx, dy): pointer position and content scroll deltas, logical px.
     callback scrolled(float, float, float, float);
     callback pointer(float, float, int, bool);
-    Timer {
+    blinker := Timer {
         interval: 500ms;
-        running: root.has-caret;
+        running: root.has-caret && root.editor-focused;
         triggered => { root.blink = !root.blink; }
     }
     VerticalLayout {
         spacing: 0px;
         area := Rectangle {
             vertical-stretch: 1;
+            editor-focus := FocusScope { }
             changed width => { root.resized(); }
             changed height => { root.resized(); }
             Image {
@@ -61,6 +76,7 @@ export component BlitzWindow inherits Window {
                 }
                 pointer-event(event) => {
                     if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                        editor-focus.focus();
                         root.pointer(self.mouse-x / 1px, self.mouse-y / 1px, 0, event.modifiers.shift);
                     } else if event.kind == PointerEventKind.up {
                         root.pointer(self.mouse-x / 1px, self.mouse-y / 1px, 2, false);
@@ -70,7 +86,7 @@ export component BlitzWindow inherits Window {
                     if self.pressed { root.pointer(self.mouse-x / 1px, self.mouse-y / 1px, 1, false); }
                 }
             }
-            if root.has-caret && root.blink: Rectangle {
+            if root.has-caret && root.editor-focused && root.blink: Rectangle {
                 x: root.caret-x * 1px;
                 y: root.caret-y * 1px;
                 width: 1px;
@@ -91,6 +107,25 @@ export component BlitzWindow inherits Window {
                 color: #8a8a86;
                 font-size: 12px;
                 overflow: elide;
+            }
+        }
+    }
+    if root.confirm-visible: Rectangle {
+        width: root.width; height: root.height; background: #00000033;
+        TouchArea {}
+        Rectangle {
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            width: 380px; height: 160px; background: white;
+            border-radius: 8px; border-color: #e9e9e7; border-width: 1px;
+            VerticalBox {
+                padding: 20px; spacing: 16px;
+                Text { text: root.confirm-message; color: #37352f; wrap: word-wrap; }
+                HorizontalBox {
+                    padding: 0px; spacing: 8px;
+                    Button { text: "取消"; clicked => { root.confirm-action(0); } }
+                    Button { text: "不保存"; clicked => { root.confirm-action(2); } }
+                    Button { text: "保存"; clicked => { root.confirm-action(1); } }
+                }
             }
         }
     }

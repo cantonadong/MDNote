@@ -13,24 +13,46 @@ const BLOCK: &[&str] = &[
     "p", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "details", "div", "pre", "table", "hr",
     "blockquote", "figure",
 ];
-const TRAILING_BREAK: &str = "<br class=\"ProseMirror-trailingBreak\">";
+pub const TRAILING_BREAK: &str = "<br class=\"ProseMirror-trailingBreak\">";
 const CODE_LANGUAGES: &[(&str, &str)] = &[("plaintext", "纯文本"), ("sql", "SQL"), ("java", "Java")];
 
-pub fn render(markup: &str) -> String {
+/// The DOM of one piece of a note, and how many top-level nodes it consists of.
+pub fn render(markup: &str) -> (String, usize) {
     let fragment = Html::parse_fragment(markup);
     let mut out = String::with_capacity(markup.len() * 2);
-    blocks(&mut out, fragment.root_element());
-    // Tiptap 3's StarterKit TrailingNode: a document whose last block is not a paragraph (or
-    // an empty one) gets an empty paragraph appended, which the old app shows and scrolls.
-    if !out.ends_with("</p>") {
-        out.push_str("<p>");
-        out.push_str(TRAILING_BREAK);
-        out.push_str("</p>");
-    }
-    out
+    let count = blocks(&mut out, fragment.root_element());
+    (out, count)
 }
 
-fn escape_text(text: &str, out: &mut String) {
+/// Tiptap 3's StarterKit TrailingNode: a document whose last block is not a paragraph gets an
+/// empty paragraph appended, which the old app shows and scrolls. It is not part of the note.
+pub fn needs_trailing(last_html: &str) -> bool {
+    !last_html.ends_with("</p>")
+}
+
+/// Whether the markup starts / ends with a loose inline run. Two such runs meeting would become
+/// one paragraph, so the pieces holding them cannot be rendered separately.
+pub fn loose_edges(markup: &str) -> (bool, bool) {
+    let fragment = Html::parse_fragment(markup);
+    let loose: Vec<bool> = fragment
+        .root_element()
+        .children()
+        .filter(|node| match node.value() {
+            Node::Text(text) => !text.trim().is_empty(),
+            Node::Element(_) => true,
+            _ => false,
+        })
+        .map(|node| {
+            !is_block(&node) && ElementRef::wrap(node).is_none_or(|e| name(e) != "img")
+        })
+        .collect();
+    (
+        loose.first().copied().unwrap_or(false),
+        loose.last().copied().unwrap_or(false),
+    )
+}
+
+pub fn escape_text(text: &str, out: &mut String) {
     for ch in text.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
@@ -41,7 +63,7 @@ fn escape_text(text: &str, out: &mut String) {
     }
 }
 
-fn escape_attr(value: &str) -> String {
+pub fn escape_attr(value: &str) -> String {
     value
         .replace('&', "&amp;")
         .replace('"', "&quot;")
@@ -78,27 +100,66 @@ fn is_block(node: &NodeRef<'_, Node>) -> bool {
     ElementRef::wrap(*node).is_some_and(|e| BLOCK.contains(&name(e)))
 }
 
-/// ProseMirror's DOMParser collapses whitespace runs (including soft line breaks) to one space.
-fn collapse(text: &str) -> String {
-    let mut result = String::with_capacity(text.len());
-    let mut space = false;
-    for ch in text.chars() {
-        if matches!(ch, ' ' | '\t' | '\r' | '\n' | '\u{c}') {
-            if !space {
+pub fn is_space(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\r' | '\n' | '\u{c}')
+}
+
+/// Whitespace of one textblock as the old app reads it. Shared with the block model
+/// (blocks.rs), so text offsets mean the same in both.
+///
+/// ProseMirror's DOMParser collapses ASCII whitespace runs (including soft line breaks) to one
+/// space and drops them at the start, after a hard break and after another space; full-width
+/// spaces are text. tiptap-markdown removes a newline that directly follows an element.
+pub struct Spaces {
+    strip: bool,
+}
+
+impl Spaces {
+    pub fn new() -> Self {
+        Self { strip: true }
+    }
+
+    pub fn text(&mut self, node: NodeRef<'_, Node>) -> String {
+        let Node::Text(text) = node.value() else {
+            return String::new();
+        };
+        let mut text: &str = text;
+        if node.prev_sibling().is_some_and(|n| n.value().is_element()) {
+            text = text.strip_prefix('\n').unwrap_or(text);
+        }
+        let mut result = String::with_capacity(text.len());
+        for ch in text.chars() {
+            if !is_space(ch) {
+                result.push(ch);
+                self.strip = false;
+            } else if !self.strip {
                 result.push(' ');
+                self.strip = true;
             }
-            space = true;
-        } else {
-            result.push(ch);
-            space = false;
+        }
+        result
+    }
+
+    /// Call for every inline element: only `<br>` makes following whitespace disappear.
+    pub fn element(&mut self, tag: &str) {
+        if tag == "br" {
+            self.strip = true;
+        } else if tag == "img" {
+            self.strip = false;
         }
     }
-    result
 }
 
 /// Block container: inline runs between blocks become paragraphs, as ProseMirror's schema does.
-fn blocks(out: &mut String, parent: ElementRef<'_>) {
+/// Returns how many nodes were written.
+fn blocks(out: &mut String, parent: ElementRef<'_>) -> usize {
     let mut run: Vec<NodeRef<'_, Node>> = Vec::new();
+    let mut count = 0;
+    let mut length = out.len();
+    let mut counted = |out: &String| {
+        count += usize::from(out.len() > length);
+        length = out.len();
+    };
     let flush = |out: &mut String, run: &mut Vec<NodeRef<'_, Node>>| {
         let has_content = run.iter().any(|node| match node.value() {
             Node::Text(text) => !text.trim().is_empty(),
@@ -113,15 +174,21 @@ fn blocks(out: &mut String, parent: ElementRef<'_>) {
     for node in parent.children() {
         if is_block(&node) {
             flush(out, &mut run);
+            counted(out);
             block(out, ElementRef::wrap(node).unwrap());
+            counted(out);
         } else if ElementRef::wrap(node).is_some_and(|e| name(e) == "img") {
             flush(out, &mut run);
+            counted(out);
             image(out, ElementRef::wrap(node).unwrap());
+            counted(out);
         } else {
             run.push(node);
         }
     }
     flush(out, &mut run);
+    counted(out);
+    count
 }
 
 fn textblock_is_empty(element: ElementRef<'_>) -> bool {
@@ -140,9 +207,9 @@ fn paragraph<'a>(
 ) {
     open_tag(out, tag, attributes);
     let start = out.len();
-    let mut first = true;
+    let mut spaces = Spaces::new();
     for node in children {
-        inline_node(out, node, &mut first);
+        inline_node(out, node, &mut spaces);
     }
     // Trim the collapsed leading/trailing space ProseMirror would not keep.
     let trimmed_end = out[start..].trim_end_matches(' ').len();
@@ -155,29 +222,19 @@ fn paragraph<'a>(
     out.push('>');
 }
 
-fn inline_node(out: &mut String, node: NodeRef<'_, Node>, first: &mut bool) {
+fn inline_node(out: &mut String, node: NodeRef<'_, Node>, spaces: &mut Spaces) {
     match node.value() {
-        Node::Text(text) => {
-            let mut text = collapse(text.as_ref());
-            if *first {
-                text = text.trim_start().to_string();
-            }
-            if !text.is_empty() {
-                *first = false;
-                escape_text(&text, out);
-            }
-        }
+        Node::Text(_) => escape_text(&spaces.text(node), out),
         Node::Element(_) => {
             let element = ElementRef::wrap(node).unwrap();
-            *first = false;
             let tag = name(element);
+            spaces.element(tag);
             open_tag(out, tag, &attrs(element, &[]));
             if VOID.contains(&tag) {
                 return;
             }
-            let mut inner_first = false;
             for child in node.children() {
-                inline_node(out, child, &mut inner_first);
+                inline_node(out, child, spaces);
             }
             out.push_str("</");
             out.push_str(tag);

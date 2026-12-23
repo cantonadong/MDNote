@@ -163,8 +163,8 @@ thread_local! {
     static REDRAW: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
 }
 
-/// Routes Blitz's redraw requests (possibly from the loader thread) to the Slint event loop,
-/// coalescing bursts into one repaint.
+/// Routes the loader thread's redraw requests to the Slint event loop, coalescing bursts into
+/// one. Requests on the UI thread come from changes the app makes itself and repaints anyway.
 #[derive(Default)]
 pub struct RedrawShell {
     pending: Arc<AtomicBool>,
@@ -179,6 +179,9 @@ impl RedrawShell {
 
 impl ShellProvider for RedrawShell {
     fn request_redraw(&self) {
+        if REDRAW.with(|slot| slot.borrow().is_some()) {
+            return;
+        }
         if self.pending.swap(true, Ordering::AcqRel) {
             return;
         }
