@@ -2,6 +2,7 @@ import { Picture } from "picture.slint";
 import { Shadow } from "shadow.slint";
 import { Theme } from "theme.slint";
 import { Icon } from "icon.slint";
+import { HintArea } from "tip.slint";
 
 // variant: 0=default, 1=primary, 2=danger, 3=ghost-danger, 4=subtle (filled hover-bg)
 export component AppButton inherits Rectangle {
@@ -13,8 +14,11 @@ export component AppButton inherits Rectangle {
     in property <length> pad-x: 12px;
     in property <length> pad-y: 6px;
     in property <length> radius: 6px;
+    // Paler under the pointer.
+    in property <bool> fades: false;
     callback clicked();
 
+    property <length> edge: self.border-width > 0px ? Theme.line : 0px;
     property <color> danger-color: #e03e3e;
     property <color> danger-hover-bg: rgba(224, 62, 62, 0.1);
     property <bool> is-primary: root.variant == 1 || root.active;
@@ -23,7 +27,7 @@ export component AppButton inherits Rectangle {
     property <bool> is-subtle: root.variant == 4;
 
     border-radius: root.radius;
-    border-width: root.is-ghost-danger || root.is-subtle ? 0px : 1px;
+    border-width: root.is-ghost-danger || root.is-subtle ? 0px : Theme.line;
     border-color:
         root.is-primary ? Theme.accent
         : root.is-danger ? root.danger-color
@@ -34,19 +38,15 @@ export component AppButton inherits Rectangle {
         : root.is-ghost-danger ? (ta.has-hover && !root.disabled ? root.danger-hover-bg : transparent)
         : root.is-subtle ? (ta.has-hover && !root.disabled ? Theme.hover-bg-strong : Theme.hover-bg)
         : (ta.has-hover && !root.disabled ? Theme.hover-bg : Theme.content-bg);
-    opacity:
-        root.disabled ? 0.5
-        : (ta.pressed && !root.disabled ? 0.88 : (ta.has-hover && (root.is-primary || root.is-danger) ? 0.92 : 1.0));
-    min-width: label.preferred-width + root.pad-x * 2;
-    min-height: label.preferred-height + root.pad-y * 2;
+    opacity: root.disabled ? 0.5 : root.fades && ta.has-hover ? 0.9 : 1.0;
+    min-width: label.preferred-width + (root.pad-x + root.edge) * 2;
+    min-height: Theme.text-height(root.font-size) + (root.pad-y + root.edge) * 2;
     preferred-width: self.min-width;
     preferred-height: self.min-height;
 
-    animate background { duration: 100ms; }
-
     label := Text {
-        x: root.pad-x;
-        width: parent.width - root.pad-x * 2;
+        x: root.pad-x + root.edge;
+        width: parent.width - (root.pad-x + root.edge) * 2;
         height: parent.height;
         text: root.text;
         font-size: root.font-size;
@@ -68,6 +68,7 @@ export component AppButton inherits Rectangle {
 
 export component IconButton inherits Rectangle {
     in property <string> icon-name;
+    in property <string> hint;
     in property <image> icon-image;
     in property <bool> has-image: false;
     in property <length> icon-size: 16px;
@@ -83,8 +84,6 @@ export component IconButton inherits Rectangle {
         root.active ? Theme.active-bg
         : (ta.has-hover && !root.disabled ? Theme.hover-bg : transparent);
     opacity: root.disabled ? 0.35 : 1.0;
-
-    animate background { duration: 100ms; }
 
     if root.has-image: Picture {
         x: (parent.width - self.width) / 2;
@@ -103,50 +102,73 @@ export component IconButton inherits Rectangle {
             : (ta.has-hover && !root.disabled ? Theme.text-primary : Theme.text-secondary);
     }
 
-    ta := TouchArea {
-        enabled: !root.disabled;
+    ta := HintArea {
+        hint: root.hint;
         mouse-cursor: root.disabled ? MouseCursor.default : MouseCursor.pointer;
-        clicked => { root.clicked(); }
+        clicked => { if !root.disabled { root.clicked(); } }
     }
 }
 
+// Chromium's own checkbox; its label is what is clicked.
 export component AppCheckbox inherits Rectangle {
-    in-out property <bool> checked: false;
-    in property <bool> disabled: false;
-    callback toggled(bool);
+    in property <bool> checked: false;
+    in property <bool> hovered: false;
 
     width: 16px;
     height: 16px;
-    border-radius: 3px;
-    border-width: 1px;
-    border-color: root.checked ? Theme.accent : (ta.has-hover ? Theme.text-secondary : Theme.border);
-    background: root.checked ? Theme.accent : Theme.content-bg;
-    opacity: root.disabled ? 0.5 : 1.0;
+    border-radius: 2.5px;
+    border-width: root.checked ? 0px : Theme.line;
+    border-color: root.hovered ? #4f4f4f : #767676;
+    background: root.checked ? (root.hovered ? #005cc8 : #0075ff) : #ffffff;
 
     if root.checked: Path {
         width: 100%;
         height: 100%;
-        viewbox-x: 0;
-        viewbox-y: 0;
         viewbox-width: 16;
         viewbox-height: 16;
-        fill: transparent;
         stroke: #ffffff;
         stroke-width: 2px;
-        stroke-line-cap: round;
-        commands: "M 3.5 8.2 L 6.7 11.4 L 12.5 4.8";
-    }
-
-    ta := TouchArea {
-        enabled: !root.disabled;
-        mouse-cursor: root.disabled ? MouseCursor.default : MouseCursor.pointer;
-        clicked => {
-            root.checked = !root.checked;
-            root.toggled(root.checked);
-        }
+        commands: "M 3.2 8.3 L 6.4 11.5 L 12.8 4.6";
     }
 }
 
+// A checkbox and what it is for.
+export component CheckRow inherits Rectangle {
+    in property <bool> checked;
+    in property <string> text;
+    callback toggled();
+
+    property <length> room: self.width - 31px;
+    height: max(22px, words.preferred-height);
+    AppCheckbox {
+        x: 4px;
+        y: (parent.height - self.height) / 2;
+        checked: root.checked;
+        hovered: ta.has-hover;
+    }
+    words := Text {
+        x: 31px;
+        // Slint puts all of the added height above a line, Chromium half of it.
+        y: (parent.height - self.height) / 2 - 1px;
+        width: root.room;
+        text: root.text;
+        color: Theme.text-secondary;
+        font-size: 12.5px;
+        line-height-factor: 1.1277;
+        wrap: word-wrap;
+    }
+    // Only as wide as the words.
+    ta := TouchArea {
+        width: min(parent.width, 31px + probe.preferred-width);
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.toggled(); }
+    }
+    probe := Text {
+        visible: false;
+        text: root.text;
+        font-size: 12.5px;
+    }
+}
 export component AppInput inherits Rectangle {
     in-out property <string> text;
     in property <string> placeholder;
@@ -154,8 +176,9 @@ export component AppInput inherits Rectangle {
     in property <bool> numeric: false;
     in property <bool> disabled: false;
     in property <length> font-size: 13px;
-    in property <length> pad-x: 9px;
+    in property <length> pad-x: 10px;
     in property <length> pad-y: 6px;
+    property <length> left: root.pad-x + Theme.line;
     in property <length> radius: 6px;
     out property <bool> input-focused: input.has-focus;
     callback edited(string);
@@ -168,37 +191,35 @@ export component AppInput inherits Rectangle {
         input.select-all();
     }
 
-    border-width: 1px;
+    border-width: Theme.line;
     border-color: input.has-focus ? Theme.accent : Theme.border;
     border-radius: root.radius;
     background: Theme.content-bg;
     opacity: root.disabled ? 0.5 : 1.0;
-    min-height: input.preferred-height + root.pad-y * 2;
+    min-height: Theme.text-height(root.font-size) + (root.pad-y + Theme.line) * 2;
     preferred-height: self.min-height;
     clip: true;
 
     if root.text == "" && root.placeholder != "": Text {
-        x: root.pad-x;
-        width: parent.width - root.pad-x * 2;
+        x: root.left;
+        width: parent.width - root.left * 2;
         height: parent.height;
         text: root.placeholder;
-        color: Theme.text-secondary;
-        opacity: 0.7;
+        color: Theme.placeholder;
         font-size: root.font-size;
         vertical-alignment: center;
         overflow: elide;
     }
 
     input := TextInput {
-        x: root.pad-x;
-        y: root.pad-y;
-        width: parent.width - root.pad-x * 2;
-        height: parent.height - root.pad-y * 2;
+        x: root.left;
+        width: parent.width - root.left * 2;
+        height: parent.height;
         text <=> root.text;
         font-size: root.font-size;
         color: Theme.text-primary;
-        selection-background-color: Theme.active-bg;
-        selection-foreground-color: Theme.text-primary;
+        selection-background-color: Theme.selected-bg;
+        selection-foreground-color: #ffffff;
         single-line: true;
         read-only: root.disabled;
         input-type:
@@ -222,7 +243,7 @@ export component ContextMenuPanel inherits Rectangle {
     in property <length> min-menu-width: 150px;
     min-width: root.min-menu-width;
     background: Theme.content-bg;
-    border-width: 1px;
+    border-width: Theme.line;
     border-color: Theme.border;
     border-radius: 8px;
     Shadow {
@@ -236,7 +257,7 @@ export component ContextMenuPanel inherits Rectangle {
     }
 
     VerticalLayout {
-        padding: 4px;
+        padding: 4px + Theme.line;
         spacing: 0px;
         @children
     }
@@ -251,7 +272,7 @@ export component MenuItem inherits Rectangle {
 
     property <color> danger-color: #e03e3e;
 
-    height: 29px;
+    height: Theme.text-height(13px) + 12px;
     border-radius: 5px;
     background: ta.has-hover && !root.disabled ? Theme.hover-bg : transparent;
     opacity: root.disabled ? 0.5 : 1.0;
@@ -300,51 +321,137 @@ export component MenuSeparator inherits Rectangle {
     }
 }
 
-export component ThinVScrollbar inherits Rectangle {
+// Chromium's scrollbar with arrows (see vendor/blitz-paint/src/fluent_scrollbar.rs for the
+// measures). It takes room beside the content while there is something to scroll.
+export component ScrollBar inherits Rectangle {
     in property <length> content-height;
     in property <length> view-height;
-    in-out property <length> scroll-y; // negative or 0, matches Flickable.viewport-y
+    // Negative or 0.
+    in-out property <length> scroll-y;
+    // `scrollbar-width: thin`.
+    in property <bool> thin: false;
 
-    visible: root.content-height > root.view-height && root.view-height > 0px;
-    width: 8px;
-    background: transparent;
+    property <float> size: root.thin ? 2 / 3 : 1;
+    out property <bool> needed: root.content-height > root.view-height + 0.5px;
+    // In whole device pixels.
+    property <length> thick: round(15 * root.size * Theme.scale) / Theme.scale * 1px;
+    property <length> button: round(18 * root.size * Theme.scale) / Theme.scale * 1px;
+    property <length> inset: round((root.thick / 1px - 9 * root.size) / 2 * Theme.scale) / Theme.scale * 1px;
+    property <length> track: max(1px, root.height - 2 * root.button);
+    property <length> most: max(0px, root.content-height - root.view-height);
+    property <length> thumb: clamp(root.track * (root.view-height / max(1px, root.content-height)), min(17px, root.track), root.track);
+    property <length> at: root.button + (root.track - root.thumb) * (root.most > 0px ? clamp(-root.scroll-y / root.most, 0, 1) : 0);
+    // 1 up, 2 down, 3 above the thumb, 4 below it, 5 the thumb.
+    property <int> held;
+    property <int> over: !ta.has-hover ? 0 : self.part(ta.mouse-y);
+    property <int> lit: root.held != 0 ? root.held : root.over;
+    property <length> from-y;
+    property <length> from-scroll;
 
-    property <length> max-scroll: max(0px, root.content-height - root.view-height);
-    property <length> thumb-height:
-        root.content-height > 0px
-        ? max(24px, root.view-height * (root.view-height / root.content-height))
-        : root.view-height;
-    property <length> track-travel: max(1px, root.view-height - root.thumb-height);
-    property <float> ratio: root.max-scroll > 0px ? clamp((-root.scroll-y) / root.max-scroll, 0.0, 1.0) : 0.0;
-    property <length> drag-start-mouse-y;
-    property <length> drag-start-scroll-y;
+    width: root.needed ? root.thick : 0px;
+    visible: root.needed;
+    background: #fcfcfc;
 
-    thumb := Rectangle {
-        x: 2px;
-        y: root.ratio * root.track-travel;
-        width: 4px;
-        height: root.thumb-height;
-        border-radius: 2px;
-        background: ta.pressed || ta.has-hover ? Theme.text-secondary : Theme.border;
-        opacity: ta.pressed || ta.has-hover ? 0.85 : 0.7;
+    pure function part(y: length) -> int {
+        return y < root.button ? 1 : y >= root.height - root.button ? 2 : y < root.at ? 3 : y >= root.at + root.thumb ? 4 : 5;
+    }
+    function step() {
+        if root.held == 1 || root.held == 2 {
+            root.scroll-y = clamp(root.scroll-y + (root.held == 1 ? 40px : -40px), -root.most, 0px);
+        } else if (root.held == 3 || root.held == 4) && root.part(ta.mouse-y) == root.held {
+            root.scroll-y = clamp(root.scroll-y + root.view-height * (root.held == 3 ? 0.875 : -0.875), -root.most, 0px);
+        }
     }
 
+    for down in [false, true]: Text {
+        property <length> em: ceil(root.thick / 1px * Theme.scale * 9 / 15) / Theme.scale * 1px;
+        x: (parent.width - self.width) / 2;
+        y: down ? root.height - root.button + (root.button - self.height) / 2 + 1px : (root.button - self.height) / 2 - 1px;
+        width: self.em;
+        height: self.em;
+        text: down ? "\u{EDDC}" : "\u{EDDB}";
+        font-family: "Segoe Fluent Icons";
+        font-size: self.em;
+        color: root.lit == (down ? 2 : 1) ? #636363 : #8b8b8b;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    Rectangle {
+        x: root.inset;
+        y: root.at;
+        width: parent.width - 2 * root.inset;
+        height: root.thumb;
+        border-radius: self.width / 2;
+        background: root.lit == 5 ? #636363 : #8b8b8b;
+    }
     ta := TouchArea {
-        mouse-cursor: MouseCursor.default;
         pointer-event(event) => {
             if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
-                root.drag-start-mouse-y = self.mouse-y;
-                root.drag-start-scroll-y = root.scroll-y;
+                root.held = root.part(self.mouse-y);
+                root.from-y = self.mouse-y;
+                root.from-scroll = root.scroll-y;
+                again.interval = 250ms;
+                root.step();
+            } else if event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel {
+                root.held = 0;
             }
         }
         moved => {
-            if self.pressed && root.max-scroll > 0px {
-                root.scroll-y = clamp(
-                    root.drag-start-scroll-y - (self.mouse-y - root.drag-start-mouse-y) * (root.max-scroll / root.track-travel),
-                    -root.max-scroll,
-                    0px,
-                );
+            if root.held == 5 && root.track > root.thumb {
+                root.scroll-y = clamp(root.from-scroll - (self.mouse-y - root.from-y) * (root.most / (root.track - root.thumb)), -root.most, 0px);
             }
         }
+    }
+    again := Timer {
+        interval: 250ms;
+        running: root.held >= 1 && root.held <= 4;
+        triggered => {
+            self.interval = 50ms;
+            root.step();
+        }
+    }
+}
+
+// Content that scrolls up and down beside such a bar.
+export component ScrollArea inherits Rectangle {
+    in property <length> content-height;
+    in-out property <length> scroll-y <=> view.content-y;
+    in property <bool> thin <=> bar.thin;
+    out property <length> room: view.width;
+
+    // Brings a stretch into view.
+    public function reveal(top: length, height: length) {
+        if top + root.scroll-y < 0px {
+            root.scroll-y = -top;
+        } else if top + height + root.scroll-y > root.height {
+            root.scroll-y = max(root.height - root.content-height, root.height - top - height);
+        }
+    }
+    function settle() {
+        root.scroll-y = clamp(root.scroll-y, min(0px, root.height - root.content-height), 0px);
+    }
+    changed content-height => { root.settle(); }
+    changed height => { root.settle(); }
+
+    clip: true;
+    view := Flickable {
+        x: 0px;
+        mouse-drag-pan-enabled: false;
+        width: parent.width - bar.width;
+        height: parent.height;
+        content-width: self.width;
+        content-height: max(self.height, root.content-height);
+        Rectangle {
+            width: view.width;
+            height: view.content-height;
+            @children
+        }
+    }
+    bar := ScrollBar {
+        x: parent.width - self.width;
+        height: parent.height;
+        view-height: parent.height;
+        content-height: root.content-height;
+        scroll-y <=> view.content-y;
     }
 }

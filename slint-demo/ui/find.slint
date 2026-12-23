@@ -8,15 +8,14 @@ component FindPrimaryButton inherits Rectangle {
     callback clicked();
 
     height: 26px;
-    width: txt.preferred-width + 20px;
+    width: txt.preferred-width + 20px + 2 * Theme.line;
     border-radius: 5px;
-    border-width: 1px;
+    border-width: Theme.line;
     border-color: Theme.accent;
     background: ta.has-hover ? #3491eb : Theme.accent;
 
     txt := Text {
-        x: 10px;
-        width: parent.width - 20px;
+        width: 100%;
         height: parent.height;
         text: root.label;
         color: #ffffff;
@@ -60,15 +59,15 @@ export component FindReplace inherits Rectangle {
     background: Theme.sidebar-bg;
 
     Rectangle {
-        y: parent.height - 1px;
+        y: parent.height - Theme.line;
         width: parent.width;
-        height: 1px;
+        height: Theme.line;
         background: Theme.border;
     }
 
     rows := VerticalLayout {
         padding-top: 8px;
-        padding-bottom: 8px;
+        padding-bottom: 8px + Theme.line;
         padding-left: 14px;
         padding-right: 44px;
         spacing: 4px;
@@ -89,31 +88,33 @@ export component FindReplace inherits Rectangle {
             Rectangle {
                 horizontal-stretch: 1;
                 max-width: 320px;
-                height: 26px;
+                height: Theme.text-height(13px) + 8px + 2 * Theme.line;
                 border-radius: 5px;
-                border-width: 1px;
+                border-width: Theme.line;
                 border-color: query-input.has-focus ? Theme.accent : Theme.border;
                 background: Theme.content-bg;
 
                 if root.query == "": Text {
-                    x: 8px;
-                    width: max(0px, parent.width - 16px);
+                    x: 8px + Theme.line;
+                    width: max(0px, parent.width - 16px - 2 * Theme.line);
                     height: parent.height;
                     text: Texts.get("findreplace.findPlaceholder", Texts.language);
-                    color: Theme.text-secondary;
+                    color: Theme.placeholder;
                     font-size: 13px;
                     vertical-alignment: center;
                     overflow: elide;
                 }
 
                 query-input := TextInput {
-                    x: 8px;
-                    width: max(0px, parent.width - 16px);
+                    x: 8px + Theme.line;
+                    width: max(0px, parent.width - 16px - 2 * Theme.line);
                     height: parent.height;
                     text <=> root.query;
                     font-size: 13px;
                     color: Theme.text-primary;
                     single-line: true;
+                    selection-background-color: Theme.selected-bg;
+                    selection-foreground-color: #ffffff;
                     vertical-alignment: center;
                     edited => { root.query-changed(self.text); }
                     key-pressed(event) => {
@@ -132,7 +133,7 @@ export component FindReplace inherits Rectangle {
             }
 
             Rectangle {
-                width: max(42px, count-txt.preferred-width + 4px);
+                width: max(42px, count-txt.preferred-width);
                 count-txt := Text {
                     width: parent.width;
                     height: parent.height;
@@ -146,10 +147,13 @@ export component FindReplace inherits Rectangle {
                 }
             }
 
-            HorizontalLayout {
+            VerticalLayout {
+                alignment: center;
+                HorizontalLayout {
                 spacing: 4px;
                 IconButton {
                     icon-name: "chevron-up";
+                    hint: Texts.get("findreplace.prev", Texts.language);
                     icon-size: 14px;
                     btn-size: 26px;
                     icon-color: Theme.text-primary;
@@ -159,12 +163,14 @@ export component FindReplace inherits Rectangle {
                 }
                 IconButton {
                     icon-name: "chevron-down";
+                    hint: Texts.get("findreplace.next", Texts.language);
                     icon-size: 14px;
                     btn-size: 26px;
                     icon-color: Theme.text-primary;
                     hover-icon-color: Theme.accent;
                     hover-bg: Theme.hover-bg;
                     clicked => { root.next(); }
+                }
                 }
             }
         }
@@ -185,31 +191,33 @@ export component FindReplace inherits Rectangle {
             Rectangle {
                 horizontal-stretch: 1;
                 max-width: 320px;
-                height: 26px;
+                height: Theme.text-height(13px) + 8px + 2 * Theme.line;
                 border-radius: 5px;
-                border-width: 1px;
+                border-width: Theme.line;
                 border-color: replace-input.has-focus ? Theme.accent : Theme.border;
                 background: Theme.content-bg;
 
                 if root.replacement == "": Text {
-                    x: 8px;
-                    width: max(0px, parent.width - 16px);
+                    x: 8px + Theme.line;
+                    width: max(0px, parent.width - 16px - 2 * Theme.line);
                     height: parent.height;
                     text: Texts.get("findreplace.replacePlaceholder", Texts.language);
-                    color: Theme.text-secondary;
+                    color: Theme.placeholder;
                     font-size: 13px;
                     vertical-alignment: center;
                     overflow: elide;
                 }
 
                 replace-input := TextInput {
-                    x: 8px;
-                    width: max(0px, parent.width - 16px);
+                    x: 8px + Theme.line;
+                    width: max(0px, parent.width - 16px - 2 * Theme.line);
                     height: parent.height;
                     text <=> root.replacement;
                     font-size: 13px;
                     color: Theme.text-primary;
                     single-line: true;
+                    selection-background-color: Theme.selected-bg;
+                    selection-foreground-color: #ffffff;
                     vertical-alignment: center;
                     key-pressed(event) => {
                         if event.text == Key.Return {
@@ -225,7 +233,9 @@ export component FindReplace inherits Rectangle {
                 }
             }
 
-            HorizontalLayout {
+            VerticalLayout {
+                alignment: center;
+                HorizontalLayout {
                 spacing: 4px;
                 FindPrimaryButton {
                     label: Texts.get("findreplace.replace", Texts.language);
@@ -235,6 +245,7 @@ export component FindReplace inherits Rectangle {
                     label: Texts.get("findreplace.replaceAll", Texts.language);
                     clicked => { root.replace-all(); }
                 }
+                }
             }
         }
     }
@@ -243,6 +254,7 @@ export component FindReplace inherits Rectangle {
         x: parent.width - 38px;
         y: 8px;
         icon-name: "close";
+        hint: Texts.get("findreplace.close", Texts.language);
         icon-size: 16px;
         btn-size: 28px;
         radius: 6px;

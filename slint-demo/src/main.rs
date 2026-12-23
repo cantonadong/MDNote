@@ -49,5 +49,5 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if blitz_app::prepare_update(&args) {
         return Ok(());
     }
-    blitz_app::run(mdnote_core::platform::initial_file_from_args(&args).filter(|p| p.is_file()))
+    blitz_app::run(mdnote_core::platform::initial_file_from_args(&args))
 }

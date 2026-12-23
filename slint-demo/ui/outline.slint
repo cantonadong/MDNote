@@ -1,8 +1,9 @@
 import { Picture } from "picture.slint";
-import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Texts } from "texts.slint";
 import { Icon } from "icon.slint";
+import { HintArea } from "tip.slint";
+import { ScrollArea } from "controls.slint";
 
 export struct OutlineItem {
     level: int,
@@ -28,14 +29,14 @@ export component Outline inherits Rectangle {
     // Left border
     Rectangle {
         x: 0px;
-        width: 1px;
+        width: Theme.line;
         height: 100%;
         background: Theme.border;
     }
 
     if root.collapsed: Rectangle {
-        x: 1px;
-        width: parent.width - 1px;
+        x: Theme.line;
+        width: parent.width - Theme.line;
         height: 100%;
         background: rail-ta.has-hover ? Theme.hover-bg : transparent;
 
@@ -54,116 +55,103 @@ export component Outline inherits Rectangle {
             color: rail-ta.has-hover ? Theme.text-primary : Theme.text-secondary;
         }
 
-        rail-ta := TouchArea {
+        rail-ta := HintArea {
+            hint: Texts.get("outline.title", Texts.language);
             mouse-cursor: MouseCursor.pointer;
             clicked => { root.collapsed = false; }
         }
     }
 
-    if !root.collapsed: VerticalLayout {
-        x: 1px;
-        width: parent.width - 1px;
-        height: 100%;
-        padding-left: 8px;
-        padding-right: 8px;
-        padding-bottom: 12px;
-        spacing: 0px;
+    // The title scrolls along, as in the old one.
+    if !root.collapsed: ScrollArea {
+        property <length> line-height: Theme.text-height(12.5px) + 10px;
+        x: Theme.line;
+        width: parent.width - Theme.line;
+        height: parent.height;
+        content-height: root.items.length == 0 ? 0px : 34px + root.items.length * self.line-height + 12px;
 
-        // Header
-        Rectangle {
+        Text {
+            x: 14px;
+            y: 0px;
+            width: parent.room - 54px;
             height: 34px;
+            text: Texts.get("outline.title", Texts.language).to-uppercase();
+            color: Theme.text-secondary;
+            font-size: 11.5px;
+            font-weight: 600;
+            letter-spacing: 0.4px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
 
-            Text {
-                x: 6px;
-                width: parent.width - 38px;
-                height: 100%;
-                text: Texts.get("outline.title", Texts.language);
-                color: Theme.text-secondary;
-                font-size: 11.5px;
-                font-weight: 600;
-                letter-spacing: 0.4px;
-                vertical-alignment: center;
-                overflow: elide;
+        Rectangle {
+            x: parent.room - 29px;
+            y: 4px;
+            width: 26px;
+            height: 26px;
+            border-radius: 5px;
+            background: col-ta.has-hover ? Theme.hover-bg : transparent;
+            Picture {
+                x: 5px;
+                y: 5px;
+                width: 16px;
+                height: 16px;
+                original: root.collapse-icon;
             }
-
-            Rectangle {
-                x: parent.width - 21px;
-                y: 4px;
-                width: 26px;
-                height: 26px;
-                border-radius: 5px;
-                background: col-ta.has-hover ? Theme.hover-bg : transparent;
-
-                if root.has-raster-icons: Picture {
-                    x: 5px;
-                    y: 5px;
-                    width: 16px;
-                    height: 16px;
-                    original: root.collapse-icon;
-                }
-                if !root.has-raster-icons: Icon {
-                    x: 5px;
-                    y: 5px;
-                    name: "chevron-right";
-                    size: 16px;
-                    color: col-ta.has-hover ? Theme.text-primary : Theme.text-secondary;
-                }
-
-                col-ta := TouchArea {
-                    mouse-cursor: MouseCursor.pointer;
-                    clicked => { root.collapsed = true; }
-                }
+            col-ta := HintArea {
+                hint: Texts.language == 1 ? "Collapse outline" : "折叠大纲";
+                mouse-cursor: MouseCursor.pointer;
+                clicked => { root.collapsed = true; }
             }
         }
 
-        if root.items.length == 0: Rectangle {
-            height: 16.67px;
-            Text {
-                x: 6px;
-                width: parent.width - 12px;
-                height: 100%;
-                text: Texts.get("outline.empty", Texts.language);
-                color: Theme.text-secondary;
-                font-size: 12.5px;
-                vertical-alignment: center;
-                overflow: elide;
-            }
+        if root.items.length == 0: Text {
+            x: 14px;
+            y: 34px;
+            width: parent.room - 28px;
+            height: Theme.text-height(12.5px);
+            text: Texts.get("outline.empty", Texts.language);
+            color: Theme.text-secondary;
+            font-size: 12.5px;
+            vertical-alignment: center;
+            overflow: elide;
         }
 
-        if root.items.length > 0: ListView {
-            vertical-stretch: 1;
-            for item in root.items: Rectangle {
-                // 12.5px text on the line it has by itself, and 5px around it.
-                height: 26.67px;
-                border-radius: 4px;
-                background: item-ta.has-hover ? Theme.hover-bg : transparent;
+        for item[i] in root.items: Rectangle {
+            x: 8px;
+            y: 34px + i * parent.line-height;
+            width: parent.room - 16px;
+            height: parent.line-height;
+            border-radius: 4px;
+            background: item-ta.has-hover ? Theme.hover-bg : transparent;
 
-                HorizontalLayout {
-                    padding-left: 8px + max(0, item.level - 1) * 12px;
-                    padding-right: 6px;
-                    spacing: 5px;
-                    alignment: start;
+            // Only what can be seen has any content.
+            if self.y + self.height + parent.scroll-y > 0px && self.y + parent.scroll-y < root.height: HorizontalLayout {
+                padding-left: 8px + max(0, item.level - 1) * 12px;
+                padding-right: 6px;
+                spacing: 5px;
+                alignment: start;
 
-                    if item.number != "": Text {
-                        text: item.number;
-                        color: Theme.text-secondary;
-                        font-size: 12.5px;
-                        vertical-alignment: center;
-                    }
-                    Text {
-                        horizontal-stretch: 1;
-                        text: item.text != "" ? item.text : Texts.get("outline.emptyHeading", Texts.language);
-                        color: Theme.text-primary;
-                        font-size: 12.5px;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
+                if item.number != "": Text {
+                    text: item.number;
+                    color: Theme.text-secondary;
+                    font-size: 12.5px;
+                    vertical-alignment: center;
                 }
-
-                item-ta := TouchArea {
-                    mouse-cursor: MouseCursor.pointer;
-                    clicked => { root.jump(item.pos); }
+                Text {
+                    horizontal-stretch: 1;
+                    text: item.text;
+                    color: Theme.text-primary;
+                    font-size: 12.5px;
+                    vertical-alignment: center;
+                    overflow: elide;
                 }
+            }
+
+            item-ta := HintArea {
+                hint: item.text;
+                mouse-cursor: MouseCursor.pointer;
+                clicked => { root.jump(item.pos); }
             }
         }
     }

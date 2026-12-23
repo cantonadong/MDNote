@@ -2,12 +2,21 @@ import { Shadow } from "shadow.slint";
 import { Theme } from "theme.slint";
 import { Texts } from "texts.slint";
 import { AppButton } from "controls.slint";
+import { HintArea } from "tip.slint";
 
 export component ToastBanner inherits Rectangle {
     in property <string> message;
 
-    height: 36px;
-    width: msg.preferred-width + 32px;
+    in property <length> limit;
+    // One line for itself, to see how wide that is.
+    probe := Text {
+        visible: false;
+        text: root.message;
+        font-size: 13px;
+    }
+
+    width: min(root.limit, probe.preferred-width + 32px);
+    height: max(Theme.text-height(13px), msg.preferred-height) + 16px;
     border-radius: 6px;
     background: #37352f;
     Shadow {
@@ -27,7 +36,7 @@ export component ToastBanner inherits Rectangle {
         text: root.message;
         color: #ffffff;
         font-size: 13px;
-        horizontal-alignment: center;
+        wrap: word-wrap;
         vertical-alignment: center;
     }
 }
@@ -40,9 +49,10 @@ export component ExportToast inherits Rectangle {
     callback open-file();
     callback close();
 
-    width: 420px;
+    in property <length> limit;
+    width: min(420px, root.limit);
     border-radius: 8px;
-    border-width: 1px;
+    border-width: Theme.line;
     border-color: Theme.border;
     background: Theme.content-bg;
     Shadow {
@@ -55,8 +65,11 @@ export component ExportToast inherits Rectangle {
         line: parent.border-color;
     }
 
+    // Nothing below it is clicked through it.
+    TouchArea { }
+
     VerticalLayout {
-        padding: 12px;
+        padding: 12px + Theme.line;
         spacing: 0px;
 
         if root.exporting: HorizontalLayout {
@@ -73,24 +86,19 @@ export component ExportToast inherits Rectangle {
                     border-width: 2px;
                     border-color: Theme.border;
 
-                    // Animated pulse avoids a persistent Timer while indicating progress.
+                    // The top quarter of the ring, once around in 0.8 s.
                     Path {
+                        property <angle> turn: mod(animation-tick() / 800ms, 1.0) * 360deg;
                         width: 100%;
                         height: 100%;
-                        viewbox-x: 0;
-                        viewbox-y: 0;
                         viewbox-width: 14;
                         viewbox-height: 14;
-                        fill: transparent;
                         stroke: Theme.accent;
                         stroke-width: 2px;
-                        stroke-line-cap: round;
-                        opacity: 0.45 + 0.55 * abs(sin(mod(animation-tick() / 1200ms, 1.0) * 180deg));
-                        commands: "M 7 1 A 6 6 0 0 1 13 7";
+                        commands: "M \{7 + 6 * sin(self.turn - 45deg)} \{7 - 6 * cos(self.turn - 45deg)} A 6 6 0 0 1 \{7 + 6 * sin(self.turn + 45deg)} \{7 - 6 * cos(self.turn + 45deg)}";
                     }
                 }
             }
-
             Text {
                 text: Texts.get(root.is-html ? "toast.exportHtmlProcessing" : "toast.exportPdfProcessing", Texts.language);
                 color: Theme.text-primary;
@@ -101,9 +109,10 @@ export component ExportToast inherits Rectangle {
         }
 
         if !root.exporting: VerticalLayout {
-            spacing: 4px;
+            spacing: 0px;
 
             Text {
+                height: Theme.text-height(13px) + 4px;
                 text: Texts.get(root.is-html ? "toast.exportHtmlSuccess" : "toast.exportPdfSuccess", Texts.language);
                 color: Theme.text-primary;
                 font-size: 13px;
@@ -111,13 +120,15 @@ export component ExportToast inherits Rectangle {
             }
 
             Text {
+                height: Theme.text-height(13px);
                 text: root.exported-path;
                 color: Theme.text-secondary;
                 font-size: 13px;
                 overflow: elide;
+                HintArea { hint: root.exported-path; }
             }
 
-            Rectangle { height: 6px; }
+            Rectangle { height: 10px; }
 
             HorizontalLayout {
                 alignment: end;
@@ -169,7 +180,8 @@ export component ExportToast inherits Rectangle {
             horizontal-alignment: center;
             vertical-alignment: center;
         }
-        close-ta := TouchArea {
+        close-ta := HintArea {
+            hint: Texts.get("findreplace.close", Texts.language);
             mouse-cursor: MouseCursor.pointer;
             clicked => { root.close(); }
         }
@@ -183,7 +195,7 @@ export component UpdateReadyToast inherits Rectangle {
 
     width: 244px;
     border-radius: 8px;
-    border-width: 1px;
+    border-width: Theme.line;
     border-color: Theme.border;
     background: Theme.content-bg;
     Shadow {
@@ -195,6 +207,8 @@ export component UpdateReadyToast inherits Rectangle {
         line-width: parent.border-width;
         line: parent.border-color;
     }
+
+    TouchArea { }
 
     VerticalLayout {
         padding-left: 12px;

@@ -1,7 +1,51 @@
 import { Theme } from "theme.slint";
 import { Texts } from "texts.slint";
-import { AppButton, AppCheckbox, AppInput, ThinVScrollbar } from "controls.slint";
+import { AppButton, AppInput, CheckRow, ScrollArea } from "controls.slint";
 
+
+component Label inherits Text {
+    height: Theme.text-height(14px);
+    color: Theme.text-primary;
+    font-size: 14px;
+    font-weight: 600;
+    vertical-alignment: center;
+}
+
+component Rule inherits Rectangle {
+    height: Theme.line;
+    background: Theme.border;
+}
+
+// A field with its name above and a remark below.
+component Field inherits VerticalLayout {
+    in property <string> label;
+    in property <string> remark;
+    in-out property <string> text <=> input.text;
+    in property <string> placeholder <=> input.placeholder;
+    in property <bool> password <=> input.password;
+    in property <bool> numeric <=> input.numeric;
+
+    spacing: 4px;
+    Text {
+        height: Theme.text-height(12.5px);
+        text: root.label;
+        color: Theme.text-secondary;
+        font-size: 12.5px;
+        vertical-alignment: center;
+    }
+    input := AppInput { }
+    if root.remark != "": Text {
+        width: root.width;
+        // Whole lines of 1.4 times the size, which Slint rounds up.
+        height: floor(self.preferred-height / 16.1px) * 16.1px;
+        text: root.remark;
+        color: Theme.text-secondary;
+        opacity: 0.8;
+        font-size: 11.5px;
+        line-height-factor: 1.0526;
+        wrap: word-wrap;
+    }
+}
 export component SettingsPanel inherits Rectangle {
     in property <string> version: "";
     // 0=zh, 1=en, 2=system
@@ -32,346 +76,184 @@ export component SettingsPanel inherits Rectangle {
     background: Theme.content-bg;
     clip: true;
 
-    scroll := Flickable {
+    area := ScrollArea {
         width: parent.width;
         height: parent.height;
-        content-width: self.width;
-        content-height: max(self.height, col.preferred-height);
+        content-height: col.preferred-height;
 
-        col-wrap := Rectangle {
-            width: scroll.width;
-            height: col.preferred-height;
+        col := VerticalLayout {
+            // As wide as it is beside the scrollbar, whether that is there or not.
+            width: min(560px, root.width - 15px);
+            height: self.preferred-height;
+            x: (area.room - self.width) / 2;
+            y: 0px;
+            padding-left: 40px;
+            padding-right: 40px;
+            padding-top: 56px;
+            padding-bottom: 56px;
 
-            col := VerticalLayout {
-                width: min(560px, parent.width);
-                x: (parent.width - self.width) / 2;
-                padding-left: 40px;
-                padding-right: 40px;
-                padding-top: 56px;
-                padding-bottom: 56px;
-                spacing: 0px;
+            Rectangle {
+                height: Theme.text-height(22px) + 28px;
+                title := Text {
+                    x: 0px;
+                    y: 0px;
+                    height: Theme.text-height(22px);
+                    text: Texts.get("settings.title", Texts.language);
+                    color: Theme.text-primary;
+                    font-size: 22px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                // On the same baseline.
+                Text {
+                    x: title.preferred-width + 10px;
+                    y: round((22 - 12) * 1.0791 * Theme.scale) / Theme.scale * 1px;
+                    height: Theme.text-height(12px);
+                    text: "v" + root.version;
+                    color: Theme.text-secondary;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+            }
 
-                // Header
+            Rule { }
+            VerticalLayout {
+                padding-top: 18px;
+                padding-bottom: 18px;
+                spacing: 8px;
+                Label { text: Texts.get("settings.language.label", Texts.language); }
                 HorizontalLayout {
-                    spacing: 10px;
-                    padding-bottom: 28px;
                     alignment: start;
-
-                    Text {
-                        text: Texts.get("settings.title", Texts.language);
-                        color: Theme.text-primary;
-                        font-size: 22px;
-                        font-weight: 700;
-                        vertical-alignment: bottom;
-                    }
-                    if root.version != "": Text {
-                        text: "v" + root.version;
-                        color: Theme.text-secondary;
-                        font-size: 12px;
-                        vertical-alignment: bottom;
-                    }
-                }
-
-                // Language section
-                Rectangle { height: 1px; background: Theme.border; }
-                VerticalLayout {
-                    padding-top: 18px;
-                    padding-bottom: 18px;
                     spacing: 8px;
-
-                    Text {
-                        text: Texts.get("settings.language.label", Texts.language);
-                        color: Theme.text-primary;
-                        font-size: 14px;
-                        font-weight: 600;
-                    }
-
-                    HorizontalLayout {
-                        alignment: start;
-                        spacing: 8px;
-
-                        AppButton {
-                            text: Texts.get("settings.language.zh", Texts.language);
-                            active: root.language == 0;
-                            pad-x: 14px;
-                            clicked => {
-                                root.language = 0;
-                                root.change-language(0);
-                            }
-                        }
-                        AppButton {
-                            text: Texts.get("settings.language.en", Texts.language);
-                            active: root.language == 1;
-                            pad-x: 14px;
-                            clicked => {
-                                root.language = 1;
-                                root.change-language(1);
-                            }
-                        }
-                        AppButton {
-                            text: Texts.get("settings.language.system", Texts.language);
-                            active: root.language == 2;
-                            pad-x: 14px;
-                            clicked => {
-                                root.language = 2;
-                                root.change-language(2);
-                            }
-                        }
-                    }
-                }
-
-                // Outline numbering section
-                Rectangle { height: 1px; background: Theme.border; }
-                VerticalLayout {
-                    padding-top: 18px;
-                    padding-bottom: 18px;
-                    spacing: 8px;
-
-                    Text {
-                        text: Texts.get("settings.outline.label", Texts.language);
-                        color: Theme.text-primary;
-                        font-size: 14px;
-                        font-weight: 600;
-                    }
-
-                    HorizontalLayout {
-                        spacing: 8px;
-                        alignment: start;
-
-                        VerticalLayout {
-                            alignment: center;
-                            AppCheckbox {
-                                checked <=> root.outline-auto-number;
-                                toggled(v) => { root.toggle-outline-auto-number(v); }
-                            }
-                        }
-                        Text {
-                            horizontal-stretch: 1;
-                            text: Texts.get("settings.outline.desc", Texts.language);
-                            color: Theme.text-secondary;
-                            font-size: 12.5px;
-                            wrap: word-wrap;
-                            vertical-alignment: center;
-                        }
-                    }
-                }
-
-                // Grammar check section
-                Rectangle { height: 1px; background: Theme.border; }
-                VerticalLayout {
-                    padding-top: 18px;
-                    padding-bottom: 18px;
-                    spacing: 8px;
-
-                    Text {
-                        text: Texts.get("settings.grammar.label", Texts.language);
-                        color: Theme.text-primary;
-                        font-size: 14px;
-                        font-weight: 600;
-                    }
-
-                    HorizontalLayout {
-                        spacing: 8px;
-                        alignment: start;
-
-                        VerticalLayout {
-                            alignment: center;
-                            AppCheckbox {
-                                checked <=> root.grammar-check-enabled;
-                                toggled(v) => { root.toggle-grammar-check(v); }
-                            }
-                        }
-                        Text {
-                            horizontal-stretch: 1;
-                            text: Texts.get("settings.grammar.desc", Texts.language);
-                            color: Theme.text-secondary;
-                            font-size: 12.5px;
-                            wrap: word-wrap;
-                            vertical-alignment: center;
-                        }
-                    }
-                }
-
-                // Cloud sync section
-                Rectangle { height: 1px; background: Theme.border; }
-                VerticalLayout {
-                    padding-top: 18px;
-                    padding-bottom: 18px;
-                    spacing: 10px;
-
-                    VerticalLayout {
-                        spacing: 4px;
-
-                        Text {
-                            text: Texts.get("settings.sync.label", Texts.language);
-                            color: Theme.text-primary;
-                            font-size: 14px;
-                            font-weight: 600;
-                        }
-                        Text {
-                            text: Texts.get("settings.sync.desc", Texts.language);
-                            color: Theme.text-secondary;
-                            font-size: 12.5px;
-                            wrap: word-wrap;
-                        }
-                    }
-
-                    HorizontalLayout {
-                        spacing: 8px;
-                        alignment: start;
-
-                        VerticalLayout {
-                            alignment: center;
-                            AppCheckbox {
-                                checked <=> root.sync-enabled;
-                                toggled(v) => { root.toggle-sync-enabled(v); }
-                            }
-                        }
-                        Text {
-                            text: Texts.get("settings.sync.enable", Texts.language);
-                            color: Theme.text-secondary;
-                            font-size: 12.5px;
-                            vertical-alignment: center;
-                        }
-                    }
-
-                    // Sync form (max-width 360px)
-                    VerticalLayout {
-                        padding-top: 4px;
-                        spacing: 10px;
-                        max-width: 360px;
-
-                        VerticalLayout {
-                            spacing: 4px;
-                            Text {
-                                text: Texts.get("settings.sync.url", Texts.language);
-                                color: Theme.text-secondary;
-                                font-size: 12.5px;
-                            }
-                            AppInput {
-                                text <=> root.sync-url;
-                                placeholder: "https://your-username.teracloud.jp/dav/";
-                                pad-x: 10px;
-                            }
-                            Text {
-                                text: Texts.get("settings.sync.urlHint", Texts.language);
-                                color: Theme.text-secondary;
-                                opacity: 0.8;
-                                font-size: 11.5px;
-                                wrap: word-wrap;
-                            }
-                        }
-
-                        VerticalLayout {
-                            spacing: 4px;
-                            Text {
-                                text: Texts.get("settings.sync.username", Texts.language);
-                                color: Theme.text-secondary;
-                                font-size: 12.5px;
-                            }
-                            AppInput {
-                                text <=> root.sync-username;
-                                pad-x: 10px;
-                            }
-                            Text {
-                                text: Texts.get("settings.sync.usernameHint", Texts.language);
-                                color: Theme.text-secondary;
-                                opacity: 0.8;
-                                font-size: 11.5px;
-                                wrap: word-wrap;
-                            }
-                        }
-
-                        VerticalLayout {
-                            spacing: 4px;
-                            Text {
-                                text: Texts.get("settings.sync.password", Texts.language);
-                                color: Theme.text-secondary;
-                                font-size: 12.5px;
-                            }
-                            AppInput {
-                                text <=> root.sync-password;
-                                password: true;
-                                pad-x: 10px;
-                            }
-                            Text {
-                                text: Texts.get("settings.sync.passwordHint", Texts.language);
-                                color: Theme.text-secondary;
-                                opacity: 0.8;
-                                font-size: 11.5px;
-                                wrap: word-wrap;
-                            }
-                        }
-
-                        VerticalLayout {
-                            spacing: 4px;
-                            max-width: 140px;
-                            Text {
-                                text: Texts.get("settings.sync.interval", Texts.language);
-                                color: Theme.text-secondary;
-                                font-size: 12.5px;
-                            }
-                            AppInput {
-                                text <=> root.sync-interval;
-                                numeric: true;
-                                pad-x: 10px;
-                            }
-                        }
-                    }
-
-                    // Sync action buttons
-                    HorizontalLayout {
-                        padding-top: 4px;
-                        alignment: start;
-                        spacing: 8px;
-
-                        AppButton {
-                            text: Texts.get("settings.sync.test", Texts.language);
-                            disabled: root.test-state == 1;
-                            pad-x: 14px;
-                            clicked => { root.test-connection(); }
-                        }
-                        AppButton {
-                            text: Texts.get(root.saved-feedback ? "settings.sync.saved" : "settings.sync.save", Texts.language);
-                            pad-x: 14px;
-                            clicked => { root.save-sync-settings(); }
-                        }
-                        AppButton {
-                            text: Texts.get("settings.sync.syncNow", Texts.language);
-                            disabled: root.sync-now-running || !root.sync-now-enabled;
-                            pad-x: 14px;
-                            clicked => { root.sync-now(); }
-                        }
-                    }
-
-                    if root.test-state == 2: Text {
-                        text: Texts.get("settings.sync.testSuccess", Texts.language);
-                        color: #2f9e44;
-                        font-size: 12.5px;
-                    }
-                    if root.test-state == 3: Text {
-                        text: Texts.get("settings.sync.testFailed", Texts.language) + "：" + root.test-message;
-                        color: #e03e3e;
-                        font-size: 12.5px;
-                        wrap: word-wrap;
-                    }
-
-                    Text {
-                        text: Texts.get("settings.sync.lastSync", Texts.language) + "：" + root.last-sync-text;
-                        color: Theme.text-secondary;
-                        font-size: 12.5px;
+                    for name[i] in ["settings.language.zh", "settings.language.en", "settings.language.system"]: AppButton {
+                        text: Texts.get(name, Texts.language);
+                        active: root.language == i;
+                        pad-x: 14px;
+                        clicked => { root.change-language(i); }
                     }
                 }
             }
-        }
-    }
 
-    ThinVScrollbar {
-        x: parent.width - self.width;
-        y: 0px;
-        height: parent.height;
-        content-height: scroll.content-height;
-        view-height: scroll.height;
-        scroll-y <=> scroll.content-y;
+            Rule { }
+            VerticalLayout {
+                padding-top: 18px;
+                padding-bottom: 18px;
+                spacing: 8px;
+                Label { text: Texts.get("settings.outline.label", Texts.language); }
+                CheckRow {
+                    text: Texts.get("settings.outline.desc", Texts.language);
+                    checked: root.outline-auto-number;
+                    toggled => { root.toggle-outline-auto-number(!root.outline-auto-number); }
+                }
+            }
+
+            Rule { }
+            VerticalLayout {
+                padding-top: 18px;
+                padding-bottom: 18px;
+                spacing: 8px;
+                Label { text: Texts.get("settings.grammar.label", Texts.language); }
+                CheckRow {
+                    text: Texts.get("settings.grammar.desc", Texts.language);
+                    checked: root.grammar-check-enabled;
+                    toggled => { root.toggle-grammar-check(!root.grammar-check-enabled); }
+                }
+            }
+
+            Rule { }
+            VerticalLayout {
+                padding-top: 18px;
+                padding-bottom: 18px;
+                Label { text: Texts.get("settings.sync.label", Texts.language); }
+                // One less, as Slint puts all of the added height above a line.
+                Rectangle { height: 3px; }
+                Text {
+                    text: Texts.get("settings.sync.desc", Texts.language);
+                    color: Theme.text-secondary;
+                    font-size: 12.5px;
+                    line-height-factor: 1.1277;
+                    wrap: word-wrap;
+                }
+                Rectangle { height: 11px; }
+                CheckRow {
+                    text: Texts.get("settings.sync.enable", Texts.language);
+                    checked: root.sync-enabled;
+                    toggled => { root.toggle-sync-enabled(!root.sync-enabled); }
+                }
+                Rectangle { height: 14px; }
+                HorizontalLayout {
+                    alignment: start;
+                    VerticalLayout {
+                        width: min(360px, col.width - 80px);
+                        spacing: 10px;
+                        Field {
+                            label: Texts.get("settings.sync.url", Texts.language);
+                            remark: Texts.get("settings.sync.urlHint", Texts.language);
+                            text <=> root.sync-url;
+                            placeholder: "https://your-username.teracloud.jp/dav/";
+                        }
+                        Field {
+                            label: Texts.get("settings.sync.username", Texts.language);
+                            remark: Texts.get("settings.sync.usernameHint", Texts.language);
+                            text <=> root.sync-username;
+                        }
+                        Field {
+                            label: Texts.get("settings.sync.password", Texts.language);
+                            remark: Texts.get("settings.sync.passwordHint", Texts.language);
+                            text <=> root.sync-password;
+                            password: true;
+                        }
+                        HorizontalLayout {
+                            alignment: start;
+                            Field {
+                                width: 140px;
+                                label: Texts.get("settings.sync.interval", Texts.language);
+                                text <=> root.sync-interval;
+                                numeric: true;
+                            }
+                        }
+                    }
+                }
+                Rectangle { height: 14px; }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: 8px;
+                    AppButton {
+                        text: Texts.get("settings.sync.test", Texts.language);
+                        disabled: root.test-state == 1;
+                        pad-x: 14px;
+                        clicked => { root.test-connection(); }
+                    }
+                    AppButton {
+                        text: Texts.get(root.saved-feedback ? "settings.sync.saved" : "settings.sync.save", Texts.language);
+                        pad-x: 14px;
+                        clicked => { root.save-sync-settings(); }
+                    }
+                    AppButton {
+                        text: Texts.get("settings.sync.syncNow", Texts.language);
+                        disabled: root.sync-now-running || !root.sync-now-enabled;
+                        pad-x: 14px;
+                        clicked => { root.sync-now(); }
+                    }
+                }
+                if root.test-state >= 2: Text {
+                    height: self.preferred-height + 10px;
+                    text: root.test-state == 2 ? Texts.get("settings.sync.testSuccess", Texts.language)
+                        : Texts.get("settings.sync.testFailed", Texts.language) + "：" + root.test-message;
+                    color: root.test-state == 2 ? #2f9e44 : #e03e3e;
+                    font-size: 12.5px;
+                    wrap: word-wrap;
+                    vertical-alignment: bottom;
+                }
+                Text {
+                    height: 28.75px;
+                    text: Texts.get("settings.sync.lastSync", Texts.language) + "：" + root.last-sync-text;
+                    color: Theme.text-secondary;
+                    font-size: 12.5px;
+                    line-height-factor: 1.1277;
+                    vertical-alignment: bottom;
+                }
+            }
+        }
     }
 }

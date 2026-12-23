@@ -433,7 +433,7 @@ export component TableCellSelectionToolbar {
         }
 
         layout := VerticalLayout {
-            padding: 4px;
+            padding: 4px + Theme.line;
             spacing: 2px;
 
             MenuItem {
@@ -553,7 +553,7 @@ export component TableHeaderMenu {
         height: parent.height;
 
         layout := VerticalLayout {
-            padding: 6px;
+            padding: 6px + Theme.line;
             spacing: 2px;
 
             MenuItem {
@@ -647,7 +647,7 @@ export component TableRowMenu {
         height: parent.height;
 
         layout := VerticalLayout {
-            padding: 4px;
+            padding: 4px + Theme.line;
             spacing: 1px;
 
             MenuItem {
@@ -687,7 +687,7 @@ export component TableColMenu {
         height: parent.height;
 
         layout := VerticalLayout {
-            padding: 4px;
+            padding: 4px + Theme.line;
             spacing: 1px;
 
             MenuItem {
@@ -820,7 +820,7 @@ export component TablePreviewGrid inherits Rectangle {
     in property <[length]> hline-offsets;
 
     clip: true;
-    border-width: 1px;
+    border-width: Theme.line;
     border-color: root.removing ? #e03e3e : Theme.accent;
     background: root.removing ? rgba(224, 62, 62, 0.16) : rgba(35, 131, 226, 0.12);
 

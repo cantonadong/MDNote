@@ -875,6 +875,14 @@ impl State {
             let (x, y, width, height) = (at(a.x), at(a.y), at(a.width), at(a.height));
             bits.push(TableBit { kind: 13, lit: false, x, y, width, height, text: Default::default() });
         }
+        let hint = match bits.iter().find(|b| b.lit).map(|b| b.kind) {
+            Some(0) => "table.rowGrip",
+            Some(1) => "table.colGrip",
+            Some(2) => "table.addRow",
+            Some(3 | 12) => "table.addCol",
+            _ => "",
+        };
+        ui.set_table_hint(if hint.is_empty() { hint } else { self.shell.lang.text(hint) }.into());
         shell::set(&self.shell.shown_bits, bits);
     }
 

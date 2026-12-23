@@ -14,7 +14,7 @@ export component DragGhost inherits Rectangle {
     height: label.preferred-height + 10px;
     opacity: 0.85;
     border-radius: 6px;
-    border-width: 1px;
+    border-width: Theme.line;
     border-color: Theme.border;
     background: Theme.content-bg;
     Shadow {
@@ -119,7 +119,7 @@ export component CodeLanguageSelect {
             width: parent.width;
             height: parent.height;
             background: #ffffff;
-            border-width: 1px;
+            border-width: Theme.line;
             border-color: rgba(0, 0, 0, 0.16);
             border-radius: 6px;
             Shadow {
@@ -180,7 +180,7 @@ export component CodeLanguageButton inherits Rectangle {
     height: 26px;
     width: min(130px, max(64px, btn-txt.preferred-width + 32px));
     border-radius: 5px;
-    border-width: 1px;
+    border-width: Theme.line;
     border-color: Theme.border;
     background: #ffffff;
 

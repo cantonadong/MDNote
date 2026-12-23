@@ -1,12 +1,38 @@
-import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Texts } from "texts.slint";
 import { MenuSurface, MenuItem } from "overlay-controls.slint";
+import { ScrollArea } from "controls.slint";
 
 export struct BlockMenuItem {
     key: string,
     label: string,
     icon: string,
+}
+
+// The kinds of blocks one below the other, scrolled together with the space around them.
+component Kinds inherits ScrollArea {
+    in property <[BlockMenuItem]> items;
+    in property <int> chosen: -1;
+    property <length> item-height: Theme.text-height(13px) + 14px;
+    out property <length> whole: root.items.length * root.item-height + 8px;
+    callback picked(string);
+    callback pointed(int, bool);
+
+    public function show-row(i: int) {
+        root.reveal(4px + i * root.item-height, root.item-height);
+    }
+
+    content-height: root.whole;
+    for item[i] in root.items: MenuItem {
+        x: 4px;
+        y: 4px + i * root.item-height;
+        width: root.room - 8px;
+        icon-name: item.icon;
+        label: item.label;
+        highlighted: i == root.chosen;
+        hovered(h) => { root.pointed(i, h); }
+        clicked => { root.picked(item.key); }
+    }
 }
 
 // Block handle menu (.block-menu) in "add" or "actions" mode.
@@ -35,14 +61,14 @@ export component BlockMenu {
     property <int> format-sub-hover-count: 0;
     property <bool> format-menu-open: root.format-entry-hovered || root.format-sub-hover-count > 0;
     property <length> menu-width: 176px;
-    property <length> submenu-height: min(320px, root.items.length * 30px + 8px);
+    property <length> list-height: min(320px, root.items.length * (Theme.text-height(13px) + 14px) + 8px + 2 * Theme.line);
 
     width: root.mode == "actions"
         ? max(160px, actions-layout.preferred-width)
         : max(160px, root.menu-width);
     height: root.mode == "actions"
         ? actions-layout.preferred-height
-        : min(320px, max(38px, root.items.length * 30px + 8px));
+        : root.list-height;
 
     // Actions mode uses overflow-visible style so the "change format" submenu can extend sideways.
     MenuSurface {
@@ -54,7 +80,7 @@ export component BlockMenu {
 
         actions-layout := VerticalLayout {
             visible: root.mode == "actions";
-            padding: 4px;
+            padding: 4px + Theme.line;
             spacing: 0px;
 
             MenuItem {
@@ -124,17 +150,13 @@ export component BlockMenu {
             }
         }
 
-        if root.mode == "add": ListView {
-            x: 4px;
-            y: 4px;
-            width: parent.width - 8px;
-            height: parent.height - 8px;
-
-            for item in root.items: MenuItem {
-                icon-name: item.icon;
-                label: item.label;
-                clicked => { root.item-clicked(item.key); }
-            }
+        if root.mode == "add": Kinds {
+            x: Theme.line;
+            y: Theme.line;
+            width: parent.width - 2 * Theme.line;
+            height: parent.height - 2 * Theme.line;
+            items: root.items;
+            picked(key) => { root.item-clicked(key); }
         }
     }
 
@@ -142,7 +164,7 @@ export component BlockMenu {
         x: root.submenu-on-left ? -(self.width) : parent.width;
         y: min(format-entry.y - 4px, root.space-below - self.height);
         width: max(160px, root.menu-width);
-        height: max(38px, root.submenu-height);
+        height: root.list-height;
         shadow-blur: 20px;
         shadow-y: 6px;
 
@@ -153,21 +175,17 @@ export component BlockMenu {
             }
         }
 
-        ListView {
-            x: 4px;
-            y: 4px;
-            width: parent.width - 8px;
-            height: parent.height - 8px;
-
-            for item in root.items: MenuItem {
-                icon-name: item.icon;
-                label: item.label;
-                hovered(h) => {
-                    if h { root.format-sub-hover-count += 1; }
-                    else { root.format-sub-hover-count = max(0, root.format-sub-hover-count - 1); }
-                }
-                clicked => { root.item-clicked(item.key); }
+        Kinds {
+            x: Theme.line;
+            y: Theme.line;
+            width: parent.width - 2 * Theme.line;
+            height: parent.height - 2 * Theme.line;
+            items: root.items;
+            pointed(i, h) => {
+                if h { root.format-sub-hover-count += 1; }
+                else { root.format-sub-hover-count = max(0, root.format-sub-hover-count - 1); }
             }
+            picked(key) => { root.item-clicked(key); }
         }
     }
 }
@@ -182,21 +200,16 @@ export component SlashMenu {
     callback highlight-changed(int);
     callback close-requested();
 
-    // Keep the highlighted row visible inside the ListView viewport.
     changed highlight-index => {
         if root.items.length > 0 && root.highlight-index >= 0 {
-            if (root.highlight-index * 30px) + list.content-y < 0px {
-                list.content-y = -(root.highlight-index * 30px);
-            } else if (root.highlight-index * 30px + 30px) + list.content-y > list.visible-height {
-                list.content-y = list.visible-height - (root.highlight-index * 30px + 30px);
-            }
+            list.show-row(root.highlight-index);
         }
     }
 
     width: max(160px, root.menu-width);
     height: root.items.length == 0
         ? 40px
-        : min(320px, root.items.length * 30px + 8px);
+        : min(320px, root.items.length * (Theme.text-height(13px) + 14px) + 8px + 2 * Theme.line);
 
     // The keys come from the editor, which keeps the focus.
     Rectangle {
@@ -217,22 +230,16 @@ export component SlashMenu {
                 overflow: elide;
             }
 
-            list := ListView {
+            list := Kinds {
+                x: Theme.line;
+                y: Theme.line;
+                width: parent.width - 2 * Theme.line;
+                height: parent.height - 2 * Theme.line;
                 visible: root.items.length > 0;
-                x: 4px;
-                y: 4px;
-                width: parent.width - 8px;
-                height: max(0px, parent.height - 8px);
-
-                for item[i] in root.items: MenuItem {
-                    icon-name: item.icon;
-                    label: item.label;
-                    highlighted: i == root.highlight-index;
-                    hovered(h) => {
-                        if h { root.highlight-changed(i); }
-                    }
-                    clicked => { root.item-clicked(item.key); }
-                }
+                items: root.items;
+                chosen: root.highlight-index;
+                pointed(i, h) => { if h { root.highlight-changed(i); } }
+                picked(key) => { root.item-clicked(key); }
             }
         }
     }

@@ -1,0 +1,86 @@
+import { Theme } from "theme.slint";
+import { Shadow } from "shadow.slint";
+
+// What is said about the thing under the pointer, once that has stayed there for a moment.
+export global Tips {
+    in-out property <string> text;
+    in-out property <bool> shown;
+    in-out property <length> x;
+    in-out property <length> y;
+    // Where the thing is, to tell it from the next one.
+    property <length> left;
+    property <length> top;
+    pure callback color-name(color) -> string;
+
+    public function ask(text: string, left: length, top: length, x: length, y: length) {
+        root.shown = false;
+        root.text = text;
+        root.left = left;
+        root.top = top;
+        root.x = x;
+        root.y = y;
+    }
+    public function follow(x: length, y: length) {
+        if !root.shown {
+            root.x = x;
+            root.y = y;
+        }
+    }
+    public function leave(left: length, top: length) {
+        if root.left == left && root.top == top {
+            root.hide();
+        }
+    }
+    public function hide() {
+        root.shown = false;
+        root.text = "";
+    }
+}
+
+// A touch area with a tip.
+export component HintArea inherits TouchArea {
+    in property <string> hint;
+    changed has-hover => {
+        if self.has-hover && root.hint != "" {
+            Tips.ask(root.hint, self.absolute-position.x, self.absolute-position.y,
+                self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+        } else {
+            Tips.leave(self.absolute-position.x, self.absolute-position.y);
+        }
+    }
+    changed mouse-x => {
+        if self.has-hover { Tips.follow(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
+    }
+    changed mouse-y => {
+        if self.has-hover { Tips.follow(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
+    }
+    changed pressed => { if self.pressed { Tips.hide(); } }
+}
+
+export component Tip inherits Rectangle {
+    in property <length> limit;
+    width: min(root.limit, words.preferred-width + 17px);
+    height: words.preferred-height + 9px;
+    border-radius: 4px;
+    border-width: Theme.line;
+    border-color: #d0d0d0;
+    background: #ffffff;
+    Shadow {
+        blur: 8px;
+        down: 3px;
+        strength: 0.14;
+        paper: parent.background;
+        radius: parent.border-radius;
+        line-width: parent.border-width;
+        line: parent.border-color;
+    }
+    words := Text {
+        x: 8px;
+        y: 4px;
+        width: parent.width - 16px;
+        text: Tips.text;
+        color: #575757;
+        font-size: 12px;
+        wrap: word-wrap;
+    }
+}

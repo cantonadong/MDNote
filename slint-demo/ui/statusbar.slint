@@ -1,5 +1,6 @@
 import { Theme } from "theme.slint";
 import { Texts } from "texts.slint";
+import { HintArea } from "tip.slint";
 
 export component StatusBar inherits Rectangle {
     in property <int> word-count: 0;
@@ -9,6 +10,8 @@ export component StatusBar inherits Rectangle {
     // 0=idle, 1=success, 2=error, 3=pending
     in property <int> sync-state: 0;
     in property <string> sync-text: "";
+    // What went wrong, if something did.
+    in property <string> sync-tip;
     callback reset-zoom();
 
     height: 34px;
@@ -19,7 +22,7 @@ export component StatusBar inherits Rectangle {
         x: 0px;
         y: 0px;
         width: 100%;
-        height: 1px;
+        height: Theme.line;
         background: Theme.border;
     }
 
@@ -63,6 +66,19 @@ export component StatusBar inherits Rectangle {
         }
     }
 
+    if root.sync-enabled && root.sync-configured: HintArea {
+        width: min(sync-probe.preferred-width + 13px, parent.width * 0.6);
+        height: Theme.text-height(12px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        hint: root.sync-tip != "" ? root.sync-tip : root.sync-text;
+        sync-probe := Text {
+            visible: false;
+            text: root.sync-text;
+            font-size: 12px;
+        }
+    }
+
     // Right zoom reset button
     Rectangle {
         x: parent.width - 8px - self.width;
@@ -81,7 +97,8 @@ export component StatusBar inherits Rectangle {
             horizontal-alignment: center;
             vertical-alignment: center;
         }
-        zoom-ta := TouchArea {
+        zoom-ta := HintArea {
+            hint: Texts.get("statusbar.zoom.reset", Texts.language);
             mouse-cursor: MouseCursor.pointer;
             clicked => { root.reset-zoom(); }
         }

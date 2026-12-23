@@ -1,6 +1,7 @@
 import { Shadow } from "shadow.slint";
 import { Theme } from "theme.slint";
 import { Icon } from "icon.slint";
+import { HintArea } from "tip.slint";
 
 export component MenuSurface inherits Rectangle {
     in property <length> min-menu-width: 160px;
@@ -11,7 +12,7 @@ export component MenuSurface inherits Rectangle {
     in property <color> shadow-color: rgba(0, 0, 0, 0.15);
 
     background: Theme.content-bg;
-    border-width: 1px;
+    border-width: Theme.line;
     border-color: Theme.border;
     border-radius: root.radius;
     Shadow {
@@ -83,7 +84,7 @@ export component MenuItem inherits Rectangle {
     out property <bool> is-hovered: ta.has-hover;
 
     border-radius: root.compact ? 4px : 5px;
-    height: root.compact ? 28px : 30px;
+    height: Theme.text-height(root.font-size) + 2 * root.pad-y;
     opacity: root.enabled ? 1.0 : 0.4;
     background: !root.enabled
         ? transparent
@@ -100,7 +101,6 @@ export component MenuItem inherits Rectangle {
         padding-top: root.pad-y;
         padding-bottom: root.pad-y;
         spacing: root.item-gap;
-        alignment: start;
 
         if root.symbol != "": Rectangle {
             width: 14px;
@@ -201,6 +201,7 @@ export component MenuSwitchRow inherits Rectangle {
 
 export component IconButton inherits Rectangle {
     in property <string> icon-name;
+    in property <string> hint;
     in property <length> icon-size: 16px;
     in property <length> btn-size: 28px;
     in property <length> radius: 5px;
@@ -233,7 +234,8 @@ export component IconButton inherits Rectangle {
             : ta.has-hover ? root.hover-icon-color : root.icon-color;
     }
 
-    ta := TouchArea {
+    ta := HintArea {
+        hint: root.hint;
         enabled: root.enabled;
         mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
         clicked => { root.clicked(); }

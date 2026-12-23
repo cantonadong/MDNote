@@ -1,9 +1,12 @@
 import { Picture } from "picture.slint";
 import { Theme } from "theme.slint";
+import { Texts } from "texts.slint";
+import { HintArea } from "tip.slint";
 import { IconButton } from "controls.slint";
 
 component ToolbarFormatButton inherits Rectangle {
     in property <string> label;
+    in property <string> hint;
     in property <image> icon-image;
     in property <bool> has-image: false;
     callback clicked();
@@ -31,7 +34,8 @@ component ToolbarFormatButton inherits Rectangle {
         vertical-alignment: center;
     }
 
-    ta := TouchArea {
+    ta := HintArea {
+        hint: root.hint;
         mouse-cursor: MouseCursor.pointer;
         clicked => { root.clicked(); }
     }
@@ -78,6 +82,7 @@ export component Toolbar inherits Rectangle {
             alignment: center;
             IconButton {
                 icon-name: "open";
+                hint: Texts.get("toolbar.open", Texts.language);
                 icon-image: root.open-icon;
                 has-image: root.has-raster-icons;
                 clicked => { root.open(); }
@@ -87,6 +92,7 @@ export component Toolbar inherits Rectangle {
             alignment: center;
             IconButton {
                 icon-name: "new";
+                hint: Texts.get("toolbar.new", Texts.language);
                 icon-image: root.new-icon;
                 has-image: root.has-raster-icons;
                 clicked => { root.new-file(); }
@@ -96,6 +102,7 @@ export component Toolbar inherits Rectangle {
             alignment: center;
             IconButton {
                 icon-name: "save";
+                hint: Texts.get("toolbar.save", Texts.language);
                 icon-image: root.save-icon;
                 has-image: root.has-raster-icons;
                 clicked => { root.save(); }
@@ -105,6 +112,7 @@ export component Toolbar inherits Rectangle {
             alignment: center;
             IconButton {
                 icon-name: "save-as";
+                hint: Texts.get("toolbar.saveAs", Texts.language);
                 icon-image: root.save-as-icon;
                 has-image: root.has-raster-icons;
                 clicked => { root.save-as(); }
@@ -114,6 +122,7 @@ export component Toolbar inherits Rectangle {
             alignment: center;
             ToolbarFormatButton {
                 label: "PDF";
+                hint: Texts.get("toolbar.export", Texts.language);
                 icon-image: root.pdf-icon;
                 has-image: root.has-raster-icons;
                 clicked => { root.export-pdf(); }
@@ -123,6 +132,7 @@ export component Toolbar inherits Rectangle {
             alignment: center;
             ToolbarFormatButton {
                 label: "HTML";
+                hint: Texts.get("toolbar.exportHtml", Texts.language);
                 icon-image: root.html-icon;
                 has-image: root.has-raster-icons;
                 clicked => { root.export-html(); }
@@ -132,6 +142,7 @@ export component Toolbar inherits Rectangle {
             alignment: center;
             IconButton {
                 icon-name: "print";
+                hint: Texts.get("toolbar.print", Texts.language);
                 icon-image: root.print-icon;
                 has-image: root.has-raster-icons;
                 clicked => { root.print-doc(); }
@@ -141,6 +152,7 @@ export component Toolbar inherits Rectangle {
             alignment: center;
             IconButton {
                 icon-name: "search";
+                hint: Texts.get("toolbar.find", Texts.language);
                 icon-image: root.find-icon;
                 has-image: root.has-raster-icons;
                 clicked => { root.find(); }
@@ -150,6 +162,7 @@ export component Toolbar inherits Rectangle {
             alignment: center;
             IconButton {
                 icon-name: "replace";
+                hint: Texts.get("toolbar.replace", Texts.language);
                 icon-image: root.replace-icon;
                 has-image: root.has-raster-icons;
                 clicked => { root.replace(); }
@@ -159,6 +172,7 @@ export component Toolbar inherits Rectangle {
             alignment: center;
             IconButton {
                 icon-name: "undo";
+                hint: Texts.get("toolbar.undo", Texts.language);
                 icon-image: root.undo-icon;
                 has-image: root.has-raster-icons;
                 disabled: !root.can-undo;
@@ -169,6 +183,7 @@ export component Toolbar inherits Rectangle {
             alignment: center;
             IconButton {
                 icon-name: "redo";
+                hint: Texts.get("toolbar.redo", Texts.language);
                 icon-image: root.redo-icon;
                 has-image: root.has-raster-icons;
                 disabled: !root.can-redo;
@@ -179,9 +194,9 @@ export component Toolbar inherits Rectangle {
 
     // Bottom border
     Rectangle {
-        y: parent.height - 1px;
+        y: parent.height - Theme.line;
         width: 100%;
-        height: 1px;
+        height: Theme.line;
         background: Theme.border;
     }
 }

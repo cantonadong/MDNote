@@ -1,10 +1,10 @@
 import { Picture } from "picture.slint";
 import { Shadow, ChosenRow } from "shadow.slint";
-import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Texts } from "texts.slint";
 import { Icon } from "icon.slint";
-import { AppButton, ContextMenuPanel, IconButton, MenuItem, MenuSeparator } from "controls.slint";
+import { HintArea } from "tip.slint";
+import { AppButton, ContextMenuPanel, IconButton, MenuItem, MenuSeparator, ScrollArea } from "controls.slint";
 
 export struct TreeRow {
     path: string,
@@ -23,6 +23,9 @@ export struct TreeRow {
     is-dragging: bool,
     // 0=none, 1=before, 2=after, 3=inside
     drop-position: int,
+    // Below the first one, in logical pixels.
+    top: float,
+    height: float,
 }
 
 export component TreeContextMenu inherits ContextMenuPanel {
@@ -73,7 +76,7 @@ export component DragGhost inherits Rectangle {
     max-width: 240px;
     width: min(240px, content.preferred-width);
     border-radius: 6px;
-    border-width: 1px;
+    border-width: Theme.line;
     border-color: Theme.border;
     background: Theme.content-bg;
     opacity: 0.85;
@@ -163,6 +166,13 @@ export component Sidebar inherits Rectangle {
     in property <bool> foreground-mode: false;
     in property <bool> has-root: false;
     in property <string> root-name: "";
+    in property <string> root-path;
+    // Of all rows together, in logical pixels.
+    in property <float> rows-height;
+    // The file whose icon is being chosen.
+    in property <string> icon-of;
+    // The row whose menu is open.
+    in property <string> menu-of;
     in property <bool> root-selected: false;
     in property <bool> root-loading: false;
     in property <bool> root-empty: false;
@@ -185,6 +195,8 @@ export component Sidebar inherits Rectangle {
     in property <image> settings-icon;
     in property <image> sync-icon;
 
+    // The panel was opened again.
+    callback shown();
     callback width-changed(length);
     callback select-root();
     callback choose-root();
@@ -208,10 +220,10 @@ export component Sidebar inherits Rectangle {
     callback row-drag-end(string, length, length);
     callback row-drag-cancel();
 
-    // Where the rows are: from `rows-y` down to `rows-bottom`, 28px each, moved by `rows-scroll`.
+    // Where the rows are: from `rows-y` down to `rows-bottom`, moved by `rows-scroll`.
     out property <length> rows-y: 66px;
-    out property <length> rows-bottom: root.height - 44px;
-    out property <length> rows-scroll;
+    out property <length> rows-bottom: root.height - 34px;
+    in-out property <length> rows-scroll;
 
     property <length> resize-start-x;
     property <length> resize-start-width;
@@ -228,7 +240,7 @@ export component Sidebar inherits Rectangle {
 
     // Collapsed vertical rail
     if root.collapsed: Rectangle {
-        width: parent.width - 1px;
+        width: parent.width - Theme.line;
         height: 100%;
         background: rail-ta.has-hover ? Theme.hover-bg : transparent;
 
@@ -247,15 +259,19 @@ export component Sidebar inherits Rectangle {
             color: rail-ta.has-hover ? Theme.text-primary : Theme.text-secondary;
         }
 
-        rail-ta := TouchArea {
+        rail-ta := HintArea {
+            hint: "MDNote";
             mouse-cursor: MouseCursor.pointer;
-            clicked => { root.collapsed = false; }
+            clicked => {
+                root.collapsed = false;
+                root.shown();
+            }
         }
     }
 
     // Expanded sidebar content
     if !root.collapsed: VerticalLayout {
-        width: parent.width - 1px;
+        width: parent.width - Theme.line;
         height: 100%;
         padding: 0px;
         spacing: 0px;
@@ -268,6 +284,7 @@ export component Sidebar inherits Rectangle {
                 x: 3px;
                 y: 4px;
                 icon-name: "chevron-left";
+                hint: Texts.language == 1 ? "Collapse sidebar" : "折叠侧栏";
                 icon-image: root.collapse-icon;
                 has-image: root.has-raster-icons;
                 radius: 4px;
@@ -292,24 +309,28 @@ export component Sidebar inherits Rectangle {
 
                 IconButton {
                     icon-name: "file-plus";
+                    hint: Texts.get("sidebar.newFile", Texts.language);
                     icon-image: root.new-file-icon;
                     has-image: root.has-raster-icons;
                     clicked => { root.new-file(); }
                 }
                 IconButton {
                     icon-name: "folder-plus";
+                    hint: Texts.get("sidebar.newFolder", Texts.language);
                     icon-image: root.new-folder-icon;
                     has-image: root.has-raster-icons;
                     clicked => { root.new-folder(); }
                 }
                 IconButton {
                     icon-name: "move";
+                    hint: Texts.get("sidebar.migrate", Texts.language);
                     icon-image: root.migrate-icon;
                     has-image: root.has-raster-icons;
                     clicked => { root.migrate-root(); }
                 }
                 IconButton {
                     icon-name: "refresh";
+                    hint: Texts.get("sidebar.refresh", Texts.language);
                     icon-image: root.refresh-icon;
                     has-image: root.has-raster-icons;
                     clicked => { root.refresh-tree(); }
@@ -337,6 +358,7 @@ export component Sidebar inherits Rectangle {
                 AppButton {
                     text: Texts.get("sidebar.selectRoot", Texts.language);
                     variant: 1;
+                    fades: true;
                     radius: 5px;
                     clicked => { root.choose-root(); }
                 }
@@ -344,21 +366,20 @@ export component Sidebar inherits Rectangle {
         }
 
         // File tree area
-        if root.has-root: VerticalLayout {
+        if root.has-root: tree := ScrollArea {
+            property <length> list-height: root.rows.length == 0 ? empty.height : root.rows-height * 1px;
             vertical-stretch: 1;
-            padding-left: 8px;
-            padding-right: 8px;
-            padding-top: 2px;
-            padding-bottom: 8px;
-            spacing: 0px;
+            content-height: 32px + self.list-height + 4px + 8px;
+            scroll-y <=> root.rows-scroll;
 
             // Root row
             Rectangle {
+                x: 8px;
+                y: 2px;
+                width: parent.room - 16px;
                 height: 28px;
                 border-radius: 4px;
-                background:
-                    root.root-selected ? transparent
-                    : (root-ta.has-hover ? Theme.hover-bg : transparent);
+                background: !root.root-selected && root-ta.has-hover ? Theme.hover-bg : transparent;
 
                 if root.root-selected: ChosenRow { }
 
@@ -387,317 +408,337 @@ export component Sidebar inherits Rectangle {
                     }
                 }
 
-                root-ta := TouchArea {
+                root-ta := HintArea {
+                    hint: root.root-path;
                     mouse-cursor: MouseCursor.pointer;
                     clicked => { root.select-root(); }
                 }
             }
 
-            Rectangle { height: 2px; }
+            empty := Rectangle {
+                visible: root.root-empty && root.rows.length == 0;
+                x: 8px;
+                y: 32px;
+                width: tree.width - 16px;
+                height: self.visible ? max(Theme.text-height(12.5px), hint.preferred-height) + 12px : 0px;
+                hint := Text {
+                    x: 28px;
+                    y: 6px;
+                    width: parent.width - 32px;
+                    text: Texts.get("sidebar.emptyFolder", Texts.language);
+                    color: Theme.text-secondary;
+                    font-size: 12.5px;
+                    wrap: word-wrap;
+                }
+            }
+            for row in root.rows: Rectangle {
+                property <length> indent: 8px + row.depth * 16px;
+                property <bool> row-hovered: false;
+                // Over something of its own that takes the pointer.
+                property <bool> part-hovered: false;
+                function open-menu(x: length, y: length) {
+                    root.open-context-menu(row.path, row.is-dir, x, y);
+                }
+                // Only what can be seen has any content; what is being named keeps it.
+                property <bool> near: row.is-renaming || row.is-new-entry
+                    || (root.drag-armed && root.dragging-path == row.path)
+                    || (self.y + self.height + parent.scroll-y > -100px && self.y + parent.scroll-y < root.height);
+                x: 8px;
+                y: 32px + row.top * 1px;
+                width: parent.room - 16px;
+                height: row.height * 1px;
+                border-radius: 4px;
+                opacity: row.is-dragging ? 0.5 : 1.0;
+                border-width: row.drop-position == 3 ? 2px : 0px;
+                border-color: Theme.accent;
+                background:
+                    row.is-new-entry || row.is-loading || row.is-empty-hint ? transparent
+                    : (row.drop-position == 3 ? Theme.active-bg : row.is-selected ? transparent
+                    : (self.row-hovered || self.part-hovered || root.menu-of == row.path ? Theme.hover-bg : transparent));
 
-            if root.root-loading: Rectangle {
-                height: 26px;
-                Text {
-                    x: 20px;
-                    width: parent.width - 24px;
+                if row.is-selected && row.drop-position != 3: ChosenRow { }
+
+                // Before / after sibling drop lines start at the row's indent.
+                if row.drop-position == 1: Rectangle {
+                    x: indent;
+                    y: 0px;
+                    width: max(0px, parent.width - indent - 4px);
+                    height: 2px;
+                    border-radius: 1px;
+                    background: Theme.accent;
+                }
+                if row.drop-position == 2: Rectangle {
+                    x: indent;
+                    y: parent.height - 2px;
+                    width: max(0px, parent.width - indent - 4px);
+                    height: 2px;
+                    border-radius: 1px;
+                    background: Theme.accent;
+                }
+
+                // Loading / empty folder hint rows
+                if row.is-loading || row.is-empty-hint: Text {
+                    x: 28px + row.depth * 16px;
+                    width: max(0px, parent.width - (28px + row.depth * 16px));
                     height: 100%;
-                    text: Texts.get("sidebar.loading", Texts.language);
+                    text: row.is-loading ? Texts.get("sidebar.loading", Texts.language) : Texts.get("tree.emptyFolder", Texts.language);
                     color: Theme.text-secondary;
                     font-size: 12.5px;
                     vertical-alignment: center;
                     overflow: elide;
                 }
-            }
 
-            if !root.root-loading && root.root-empty && root.rows.length == 0: Rectangle {
-                height: 36px;
-                Text {
-                    x: 20px;
-                    width: parent.width - 24px;
-                    height: 100%;
-                    text: Texts.get("sidebar.emptyFolder", Texts.language);
-                    color: Theme.text-secondary;
-                    font-size: 12.5px;
-                    wrap: word-wrap;
-                    vertical-alignment: center;
-                }
-            }
-
-            if !root.root-loading && root.rows.length > 0: ListView {
-                vertical-stretch: 1;
-                init => { root.rows-scroll = 0px; }
-                scrolled => { root.rows-scroll = self.content-y; }
-
-                for row in root.rows: Rectangle {
-                    property <length> indent: 8px + row.depth * 16px;
-                    property <bool> row-hovered: false;
-                    height: 28px;
-                    border-radius: 4px;
-                    opacity: row.is-dragging ? 0.5 : 1.0;
-                    border-width: row.drop-position == 3 ? 2px : 0px;
-                    border-color: Theme.accent;
-                    background:
-                        row.is-new-entry || row.is-loading || row.is-empty-hint ? transparent
-                        : (row.drop-position == 3 ? Theme.active-bg : row.is-selected ? transparent
-                        : (self.row-hovered ? Theme.hover-bg : transparent));
-
-                    if row.is-selected && row.drop-position != 3: ChosenRow { }
-
-                    // Before / after sibling drop lines start at the row's indent.
-                    if row.drop-position == 1: Rectangle {
-                        x: indent;
-                        y: 0px;
-                        width: max(0px, parent.width - indent - 4px);
-                        height: 2px;
-                        border-radius: 1px;
-                        background: Theme.accent;
+                // Pointer interaction sits behind inline inputs, chevron, and emoji trigger.
+                if self.near && !row.is-new-entry && !row.is-loading && !row.is-empty-hint && !row.is-renaming: TouchArea {
+                    mouse-cursor: root.dragging-row ? MouseCursor.grabbing : MouseCursor.pointer;
+                    changed has-hover => { parent.row-hovered = self.has-hover; }
+                    pointer-event(event) => {
+                        if event.kind == PointerEventKind.down {
+                            if event.button == PointerEventButton.right {
+                                root.open-context-menu(
+                                    row.path,
+                                    row.is-dir,
+                                    self.absolute-position.x + self.mouse-x,
+                                    self.absolute-position.y + self.mouse-y,
+                                );
+                            } else if event.button == PointerEventButton.left {
+                                root.drag-armed = true;
+                                root.dragging-row = false;
+                                root.dragging-path = row.path;
+                                root.drag-start-mx = self.absolute-position.x + self.mouse-x;
+                                root.drag-start-my = self.absolute-position.y + self.mouse-y;
+                            }
+                        } else if event.kind == PointerEventKind.up && event.button == PointerEventButton.left {
+                            if root.dragging-row {
+                                root.row-drag-end(
+                                    root.dragging-path,
+                                    self.absolute-position.x + self.mouse-x,
+                                    self.absolute-position.y + self.mouse-y,
+                                );
+                            }
+                            root.drag-armed = false;
+                            root.dragging-row = false;
+                            root.dragging-path = "";
+                        } else if event.kind == PointerEventKind.cancel {
+                            if root.dragging-row {
+                                root.row-drag-cancel();
+                            }
+                            root.drag-armed = false;
+                            root.dragging-row = false;
+                            root.dragging-path = "";
+                        }
                     }
-                    if row.drop-position == 2: Rectangle {
-                        x: indent;
-                        y: parent.height - 2px;
-                        width: max(0px, parent.width - indent - 4px);
-                        height: 2px;
-                        border-radius: 1px;
-                        background: Theme.accent;
-                    }
-
-                    // Loading / empty folder hint rows
-                    if row.is-loading || row.is-empty-hint: Text {
-                        x: 28px + row.depth * 16px;
-                        width: max(0px, parent.width - (28px + row.depth * 16px));
-                        height: 100%;
-                        text: row.is-loading ? Texts.get("sidebar.loading", Texts.language) : Texts.get("tree.emptyFolder", Texts.language);
-                        color: Theme.text-secondary;
-                        font-size: 12.5px;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
-
-                    // Pointer interaction sits behind inline inputs, chevron, and emoji trigger.
-                    if !row.is-new-entry && !row.is-loading && !row.is-empty-hint && !row.is-renaming: TouchArea {
-                        mouse-cursor: root.dragging-row ? MouseCursor.grabbing : MouseCursor.pointer;
-                        changed has-hover => { parent.row-hovered = self.has-hover; }
-                        pointer-event(event) => {
-                            if event.kind == PointerEventKind.down {
-                                if event.button == PointerEventButton.right {
-                                    root.open-context-menu(
+                    moved => {
+                        if self.pressed && root.drag-armed && root.dragging-path == row.path {
+                            if !root.dragging-row {
+                                if abs((self.absolute-position.x + self.mouse-x) - root.drag-start-mx) >= 4px
+                                    || abs((self.absolute-position.y + self.mouse-y) - root.drag-start-my) >= 4px {
+                                    root.dragging-row = true;
+                                    root.row-drag-start(
                                         row.path,
+                                        row.name,
                                         row.is-dir,
                                         self.absolute-position.x + self.mouse-x,
                                         self.absolute-position.y + self.mouse-y,
                                     );
-                                } else if event.button == PointerEventButton.left {
-                                    root.drag-armed = true;
-                                    root.dragging-row = false;
-                                    root.dragging-path = row.path;
-                                    root.drag-start-mx = self.absolute-position.x + self.mouse-x;
-                                    root.drag-start-my = self.absolute-position.y + self.mouse-y;
                                 }
-                            } else if event.kind == PointerEventKind.up && event.button == PointerEventButton.left {
-                                if root.dragging-row {
-                                    root.row-drag-end(
-                                        root.dragging-path,
-                                        self.absolute-position.x + self.mouse-x,
-                                        self.absolute-position.y + self.mouse-y,
-                                    );
-                                }
-                                root.drag-armed = false;
-                                root.dragging-row = false;
-                                root.dragging-path = "";
-                            } else if event.kind == PointerEventKind.cancel {
-                                if root.dragging-row {
-                                    root.row-drag-cancel();
-                                }
-                                root.drag-armed = false;
-                                root.dragging-row = false;
-                                root.dragging-path = "";
+                            } else {
+                                root.row-drag-move(
+                                    root.dragging-path,
+                                    self.absolute-position.x + self.mouse-x,
+                                    self.absolute-position.y + self.mouse-y,
+                                );
                             }
                         }
-                        moved => {
-                            if self.pressed && root.drag-armed && root.dragging-path == row.path {
-                                if !root.dragging-row {
-                                    if abs((self.absolute-position.x + self.mouse-x) - root.drag-start-mx) >= 4px
-                                        || abs((self.absolute-position.y + self.mouse-y) - root.drag-start-my) >= 4px {
-                                        root.dragging-row = true;
-                                        root.row-drag-start(
-                                            row.path,
-                                            row.name,
-                                            row.is-dir,
-                                            self.absolute-position.x + self.mouse-x,
-                                            self.absolute-position.y + self.mouse-y,
-                                        );
+                    }
+                    clicked => {
+                        if !root.dragging-row {
+                            root.click-row(row.path, row.is-dir);
+                        }
+                    }
+                    double-clicked => {
+                        root.double-click-row(row.path);
+                    }
+                }
+
+                // Normal row / rename / new-entry content
+                if self.near && !row.is-loading && !row.is-empty-hint: HorizontalLayout {
+                    padding-left: indent;
+                    padding-right: 8px;
+                    spacing: 4px;
+                    alignment: start;
+
+                    // Chevron or spacer
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 14px;
+                            height: 14px;
+
+                            if row.is-dir && !row.is-new-entry: Icon {
+                                x: 0.5px;
+                                y: 0.5px;
+                                name: row.is-expanded ? "chevron-down" : "chevron-right";
+                                size: 13px;
+                                color: Theme.text-secondary;
+                            }
+                            if row.is-dir && !row.is-new-entry: TouchArea {
+                                mouse-cursor: MouseCursor.pointer;
+                                changed has-hover => { part-hovered = self.has-hover; }
+                                clicked => { root.toggle-folder(row.path); }
+                                pointer-event(event) => {
+                                    if event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
+                                        open-menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
                                     }
-                                } else {
-                                    root.row-drag-move(
-                                        root.dragging-path,
-                                        self.absolute-position.x + self.mouse-x,
-                                        self.absolute-position.y + self.mouse-y,
-                                    );
                                 }
                             }
-                        }
-                        clicked => {
-                            if !root.dragging-row {
-                                root.click-row(row.path, row.is-dir);
-                            }
-                        }
-                        double-clicked => {
-                            root.double-click-row(row.path);
                         }
                     }
 
-                    // Normal row / rename / new-entry content
-                    if !row.is-loading && !row.is-empty-hint: HorizontalLayout {
-                        padding-left: indent;
-                        padding-right: 8px;
-                        spacing: 4px;
-                        alignment: start;
+                    // Folder icon or clickable file emoji trigger
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            property <bool> emoji-hovered: false;
+                            width: 18px;
+                            height: 18px;
+                            border-radius: 4px;
+                            border-width: !row.is-dir && !row.is-new-entry && (self.emoji-hovered || root.icon-of == row.path) ? Theme.line : 0px;
+                            border-color: Theme.accent;
 
-                        // Chevron or spacer
-                        VerticalLayout {
-                            alignment: center;
-                            Rectangle {
-                                width: 14px;
-                                height: 14px;
+                            RowIconBox {
+                                is-dir: row.is-dir;
+                                has-image: root.has-raster-icons;
+                                icon-image: row.is-dir ? root.folder-icon : root.file-icon;
+                                emoji: row.emoji;
+                                has-emoji-image: row.has-emoji-image;
+                                emoji-image: row.emoji-image;
+                            }
 
-                                if row.is-dir && !row.is-new-entry: Icon {
-                                    x: 0.5px;
-                                    y: 0.5px;
-                                    name: row.is-expanded ? "chevron-down" : "chevron-right";
-                                    size: 13px;
-                                    color: Theme.text-secondary;
+                            if !row.is-dir && !row.is-new-entry: icon-area := HintArea {
+                                property <bool> hovers: self.has-hover;
+                                hint: Texts.get("emoji.choose", Texts.language);
+                                mouse-cursor: MouseCursor.pointer;
+                                changed hovers => {
+                                    parent.emoji-hovered = self.hovers;
+                                    part-hovered = self.hovers;
                                 }
-                                if row.is-dir && !row.is-new-entry: TouchArea {
-                                    mouse-cursor: MouseCursor.pointer;
-                                    clicked => { root.toggle-folder(row.path); }
+                                pointer-event(event) => {
+                                    if event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
+                                        open-menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                    }
+                                }
+                                clicked => {
+                                    root.open-emoji-picker(
+                                        row.path,
+                                        self.absolute-position.x + self.width,
+                                        self.absolute-position.y,
+                                    );
                                 }
                             }
                         }
+                    }
 
-                        // Folder icon or clickable file emoji trigger
-                        VerticalLayout {
-                            alignment: center;
-                            Rectangle {
-                                property <bool> emoji-hovered: false;
-                                width: 18px;
-                                height: 18px;
-                                border-radius: 4px;
-                                border-width: !row.is-dir && !row.is-new-entry && self.emoji-hovered ? 1px : 0px;
-                                border-color: Theme.accent;
+                    // Label or inline input
+                    if !row.is-renaming && !row.is-new-entry: Text {
+                        horizontal-stretch: 1;
+                        text: row.name;
+                        color: Theme.text-primary;
+                        font-size: 13.5px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
 
-                                RowIconBox {
-                                    is-dir: row.is-dir;
-                                    has-image: root.has-raster-icons;
-                                    icon-image: row.is-dir ? root.folder-icon : root.file-icon;
-                                    emoji: row.emoji;
-                                    has-emoji-image: row.has-emoji-image;
-                                    emoji-image: row.emoji-image;
+                    if row.is-renaming || row.is-new-entry: VerticalLayout {
+                        // Beside the arrow and the icon.
+                        width: max(40px, parent.width - indent - 40px - 8px);
+                        alignment: center;
+
+                        Rectangle {
+                            height: Theme.text-height(13.5px) + 2px + 2 * Theme.line;
+                            background: Theme.content-bg;
+                            border-width: Theme.line;
+                            border-color: Theme.accent;
+                            border-radius: 3px;
+                            clip: true;
+
+                            if row.is-renaming: TextInput {
+                                property <bool> was-focused: false;
+                                x: 4px + Theme.line;
+                                width: parent.width - 8px - 2 * Theme.line;
+                                selection-background-color: Theme.selected-bg;
+                                selection-foreground-color: #ffffff;
+                                height: parent.height;
+                                text <=> root.rename-text;
+                                font-size: 13.5px;
+                                color: Theme.text-primary;
+                                single-line: true;
+                                vertical-alignment: center;
+                                init => {
+                                    // It has the focus before a change of that would be noticed.
+                                    self.focus();
+                                    self.select-all();
+                                    self.was-focused = true;
+                                    tree.reveal(32px + row.top * 1px, row.height * 1px);
                                 }
-
-                                if !row.is-dir && !row.is-new-entry: TouchArea {
-                                    mouse-cursor: MouseCursor.pointer;
-                                    changed has-hover => { parent.emoji-hovered = self.has-hover; }
-                                    clicked => {
-                                        root.open-emoji-picker(
-                                            row.path,
-                                            self.absolute-position.x,
-                                            self.absolute-position.y,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-
-                        // Label or inline input
-                        if !row.is-renaming && !row.is-new-entry: Text {
-                            horizontal-stretch: 1;
-                            text: row.name;
-                            color: Theme.text-primary;
-                            font-size: 13.5px;
-                            vertical-alignment: center;
-                            overflow: elide;
-                        }
-
-                        if row.is-renaming || row.is-new-entry: VerticalLayout {
-                            // Beside the arrow and the icon.
-                            width: max(40px, parent.width - indent - 48px);
-                            alignment: center;
-
-                            Rectangle {
-                                height: 22px;
-                                background: Theme.content-bg;
-                                border-width: 1px;
-                                border-color: Theme.accent;
-                                border-radius: 3px;
-                                clip: true;
-
-                                if row.is-renaming: TextInput {
-                                    property <bool> was-focused: false;
-                                    x: 4px;
-                                    width: parent.width - 8px;
-                                    height: parent.height;
-                                    text <=> root.rename-text;
-                                    font-size: 13.5px;
-                                    color: Theme.text-primary;
-                                    single-line: true;
-                                    vertical-alignment: center;
-                                    init => {
-                                        self.focus();
-                                        self.select-all();
-                                    }
-                                    changed has-focus => {
-                                        if self.has-focus {
-                                            self.was-focused = true;
-                                        } else if self.was-focused {
-                                            self.was-focused = false;
-                                            root.commit-rename(row.path, self.text);
-                                        }
-                                    }
-                                    accepted => {
+                                changed has-focus => {
+                                    if self.has-focus {
+                                        self.was-focused = true;
+                                    } else if self.was-focused {
                                         self.was-focused = false;
                                         root.commit-rename(row.path, self.text);
                                     }
-                                    key-pressed(event) => {
-                                        if event.text == Key.Escape {
-                                            self.was-focused = false;
-                                            root.cancel-rename();
-                                            return accept;
-                                        }
-                                        return reject;
-                                    }
                                 }
-
-                                if row.is-new-entry: TextInput {
-                                    property <bool> was-focused: false;
-                                    x: 4px;
-                                    width: parent.width - 8px;
-                                    height: parent.height;
-                                    text <=> root.new-entry-text;
-                                    font-size: 13.5px;
-                                    color: Theme.text-primary;
-                                    single-line: true;
-                                    vertical-alignment: center;
-                                    init => { self.focus(); }
-                                    changed has-focus => {
-                                        if self.has-focus {
-                                            self.was-focused = true;
-                                        } else if self.was-focused {
-                                            self.was-focused = false;
-                                            root.commit-new-entry(self.text);
-                                        }
+                                accepted => {
+                                    self.was-focused = false;
+                                    root.commit-rename(row.path, self.text);
+                                }
+                                key-pressed(event) => {
+                                    if event.text == Key.Escape {
+                                        self.was-focused = false;
+                                        root.cancel-rename();
+                                        return accept;
                                     }
-                                    accepted => {
+                                    return reject;
+                                }
+                            }
+
+                            if row.is-new-entry: TextInput {
+                                property <bool> was-focused: false;
+                                x: 4px + Theme.line;
+                                width: parent.width - 8px - 2 * Theme.line;
+                                selection-background-color: Theme.selected-bg;
+                                selection-foreground-color: #ffffff;
+                                height: parent.height;
+                                text <=> root.new-entry-text;
+                                font-size: 13.5px;
+                                color: Theme.text-primary;
+                                single-line: true;
+                                vertical-alignment: center;
+                                init => {
+                                    self.focus();
+                                    self.was-focused = true;
+                                    tree.reveal(32px + row.top * 1px, row.height * 1px);
+                                }
+                                changed has-focus => {
+                                    if self.has-focus {
+                                        self.was-focused = true;
+                                    } else if self.was-focused {
                                         self.was-focused = false;
                                         root.commit-new-entry(self.text);
                                     }
-                                    key-pressed(event) => {
-                                        if event.text == Key.Escape {
-                                            self.was-focused = false;
-                                            root.cancel-new-entry();
-                                            return accept;
-                                        }
-                                        return reject;
+                                }
+                                accepted => {
+                                    self.was-focused = false;
+                                    root.commit-new-entry(self.text);
+                                }
+                                key-pressed(event) => {
+                                    if event.text == Key.Escape {
+                                        self.was-focused = false;
+                                        root.cancel-new-entry();
+                                        return accept;
                                     }
+                                    return reject;
                                 }
                             }
                         }
@@ -705,14 +746,16 @@ export component Sidebar inherits Rectangle {
                 }
             }
 
-            // Root-level drop line at bottom of tree
+            // Dropped below everything, or on the root.
             Rectangle {
+                x: 8px;
+                y: 32px + parent.list-height + 2px;
+                width: parent.room - 16px;
                 height: 2px;
                 border-radius: 1px;
                 background: root.root-drop-active ? Theme.accent : transparent;
             }
         }
-
         // Footer (34px)
         Rectangle {
             height: 34px;
@@ -720,7 +763,7 @@ export component Sidebar inherits Rectangle {
             Rectangle {
                 y: 0px;
                 width: 100%;
-                height: 1px;
+                height: Theme.line;
                 background: Theme.border;
             }
 
@@ -764,7 +807,8 @@ export component Sidebar inherits Rectangle {
                         }
                     }
 
-                    settings-ta := TouchArea {
+                    settings-ta := HintArea {
+                        hint: Texts.get("sidebar.settings", Texts.language);
                         mouse-cursor: MouseCursor.pointer;
                         clicked => { root.open-settings(); }
                     }
@@ -802,10 +846,10 @@ export component Sidebar inherits Rectangle {
                         }
                     }
 
-                    sync-ta := TouchArea {
-                        enabled: root.sync-enabled;
+                    sync-ta := HintArea {
+                        hint: Texts.get("sidebar.sync", Texts.language);
                         mouse-cursor: root.sync-enabled ? MouseCursor.pointer : MouseCursor.default;
-                        clicked => { root.sync-now(); }
+                        clicked => { if root.sync-enabled { root.sync-now(); } }
                     }
                 }
             }
@@ -814,8 +858,8 @@ export component Sidebar inherits Rectangle {
 
     // Right border
     Rectangle {
-        x: parent.width - 1px;
-        width: 1px;
+        x: parent.width - Theme.line;
+        width: Theme.line;
         height: 100%;
         background: Theme.border;
     }

@@ -1,8 +1,9 @@
 import { Picture } from "picture.slint";
 import { Shadow } from "shadow.slint";
-import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Texts } from "texts.slint";
+import { HintArea } from "tip.slint";
+import { ScrollArea } from "controls.slint";
 
 export struct EmojiItem {
     emoji: string,
@@ -15,6 +16,9 @@ export struct EmojiCategory {
     id: string,
     label-key: string,
     icon: string,
+    // Those the old one shows in colour.
+    glyph: image,
+    has-glyph: bool,
 }
 
 export component RasterIcon inherits Rectangle {
@@ -56,20 +60,50 @@ export component EmojiGlyph inherits Rectangle {
     }
 }
 
-component EmojiCell inherits Rectangle {
+// Lit as its buttons are: a line around it.
+component LitButton inherits Rectangle {
+    in property <bool> lit <=> frame.visible;
+    in property <bool> disabled;
+    in property <bool> filled;
+    in property <string> hint;
+    out property <bool> has-hover: area.has-hover;
+    callback clicked();
+
+    border-radius: 5px;
+    background: root.filled || root.lit ? Theme.hover-bg : transparent;
+    opacity: root.disabled ? 0.45 : 1.0;
+    frame := Rectangle {
+        x: -Theme.line;
+        y: -Theme.line;
+        width: parent.width + 2 * Theme.line;
+        height: parent.height + 2 * Theme.line;
+        border-radius: 5px + Theme.line;
+        border-width: Theme.line;
+        border-color: Theme.accent;
+        visible: area.has-hover;
+    }
+    @children
+    area := HintArea {
+        hint: root.hint;
+        mouse-cursor: root.disabled ? MouseCursor.default : MouseCursor.pointer;
+        clicked => { if !root.disabled { root.clicked(); } }
+    }
+}
+
+component EmojiCell inherits LitButton {
     in property <EmojiItem> item;
     in property <bool> chosen: false;
     in property <bool> focused: false;
-    in property <bool> disabled: false;
-    callback clicked();
 
     height: 34px;
-    border-radius: 5px;
-    border-width: root.chosen || root.focused || ta.has-hover ? 1px : 0px;
-    border-color: Theme.accent;
-    background: root.chosen || ta.has-hover || root.focused ? Theme.hover-bg : transparent;
-    opacity: root.disabled ? 0.45 : 1.0;
-
+    filled: root.chosen;
+    lit: root.has-hover || root.focused;
+    hint: root.item.name != "" ? root.item.name : root.item.emoji;
+    if root.chosen: Rectangle {
+        border-radius: 5px;
+        border-width: Theme.line;
+        border-color: Theme.accent;
+    }
     EmojiGlyph {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
@@ -78,23 +112,24 @@ component EmojiCell inherits Rectangle {
         glyph: root.item.glyph;
         has-glyph: root.item.has-glyph;
     }
+}
 
-    ta := TouchArea {
-        enabled: !root.disabled;
-        mouse-cursor: root.disabled ? MouseCursor.default : MouseCursor.pointer;
-        clicked => { root.clicked(); }
-    }
+component Remark inherits Text {
+    height: Theme.text-height(12px) + 18px;
+    x: 2px;
+    color: Theme.text-secondary;
+    font-size: 12px;
+    vertical-alignment: center;
 }
 
 export component EmojiPicker inherits Rectangle {
+    in property <length> room;
     in property <[EmojiItem]> recent;
     in property <[EmojiItem]> entries;
     in property <[EmojiCategory]> categories;
     in property <string> active-category-id;
     in property <string> active-category-label;
     in property <string> current-emoji: "";
-    in property <bool> saving: false;
-    in property <bool> loading: false;
     in property <string> error: "";
 
     callback pick(string);
@@ -103,11 +138,17 @@ export component EmojiPicker inherits Rectangle {
 
     property <int> row-count: ceil(root.entries.length / 6);
     property <int> focused-index: -1;
+    property <length> label: Theme.text-height(11px) + 5px;
+    property <length> list-top: 10px + Theme.line + 26px + 8px + root.label + 34px + 6px + Theme.line + 8px;
+    property <length> list-whole: root.entries.length > 0 ? 18px + root.row-count * 37px - 3px : Theme.text-height(12px) + 18px;
+    property <length> error-height: root.error != "" ? remark.preferred-height + 8px : 0px;
+    property <length> bar-height: root.categories.length > 1 ? 8px + Theme.line + 35px : 0px;
+    property <length> below: root.error-height + 8px + Theme.text-height(12px) + 8px + root.bar-height + 10px + Theme.line;
 
     width: 258px;
-    height: min(510px, max(240px, layout.preferred-height));
+    height: min(min(510px, root.room - 16px), root.list-top + root.list-whole + root.below);
     background: Theme.content-bg;
-    border-width: 1px;
+    border-width: Theme.line;
     border-color: Theme.border;
     border-radius: 10px;
     Shadow {
@@ -122,6 +163,11 @@ export component EmojiPicker inherits Rectangle {
 
     init => { key-scope.focus(); }
 
+    function go(to: int) {
+        root.focused-index = clamp(to, 0, root.entries.length - 1);
+        list.reveal(18px + floor(root.focused-index / 6) * 37px, 34px);
+    }
+
     // Swallow clicks inside the picker so outside-click dismissal doesn't trigger.
     TouchArea {}
 
@@ -135,234 +181,193 @@ export component EmojiPicker inherits Rectangle {
                 return reject;
             }
             if event.text == Key.LeftArrow {
-                root.focused-index = max(0, (root.focused-index < 0 ? 0 : root.focused-index) - 1);
+                root.go(max(0, root.focused-index) - 1);
                 return accept;
             }
             if event.text == Key.RightArrow {
-                root.focused-index = min(root.entries.length - 1, (root.focused-index < 0 ? -1 : root.focused-index) + 1);
+                root.go(root.focused-index + 1);
                 return accept;
             }
             if event.text == Key.UpArrow {
-                root.focused-index = max(0, (root.focused-index < 0 ? 0 : root.focused-index) - 6);
+                root.go(max(0, root.focused-index) - 6);
                 return accept;
             }
             if event.text == Key.DownArrow {
-                root.focused-index = min(root.entries.length - 1, (root.focused-index < 0 ? 0 : root.focused-index) + 6);
+                root.go(max(0, root.focused-index) + 6);
                 return accept;
             }
-            if (event.text == Key.Return || event.text == " ") && root.focused-index >= 0 && root.focused-index < root.entries.length {
-                if !root.saving {
-                    root.pick(root.entries[root.focused-index].emoji);
-                }
+            if (event.text == Key.Return || event.text == " ") && root.focused-index >= 0 {
+                root.pick(root.entries[root.focused-index].emoji);
                 return accept;
             }
             return reject;
         }
     }
 
-    layout := VerticalLayout {
-        padding: 10px;
-        spacing: 8px;
+    inner := Rectangle {
+        x: 10px + Theme.line;
+        width: parent.width - 2 * self.x;
+        height: parent.height;
 
-        // Header
-        HorizontalLayout {
-            height: 24px;
-            alignment: space-between;
-
-            Text {
-                text: Texts.get("emoji.choose", Texts.language);
+        Text {
+            y: 10px + Theme.line;
+            x: 0px;
+            height: 26px;
+            text: Texts.get("emoji.choose", Texts.language);
+            color: Theme.text-primary;
+            font-size: 13px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+        LitButton {
+            y: 10px + Theme.line;
+            x: parent.width - self.width;
+            width: cross.preferred-width + 12px;
+            height: 26px;
+            hint: Texts.get("emoji.close", Texts.language);
+            clicked => { root.close(); }
+            cross := Text {
+                text: "×";
                 color: Theme.text-primary;
-                font-size: 13px;
-                font-weight: 600;
+                font-size: 19px;
+                horizontal-alignment: center;
                 vertical-alignment: center;
             }
-
-            Rectangle {
-                width: 24px;
-                height: 24px;
-                border-radius: 5px;
-                background: close-ta.has-hover ? Theme.hover-bg : transparent;
-                border-width: close-ta.has-hover ? 1px : 0px;
-                border-color: Theme.accent;
-
-                Text {
-                    width: 100%;
-                    height: 100%;
-                    text: "×";
-                    color: Theme.text-primary;
-                    font-size: 19px;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-                close-ta := TouchArea {
-                    mouse-cursor: MouseCursor.pointer;
-                    clicked => { root.close(); }
-                }
-            }
         }
 
-        // Recent section
-        VerticalLayout {
-            spacing: 5px;
-
-            Text {
-                text: Texts.get("emoji.recent", Texts.language);
-                color: Theme.text-secondary;
-                font-size: 11px;
-            }
-
-            if root.recent.length > 0: HorizontalLayout {
-                spacing: 3px;
-                for col in 6: Rectangle {
-                    horizontal-stretch: 1;
-                    height: 34px;
-                    if col < root.recent.length: EmojiCell {
-                        width: 100%;
-                        item: root.recent[col];
-                        chosen: root.recent[col].emoji == root.current-emoji;
-                        disabled: root.saving;
-                        clicked => { root.pick(root.recent[col].emoji); }
-                    }
-                }
-            }
-
-            if root.recent.length == 0: Text {
-                text: Texts.get("emoji.noRecent", Texts.language);
-                color: Theme.text-secondary;
-                font-size: 12px;
-            }
-        }
-
-        Rectangle { height: 1px; background: Theme.border; }
-
-        // Virtualized category catalogue
-        if root.loading: Text {
-            text: Texts.get("emoji.loading", Texts.language);
+        Text {
+            x: 2px;
+            y: 10px + Theme.line + 34px;
+            height: Theme.text-height(11px);
+            text: Texts.get("emoji.recent", Texts.language);
             color: Theme.text-secondary;
-            font-size: 12px;
+            font-size: 11px;
+            vertical-alignment: center;
+        }
+        for item[i] in root.recent: EmojiCell {
+            property <length> step: (inner.width + 3px) / 6;
+            x: i * self.step;
+            y: 10px + Theme.line + 34px + root.label;
+            width: self.step - 3px;
+            item: item;
+            chosen: item.emoji == root.current-emoji;
+            clicked => { root.pick(item.emoji); }
+        }
+        if root.recent.length == 0: Remark {
+            y: 10px + Theme.line + 34px + root.label;
+            text: Texts.get("emoji.noRecent", Texts.language);
+        }
+        Rectangle {
+            y: root.list-top - 8px - Theme.line;
+            height: Theme.line;
+            background: Theme.border;
         }
 
-        if !root.loading && root.entries.length > 0: VerticalLayout {
-            vertical-stretch: 1;
-            min-height: 120px;
-            spacing: 3px;
+        list := ScrollArea {
+            property <length> step: (self.room + 3px) / 6;
+            x: 0px;
+            y: root.list-top;
+            width: parent.width;
+            height: max(0px, root.height - root.list-top - root.below);
+            thin: true;
+            content-height: root.list-whole;
 
-            Text {
-                height: 18px;
+            if root.entries.length == 0: Remark { text: Texts.get("emoji.empty", Texts.language); }
+            if root.entries.length > 0: Text {
+                x: 2px;
+                y: 0px;
+                height: Theme.text-height(11px);
                 text: root.active-category-label;
                 color: Theme.text-secondary;
                 font-size: 11px;
                 vertical-alignment: center;
-                overflow: elide;
             }
-
-            ListView {
-                vertical-stretch: 1;
-                preferred-height: 280px;
-
-                for row-idx in root.row-count: HorizontalLayout {
-                    height: 37px;
-                    spacing: 3px;
-                    padding-bottom: 3px;
-
-                    for col in 6: Rectangle {
-                        horizontal-stretch: 1;
-                        height: 34px;
-                        property <int> item-idx: row-idx * 6 + col;
-                        if item-idx < root.entries.length: EmojiCell {
-                            width: 100%;
-                            item: root.entries[item-idx];
-                            chosen: root.entries[item-idx].emoji == root.current-emoji;
-                            focused: root.focused-index == item-idx;
-                            disabled: root.saving;
-                            clicked => { root.pick(root.entries[item-idx].emoji); }
-                        }
+            // Only the rows that can be seen, the first of which moves along.
+            property <int> first: max(0, floor((-self.scroll-y - 18px) / 37px));
+            for row in ceil(self.height / 37px) + 1: Rectangle {
+                property <int> line: list.first + row;
+                y: 18px + self.line * 37px;
+                height: 34px;
+                for col in 6: Rectangle {
+                    property <int> index: parent.line * 6 + col;
+                    x: col * list.step;
+                    width: list.step - 3px;
+                    if self.index < root.entries.length: EmojiCell {
+                        width: 100%;
+                        item: root.entries[parent.index];
+                        chosen: self.item.emoji == root.current-emoji;
+                        focused: root.focused-index == parent.index;
+                        clicked => { root.pick(self.item.emoji); }
                     }
                 }
             }
         }
 
-        if !root.loading && root.entries.length == 0 && root.error == "": Text {
-            text: Texts.get("emoji.empty", Texts.language);
-            color: Theme.text-secondary;
-            font-size: 12px;
-        }
-
-        if root.error != "": Text {
+        remark := Text {
+            visible: root.error != "";
+            x: 0px;
+            y: root.height - root.below + 8px;
+            width: parent.width;
             text: root.error;
             color: Theme.text-primary;
             font-size: 12px;
             wrap: word-wrap;
         }
 
-        // Restore default icon button
-        Rectangle {
-            height: 24px;
-            border-radius: 5px;
-            border-width: reset-ta.has-hover && !(root.saving || root.current-emoji == "") ? 1px : 0px;
-            border-color: Theme.accent;
-            background: reset-ta.has-hover && !(root.saving || root.current-emoji == "") ? Theme.hover-bg : transparent;
-            opacity: root.saving || root.current-emoji == "" ? 0.45 : 1.0;
-
+        LitButton {
+            y: root.height - 10px - Theme.line - root.bar-height - self.height;
+            width: parent.width;
+            height: Theme.text-height(12px) + 8px;
+            disabled: root.current-emoji == "";
+            clicked => { root.pick(""); }
             Text {
                 x: 6px;
-                width: parent.width - 12px;
                 height: 100%;
                 text: Texts.get("emoji.reset", Texts.language);
                 color: Theme.text-primary;
                 font-size: 12px;
                 vertical-alignment: center;
             }
-            reset-ta := TouchArea {
-                enabled: !(root.saving || root.current-emoji == "");
-                mouse-cursor: self.enabled ? MouseCursor.pointer : MouseCursor.default;
-                clicked => { root.pick(""); }
-            }
         }
 
-        // Category icon bar
         if root.categories.length > 1: Rectangle {
-            height: 1px;
+            y: root.height - 10px - 2 * Theme.line - 35px;
+            height: Theme.line;
             background: Theme.border;
         }
         if root.categories.length > 1: HorizontalLayout {
+            y: root.height - 10px - Theme.line - 28px;
             height: 28px;
             spacing: 1px;
-
-            for cat in root.categories: Rectangle {
+            for cat in root.categories: LitButton {
                 horizontal-stretch: 1;
-                height: 28px;
-                border-radius: 5px;
-                property <bool> is-active: cat.id == root.active-category-id;
-                border-width: cat-ta.has-hover ? 1px : 0px;
-                border-color: Theme.accent;
-                background: self.is-active || cat-ta.has-hover ? Theme.hover-bg : transparent;
-
-                if self.is-active: Rectangle {
+                filled: cat.id == root.active-category-id;
+                hint: Texts.get(cat.label-key, Texts.language);
+                clicked => {
+                    root.focused-index = -1;
+                    list.scroll-y = 0px;
+                    root.select-category(cat.id);
+                }
+                if self.filled: Rectangle {
                     y: parent.height - 2px;
-                    width: 100%;
                     height: 2px;
                     background: Theme.accent;
                 }
-
-                Text {
-                    width: 100%;
-                    height: 100%;
+                if cat.has-glyph: Picture {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: 22px;
+                    height: 22px;
+                    original: cat.glyph;
+                }
+                if !cat.has-glyph: Text {
                     text: cat.icon;
-                    font-family: "Segoe UI Symbol";
-                    color: self.is-active ? Theme.accent : Theme.text-primary;
-                    property <bool> is-active: cat.id == root.active-category-id;
+                    // Where Chromium finds them.
+                    font-family: cat.icon == "☺" ? "Segoe UI" : "Segoe UI Symbol";
+                    color: cat.id == root.active-category-id ? Theme.accent : Theme.text-primary;
                     font-size: 17px;
                     horizontal-alignment: center;
                     vertical-alignment: center;
-                }
-
-                cat-ta := TouchArea {
-                    mouse-cursor: MouseCursor.pointer;
-                    clicked => {
-                        root.focused-index = -1;
-                        root.select-category(cat.id);
-                    }
                 }
             }
         }

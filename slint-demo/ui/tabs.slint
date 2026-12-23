@@ -1,6 +1,7 @@
 import { Theme } from "theme.slint";
 import { Texts } from "texts.slint";
 import { Icon } from "icon.slint";
+import { HintArea } from "tip.slint";
 import { ContextMenuPanel, MenuItem, MenuSeparator } from "controls.slint";
 
 export struct TabItem {
@@ -79,7 +80,9 @@ export component TabBar inherits Rectangle {
     callback drag-window();
 
     property <int> dragging-index: -1;
-    property <int> drag-over-index: -1;
+    // Where the pointer has the dragged tab, along the strip; outside of it below 0.
+    property <length> drag-x: -1px;
+    property <string> drag-over;
     property <length> drag-start-x;
     property <bool> is-dragging: false;
     property <length> max-scroll-x: max(0px, tabs-scroll.content-width - tabs-scroll.width);
@@ -88,6 +91,20 @@ export component TabBar inherits Rectangle {
 
     height: 34px;
     background: Theme.sidebar-bg;
+
+    function show-tab(x: length, width: length) {
+        if x + tabs-scroll.content-x < 0px {
+            tabs-scroll.content-x = -x;
+        } else if x + width + tabs-scroll.content-x > tabs-scroll.width {
+            tabs-scroll.content-x = min(0px, tabs-scroll.width - x - width);
+        }
+    }
+    function drop-drag() {
+        root.dragging-index = -1;
+        root.drag-x = -1px;
+        root.drag-over = "";
+        root.is-dragging = false;
+    }
 
     // Foreground window drag region sits underneath interactive buttons.
     if root.foreground-mode: TouchArea {
@@ -138,14 +155,24 @@ export component TabBar inherits Rectangle {
 
                 for tab[index] in root.tabs: Rectangle {
                     property <bool> is-active: tab.id == root.active-tab-id && !root.settings-active;
-                    property <bool> is-drag-over: root.is-dragging && root.drag-over-index == index && root.dragging-index != index;
-                    property <length> tab-width: clamp(title-probe.preferred-width + 48px, 110px, 200px);
+                    property <bool> is-drag-over: root.is-dragging && root.dragging-index != index
+                        && root.drag-x >= self.x && root.drag-x < self.x + self.width;
+                    // The columns beside the title are as wide as the dot in the last one.
+                    property <length> tab-width: tab.is-renaming ? 200px
+                        : clamp(title-probe.preferred-width + (tab.is-dirty || tab.is-missing ? 58px : 34px) + Theme.line, 110px, 200px);
+                    // Where it is while it is the active one: that part of the strip is shown.
+                    property <length> shown-at: self.is-active ? self.x : -1px;
+                    changed shown-at => { if self.is-active { root.show-tab(self.x, self.width); } }
+                    init => { if self.is-active { root.show-tab(self.x, self.tab-width); } }
+                    changed is-drag-over => {
+                        if self.is-drag-over { root.drag-over = tab.id; } else if root.drag-over == tab.id { root.drag-over = ""; }
+                    }
 
                     width: self.tab-width;
                     height: 100%;
                     background:
                         self.is-active ? Theme.content-bg
-                        : (tab-ta.has-hover ? Theme.hover-bg : transparent);
+                        : (tab-ta.has-hover || close-ta.has-hover ? Theme.hover-bg : transparent);
 
                     title-probe := Text {
                         visible: false;
@@ -156,7 +183,7 @@ export component TabBar inherits Rectangle {
                     // Active bottom indicator matches inset 0 -2px 0 0 var(--accent).
                     if self.is-active: Rectangle {
                         // Above the line under the tabs.
-                        y: parent.height - 3px;
+                        y: parent.height - 2px - Theme.line;
                         width: 100%;
                         height: 2px;
                         background: Theme.accent;
@@ -170,7 +197,8 @@ export component TabBar inherits Rectangle {
                         background: Theme.accent;
                     }
 
-                    tab-ta := TouchArea {
+                    tab-ta := HintArea {
+                        hint: tab.path != "" ? tab.path : tab.title;
                         width: 100%;
                         height: 100%;
                         mouse-cursor: root.is-dragging ? MouseCursor.grabbing : MouseCursor.pointer;
@@ -187,24 +215,20 @@ export component TabBar inherits Rectangle {
                                 } else if event.button == PointerEventButton.left && !tab.is-renaming {
                                     root.dragging-index = index;
                                     root.drag-start-x = self.mouse-x;
-                                    root.drag-over-index = -1;
+                                    root.drag-x = -1px;
                                     root.is-dragging = false;
                                 }
                             } else if event.kind == PointerEventKind.up && event.button == PointerEventButton.left {
                                 if root.is-dragging {
-                                    if root.drag-over-index == root.tabs.length {
+                                    if rest.is-drag-over {
                                         root.move-tab-to-end(tab.id);
-                                    } else if root.drag-over-index >= 0 && root.drag-over-index < root.tabs.length && root.drag-over-index != index {
-                                        root.reorder-tab(tab.id, root.tabs[root.drag-over-index].id);
+                                    } else if root.drag-over != "" {
+                                        root.reorder-tab(tab.id, root.drag-over);
                                     }
                                 }
-                                root.dragging-index = -1;
-                                root.drag-over-index = -1;
-                                root.is-dragging = false;
+                                root.drop-drag();
                             } else if event.kind == PointerEventKind.cancel {
-                                root.dragging-index = -1;
-                                root.drag-over-index = -1;
-                                root.is-dragging = false;
+                                root.drop-drag();
                             }
                         }
                         moved => {
@@ -213,12 +237,7 @@ export component TabBar inherits Rectangle {
                                     root.is-dragging = true;
                                 }
                                 if root.is-dragging {
-                                    // Approximate target slot using average tab stride.
-                                    root.drag-over-index = clamp(
-                                        index + round((self.mouse-x - root.drag-start-x) / 140px),
-                                        0,
-                                        root.tabs.length,
-                                    );
+                                    root.drag-x = self.mouse-y >= 0px && self.mouse-y < self.height ? parent.x + self.mouse-x : -1px;
                                 }
                             }
                         }
@@ -237,7 +256,7 @@ export component TabBar inherits Rectangle {
                     // Three-column balance keeps title centered regardless of dirty/missing dot.
                     if !tab.is-renaming: HorizontalLayout {
                         x: 8px;
-                        width: parent.width - 34px;
+                        width: parent.width - 34px - Theme.line;
                         height: 100%;
                         spacing: 0px;
 
@@ -259,32 +278,40 @@ export component TabBar inherits Rectangle {
                                 height: 6px;
                                 border-radius: 3px;
                                 background: tab.is-missing ? #e03e3e : Theme.accent;
+                                if tab.is-missing: HintArea { hint: Texts.get("tabs.missingFile", Texts.language); }
                             }
                         }
                     }
 
                     if tab.is-renaming: Rectangle {
                         x: 8px;
-                        y: (parent.height - 22px) / 2;
-                        width: min(100px, parent.width - 34px);
-                        height: 22px;
+                        y: (parent.height - Theme.line - self.height) / 2;
+                        width: 100px;
+                        height: Theme.text-height(13px) + 2px + 2 * Theme.line;
                         background: Theme.content-bg;
-                        border-width: 1px;
+                        border-width: Theme.line;
                         border-color: Theme.accent;
                         border-radius: 3px;
                         clip: true;
 
                         rename-input := TextInput {
                             property <bool> was-focused: false;
-                            x: 4px;
-                            width: parent.width - 8px;
+                            x: 4px + Theme.line;
+                            width: parent.width - 8px - 2 * Theme.line;
                             height: parent.height;
                             text <=> root.rename-text;
                             font-size: 13px;
                             color: Theme.text-primary;
                             single-line: true;
                             vertical-alignment: center;
-                            init => { self.focus(); }
+                            selection-background-color: Theme.selected-bg;
+                            selection-foreground-color: #ffffff;
+                            // It has the focus before a change of that would be noticed.
+                            init => {
+                                self.focus();
+                                self.select-all();
+                                self.was-focused = true;
+                            }
                             changed has-focus => {
                                 if self.has-focus {
                                     self.was-focused = true;
@@ -326,6 +353,13 @@ export component TabBar inherits Rectangle {
                         close-ta := TouchArea {
                             mouse-cursor: MouseCursor.pointer;
                             clicked => { root.close-tab(tab.id); }
+                            pointer-event(event) => {
+                                if event.kind == PointerEventKind.down && event.button == PointerEventButton.middle {
+                                    root.close-tab(tab.id);
+                                } else if event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
+                                    root.open-context-menu(tab.id, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                }
+                            }
                         }
                     }
                 }
@@ -339,7 +373,7 @@ export component TabBar inherits Rectangle {
                         : (settings-ta.has-hover ? Theme.hover-bg : transparent);
 
                     if root.settings-active: Rectangle {
-                        y: parent.height - 2px;
+                        y: parent.height - 2px - Theme.line;
                         width: 100%;
                         height: 2px;
                         background: Theme.accent;
@@ -357,7 +391,7 @@ export component TabBar inherits Rectangle {
 
                     Text {
                         x: 8px;
-                        width: parent.width - 34px;
+                        width: parent.width - 34px - Theme.line;
                         height: 100%;
                         text: Texts.get("settings.tabTitle", Texts.language);
                         color: root.settings-active ? Theme.text-primary : Theme.text-secondary;
@@ -390,7 +424,7 @@ export component TabBar inherits Rectangle {
                 }
 
                 // New tab button
-                Rectangle {
+                plus := Rectangle {
                     width: 30px;
                     height: 100%;
 
@@ -409,7 +443,8 @@ export component TabBar inherits Rectangle {
                             size: 15px;
                             color: new-ta.has-hover ? Theme.text-primary : Theme.text-secondary;
                         }
-                        new-ta := TouchArea {
+                        new-ta := HintArea {
+                            hint: Texts.get("tabs.newTab", Texts.language);
                             mouse-cursor: MouseCursor.pointer;
                             clicked => { root.new-tab(); }
                         }
@@ -417,12 +452,13 @@ export component TabBar inherits Rectangle {
                 }
 
                 // Trailing spacer with end-of-strip drop target marker.
-                Rectangle {
+                rest := Rectangle {
+                    property <bool> is-drag-over: root.is-dragging && root.drag-x >= plus.x;
                     min-width: 16px;
                     horizontal-stretch: 1;
                     height: 100%;
 
-                    if root.is-dragging && root.drag-over-index == root.tabs.length: Rectangle {
+                    if self.is-drag-over: Rectangle {
                         x: 0px;
                         width: 2px;
                         height: 100%;
@@ -470,7 +506,8 @@ export component TabBar inherits Rectangle {
                         root.foreground-mode ? Theme.accent
                         : (pin-ta.has-hover ? Theme.text-primary : Theme.text-secondary);
                 }
-                pin-ta := TouchArea {
+                pin-ta := HintArea {
+                    hint: Texts.get(root.foreground-mode ? "sidebar.foregroundOff" : "sidebar.foreground", Texts.language);
                     mouse-cursor: MouseCursor.pointer;
                     clicked => { root.toggle-foreground(); }
                 }
@@ -492,9 +529,9 @@ export component TabBar inherits Rectangle {
 
     // Bottom border
     Rectangle {
-        y: parent.height - 1px;
+        y: parent.height - Theme.line;
         width: 100%;
-        height: 1px;
+        height: Theme.line;
         background: Theme.border;
     }
 }

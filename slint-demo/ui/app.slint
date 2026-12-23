@@ -4,6 +4,7 @@ import { Shadow } from "shadow.slint";
 // caret is drawn here so that blinking does not repaint the page.
 import { Theme } from "theme.slint";
 import { Texts } from "texts.slint";
+import { Tip, Tips } from "tip.slint";
 import { Icon } from "icon.slint";
 import { Sidebar, TreeRow, TreeContextMenu, DragGhost } from "sidebar.slint";
 import { TabBar, TabItem, TabContextMenu } from "tabs.slint";
@@ -24,7 +25,7 @@ import { TableCellSelectionToolbar, TableRowMenu, TableColMenu, TableFloatingScr
 import { ImageMenu } from "image-menu.slint";
 import { GrammarMenu } from "grammar-menu.slint";
 
-export { Shrink, Texts, TreeRow, TabItem, OutlineItem, EmojiItem, EmojiCategory, BlockMenuItem }
+export { Shrink, Texts, Theme, TreeRow, TabItem, OutlineItem, EmojiItem, EmojiCategory, BlockMenuItem }
 
 // Logical pixels of the page's area.
 export struct Spot { x: float, y: float, width: float, height: float }
@@ -48,7 +49,7 @@ component TableMark inherits Rectangle {
     height: root.bit.height * 1px;
     opacity: root.kind == 3 ? 0.45 : 1;
     border-radius: root.kind == 13 ? self.width / 2 : root.grip ? 5px * root.scale : root.kind == 4 ? 2px : root.kind == 2 ? 4px : 0px;
-    border-width: root.kind == 6 ? 2px : root.kind == 7 || root.kind == 8 ? 1px : 0px;
+    border-width: root.kind == 6 ? 2px : root.kind == 7 || root.kind == 8 ? Theme.line : 0px;
     border-color: root.kind == 8 ? #e03e3e : Theme.accent;
     background: root.grip ? (root.bit.lit ? Theme.hover-bg-strong : Theme.hover-bg)
         : root.strip ? (root.bit.lit ? Theme.hover-bg-strong : Theme.sidebar-bg)
@@ -101,6 +102,16 @@ export component BlitzWindow inherits Window {
     in property <float> caret-height;
     in property <bool> has-caret;
     in property <[TableBit]> table-bits;
+    // What the lit one of them is for.
+    in property <string> table-hint;
+    changed table-hint => {
+        if root.table-hint == "" {
+            Tips.leave(touch.absolute-position.x, touch.absolute-position.y);
+        } else {
+            Tips.ask(root.table-hint, touch.absolute-position.x, touch.absolute-position.y,
+                touch.absolute-position.x + touch.mouse-x, touch.absolute-position.y + touch.mouse-y);
+        }
+    }
     // (above | below | delete-row | left | right | delete-column | copy | merge | ...)
     callback table-command(string);
     // (copy | center | reset | save-as | reveal | delete)
@@ -138,7 +149,10 @@ export component BlitzWindow inherits Window {
     focus-editor => { editor-focus.focus(); }
     // Shows the caret now and starts a full blink interval.
     callback show-caret();
-    show-caret => { root.blink = true; blinker.restart(); }
+    show-caret => {
+        root.blink = true;
+        if blinker.running { blinker.restart(); }
+    }
     forward-focus: editor-focus;
     callback resized();
     // (x, y, dx, dy): pointer position and content scroll deltas, logical px.
@@ -157,6 +171,8 @@ export component BlitzWindow inherits Window {
     out property <float> rows-scroll: sidebar.rows-scroll / 1px;
     in property <bool> has-root;
     in property <string> root-name;
+    in property <string> root-path;
+    in property <float> rows-height;
     in property <bool> root-selected;
     in property <bool> root-empty;
     in property <bool> root-drop-active;
@@ -178,6 +194,7 @@ export component BlitzWindow inherits Window {
     in property <bool> sync-possible;
     in property <int> sync-state;
     in property <string> sync-text;
+    in property <string> sync-tip;
     in property <[OutlineItem]> outline-items;
 
     callback command(string);
@@ -312,10 +329,14 @@ export component BlitzWindow inherits Window {
     in property <string> emoji-category;
     in property <string> emoji-category-label;
     in property <string> emoji-current;
+    in property <string> emoji-error;
     callback emoji-picked(string);
     callback emoji-category-picked(string);
 
-    changed popup => { if root.popup == "" { root.menu-opened("", ""); } }
+    changed popup => {
+        Tips.hide();
+        if root.popup == "" { root.menu-opened("", ""); }
+    }
     function open-menu(name: string, target: string, dir: bool, x: length, y: length) {
         root.popup-target = target;
         root.popup-dir = dir;
@@ -341,6 +362,11 @@ export component BlitzWindow inherits Window {
             foreground-mode: root.foreground;
             has-root: root.has-root;
             root-name: root.root-name;
+            root-path: root.root-path;
+            rows-height: root.rows-height;
+            menu-of: root.popup == "tree" ? root.popup-target : "";
+            icon-of: root.popup == "emoji" ? root.popup-target : "";
+            shown => { root.tree-command("shown", ""); }
             root-selected: root.root-selected;
             root-empty: root.root-empty;
             root-drop-active: root.root-drop-active;
@@ -435,8 +461,8 @@ export component BlitzWindow inherits Window {
                         export-pdf => { root.command("pdf"); }
                         export-html => { root.command("html"); }
                         print-doc => { root.command("print"); }
-                        find => { root.command("find"); }
-                        replace => { root.command("replace"); }
+                        find => { root.command("toggle-find"); }
+                        replace => { root.command("toggle-replace"); }
                         undo => { root.command("undo"); }
                         redo => { root.command("redo"); }
                     }
@@ -561,6 +587,8 @@ export component BlitzWindow inherits Window {
                                 x: root.handle-x * 1px;
                                 y: root.handle-y * 1px;
                                 scale: root.zoom / 100;
+                                adding: root.popup == "block-add";
+                                acting: root.popup == "block-actions";
                                 row-height: root.handle-height * 1px;
                                 event(step, x, y) => { root.handle-event(step, x / 1px, y / 1px); }
                             }
@@ -593,7 +621,7 @@ export component BlitzWindow inherits Window {
                                 width: min(480px, tip-text.preferred-width + 18px);
                                 height: tip-text.preferred-height + 8px;
                                 border-radius: 6px;
-                                border-width: 1px;
+                                border-width: Theme.line;
                                 border-color: Theme.border;
                                 background: Theme.content-bg;
                                 Shadow {
@@ -642,6 +670,7 @@ export component BlitzWindow inherits Window {
                         sync-configured: root.sync-configured;
                         sync-state: root.sync-state;
                         sync-text: root.sync-text;
+                        sync-tip: root.sync-tip;
                         reset-zoom => { root.command("reset-zoom"); }
                     }
                 }
@@ -661,7 +690,7 @@ export component BlitzWindow inherits Window {
                     test-message: root.test-message;
                     saved-feedback: root.settings-saved;
                     sync-now-running: root.syncing;
-                    sync-now-enabled: root.sync-possible;
+                    sync-now-enabled: root.sync-enabled;
                     last-sync-text: root.last-sync;
                     change-language(value) => { root.set-language = value; root.command("save-settings"); }
                     toggle-outline-auto-number(value) => { root.set-numbering = value; root.command("save-settings"); }
@@ -689,7 +718,7 @@ export component BlitzWindow inherits Window {
     }
 
     if root.foreground: Rectangle {
-        border-width: 1px;
+        border-width: Theme.line;
         border-color: Theme.text-secondary;
         opacity: 0.65;
     }
@@ -737,15 +766,20 @@ export component BlitzWindow inherits Window {
         delete => { root.popup = ""; root.tree-command("delete", root.popup-target); }
     }
     if root.popup == "emoji": EmojiPicker {
-        x: root.on-screen(root.popup-x, self.width, root.width);
-        y: root.on-screen(root.popup-y, self.height, root.height);
+        // Right of the icon, or left of it where there is no room.
+        property <length> aside: root.popup-x + 6px + self.width <= root.width - 8px ? root.popup-x + 6px
+            : root.popup-x - 18px - self.width - 6px;
+        x: max(8px, min(self.aside, root.width - self.width - 8px));
+        y: max(8px, min(root.popup-y, root.height - self.height - 8px));
+        room: root.height;
+        error: root.emoji-error;
         recent: root.emoji-recent;
         entries: root.emoji-entries;
         categories: root.emoji-categories;
         active-category-id: root.emoji-category;
         active-category-label: root.emoji-category-label;
         current-emoji: root.emoji-current;
-        pick(emoji) => { root.popup = ""; root.emoji-picked(emoji); }
+        pick(emoji) => { root.emoji-picked(emoji); }
         close => { root.popup = ""; }
         select-category(id) => { root.emoji-category-picked(id); }
     }
@@ -855,13 +889,20 @@ export component BlitzWindow inherits Window {
         unlink => { root.link-action(2); }
     }
 
-    if root.toast != "": ToastBanner {
+    // It comes and goes in 0.2 s, and goes with its words.
+    property <string> last-toast;
+    changed toast => { if root.toast != "" { root.last-toast = root.toast; } }
+    banner := ToastBanner {
+        opacity: root.toast != "" ? 1 : 0;
+        animate opacity { duration: 200ms; easing: ease; }
+        visible: self.opacity > 0;
         x: (parent.width - self.width) / 2;
         y: parent.height - self.height - 40px;
-        message: root.toast;
-    }
-    if root.export-visible: ExportToast {
+        limit: parent.width / 2;
+        message: root.last-toast;
+    }    if root.export-visible: ExportToast {
         height: self.preferred-height;
+        limit: parent.width - 36px;
         x: parent.width - self.width - 18px;
         y: parent.height - self.height - 40px;
         exporting: root.exporting;
@@ -878,5 +919,17 @@ export component BlitzWindow inherits Window {
         detail: root.update-detail;
         confirm => { root.command("update"); }
         later => { root.command("update-later"); }
+    }
+
+    tip-clock := Timer {
+        interval: 500ms;
+        running: Tips.text != "" && !Tips.shown;
+        triggered => { Tips.shown = true; }
+    }
+    if Tips.shown && Tips.text != "": Tip {
+        limit: min(500px, root.width - 8px);
+        x: max(4px, min(Tips.x, root.width - self.width - 4px));
+        // Below the pointer, or above it.
+        y: Tips.y + 20px + self.height <= root.height - 4px ? Tips.y + 20px : max(4px, Tips.y - self.height - 6px);
     }
 }

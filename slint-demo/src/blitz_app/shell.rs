@@ -125,6 +125,10 @@ pub(super) struct Shell {
     pub active: u64,
     next_tab: u64,
     renaming_tab: Option<u64>,
+    /// The settings or the notes folder could not be read: what was open last time stays noted.
+    keep_session: bool,
+    /// The window closes once every note without a file has been asked about.
+    leaving: bool,
     settings_open: bool,
     pub settings_active: bool,
     tree: Tree,
@@ -241,18 +245,22 @@ impl Shell {
         std::thread::spawn(move || queue.into_iter().for_each(|job| job()));
         let config = data.join("config.ini");
         let system = system_language();
-        let mut settings = config::get_settings(&config, Lang::resolve("system", &system)).unwrap_or_default();
-        // Everything that changes notes starts from the root, so this keeps to copies.
-        if !may_write(Path::new(&settings.root_dir)) {
-            settings.root_dir.clear();
-        }
+        let read = config::load_settings(&config);
+        let mut trouble = read.as_ref().err().map(ToString::to_string);
+        let settings = allowed(read.unwrap_or_default());
         if !settings.root_dir.is_empty() {
+            // Moves the pictures of old versions.
+            if let Err(error) = config::get_settings(&config, Lang::resolve("system", &system)) {
+                trouble = Some(error.to_string());
+            }
             let root = Path::new(&settings.root_dir).join("MDNote");
             let _ = sync::claim(&data.join("syncstate.json"), &root, &settings.sync_url, &settings.sync_username);
         }
-        Self {
+        let mut shell = Self {
             lang: Lang::resolve(&settings.language, &system),
             settings,
+            keep_session: trouble.is_some(),
+            leaving: false,
             config,
             data,
             tabs: Vec::new(),
@@ -290,7 +298,11 @@ impl Shell {
             shown: None,
             emoji_target: None,
             emoji_images: HashMap::new(),
+        };
+        if let Some(error) = trouble {
+            shell.fail("toast.readRootFailed", error);
         }
+        shell
     }
 
     /// The MDNote folder with the notes; `None` until one is chosen.
@@ -359,6 +371,9 @@ impl Shell {
     }
 
     fn remember_tabs(&self) {
+        if self.keep_session {
+            return;
+        }
         let paths = self.tabs.iter().filter_map(|t| t.path.as_deref()).map(text).collect();
         let active = self.path().map(text).unwrap_or_default();
         let config = self.config.clone();
@@ -489,7 +504,11 @@ impl Shell {
 
 impl State {
     fn dirty(&self, id: u64) -> bool {
-        if id == self.shell.active { self.document.dirty() } else { self.shell.tabs.iter().any(|t| t.id == id && t.parked.is_some()) }
+        if id == self.shell.active {
+            self.document.dirty()
+        } else {
+            self.shell.tabs.iter().any(|t| t.id == id && t.parked.as_ref().is_some_and(Document::dirty))
+        }
     }
 
     /// Opens what the last session had open, then `initial`.
@@ -575,7 +594,8 @@ impl State {
         let document = std::mem::replace(&mut self.document, next);
         let left = std::mem::replace(&mut self.shell.active, id);
         if let Some(tab) = self.shell.tab_mut(left) {
-            if document.dirty() {
+            // A save under way names a state of this document, which another one would have too.
+            if document.dirty() || tab.saving.is_some() {
                 tab.parked = Some(document);
             } else {
                 tab.text = document.saved;
@@ -590,6 +610,13 @@ impl State {
         self.foreign = None;
         self.over.reset();
         self.stop_scrolling();
+        // The matches and an open menu are about the last document.
+        self.find_again();
+        with_window(|ui| {
+            if !["", "tab", "tree", "emoji"].contains(&ui.get_popup().as_str()) {
+                ui.set_popup(SharedString::new());
+            }
+        });
         // A new page also lets go of the pictures of the last one.
         self.new_view();
         self.view.scroll_by(f32::MIN);
@@ -632,8 +659,16 @@ impl State {
         }
     }
 
-    /// Outline and word count.
+    /// Outline and word count, and whether the document is again what was saved.
     fn derive(&mut self) {
+        if self.document.dirty() {
+            let blank = self.shell.path().is_none() && self.document.saved.is_empty();
+            let same = |now: &String| *now == self.document.saved || (blank && now.trim().is_empty());
+            if markdown_out::serialize(&self.document).is_ok_and(|now| same(&now)) {
+                let (saved, state) = (self.document.saved.clone(), self.document.state());
+                self.document.mark_saved(saved, state);
+            }
+        }
         with_window(|ui| {
             let leaves = leaves(&self.document.blocks);
             let whole: Vec<String> = leaves.iter().map(|l| l.text.plain()).collect();
@@ -808,8 +843,11 @@ impl State {
             move |_, app, picked| {
                 let path = match picked {
                     Ok(Some(path)) => path,
-                    Ok(None) => return,
-                    Err(error) => return app.shell.fail("toast.saveAsFailed", error),
+                    Ok(None) => return app.shell.leaving = false,
+                    Err(error) => {
+                        app.shell.leaving = false;
+                        return app.shell.fail("toast.saveAsFailed", error);
+                    }
                 };
                 let written = app.content(id).and_then(|(content, _, state)| {
                     if !may_write(&path) {
@@ -824,11 +862,17 @@ impl State {
                         app.shell.remember_tabs();
                         app.shell.refresh_tree();
                         if let Some(queue) = then {
-                            app.close_now(id);
+                            // When leaving it is there again next time.
+                            if !app.shell.leaving {
+                                app.close_now(id);
+                            }
                             app.close(queue);
                         }
                     }
-                    Err(error) => app.shell.fail("toast.saveAsFailed", error),
+                    Err(error) => {
+                        app.shell.leaving = false;
+                        app.shell.fail("toast.saveAsFailed", error);
+                    }
                 }
             },
         );
@@ -847,6 +891,15 @@ impl State {
             }
             self.close_now(id);
         }
+        if std::mem::take(&mut self.shell.leaving) {
+            // Nothing is left to ask.
+            on_ui(|ui, app| {
+                if app.quit() {
+                    app.before_exit(ui);
+                    let _ = slint::quit_event_loop();
+                }
+            });
+        }
     }
 
     fn close_now(&mut self, id: u64) {
@@ -863,6 +916,7 @@ impl State {
     }
 
     fn answer(&mut self, choice: i32) {
+        self.shell.leaving &= choice != 0;
         match self.shell.asking.take() {
             Some(Asking::Close { tab, missing, queue }) if choice == 1 => {
                 if missing || self.shell.tabs.iter().any(|t| t.id == tab && t.path.is_none()) {
@@ -920,13 +974,17 @@ impl State {
         ids.into_iter().for_each(|id| self.settle(id));
     }
 
-    /// Saves everything that has a file; whether the window may close.
+    /// Saves everything that has a file and asks about what has none; whether the window may close.
     pub fn quit(&mut self) -> bool {
+        if self.shell.asking.is_some() {
+            return false;
+        }
         self.wait();
         let dirty: Vec<u64> = self.shell.tabs.iter().filter(|t| t.path.is_some()).map(|t| t.id).filter(|id| self.dirty(*id)).collect();
         let mut all = true;
         for id in dirty {
-            let missing = self.shell.tabs.iter().any(|t| t.id == id && (t.missing || t.path.as_ref().is_some_and(|p| !p.is_file())));
+            // One whose file has only just gone is saved as a conflict copy.
+            let missing = self.shell.tabs.iter().any(|t| t.id == id && t.missing);
             if missing || !self.save_now(id) {
                 all = false;
             }
@@ -934,6 +992,12 @@ impl State {
         if !all {
             let message = self.shell.lang.pick("有内容未能保存，窗口没有关闭。", "Some changes could not be saved, so the window stayed open.");
             self.shell.say(message);
+            return false;
+        }
+        let unnamed: Vec<u64> = self.shell.tabs.iter().filter(|t| t.path.is_none()).map(|t| t.id).filter(|id| self.dirty(*id)).collect();
+        if !unnamed.is_empty() {
+            self.shell.leaving = true;
+            self.close(unnamed);
             return false;
         }
         self.wait();
@@ -1064,7 +1128,7 @@ impl State {
             let id = tab.id;
             let changed = revision.is_some();
             revision.into_iter().for_each(|r| document.commit(r, false));
-            if document.dirty() {
+            if document.dirty() || tab.saving.is_some() {
                 tab.parked = Some(document);
             } else {
                 tab.text = document.saved;
@@ -1127,6 +1191,11 @@ impl State {
             "new-file" | "new-folder" => {
                 ui.set_new_entry_text("".into());
                 self.name_entry(target, command == "new-folder");
+            }
+            // The sidebar was opened: it shows where the current note is.
+            "shown" => {
+                let dir = self.shell.path().map(parent).or(self.shell.root());
+                dir.into_iter().for_each(|dir| self.shell.select(dir, true));
             }
             "cancel-new" => self.shell.tree.new_entry = None,
             "refresh" => self.shell.refresh_tree(),
@@ -1351,10 +1420,12 @@ impl State {
 
     pub fn find_open(&mut self, ui: &BlitzWindow, replacement: bool) {
         self.shell.settings_active = false;
-        self.shell.find.open = true;
+        let open = std::mem::replace(&mut self.shell.find.open, true);
         ui.set_find_open(true);
         ui.invoke_focus_find(replacement);
-        self.find_for(&ui.get_find_query(), Some(0));
+        if !open {
+            self.find_for(&ui.get_find_query(), Some(0));
+        }
     }
 
     pub fn find_for(&mut self, query: &str, active: Option<usize>) {
@@ -1500,6 +1571,13 @@ impl State {
             "save-as" => self.save_as(self.shell.active, None),
             "find" => self.find_open(ui, false),
             "replace" => self.find_open(ui, true),
+            // The buttons, unlike the keys, also close it; what was looked for stays.
+            "toggle-find" | "toggle-replace" if self.shell.find.open => {
+                self.shell.find.open = false;
+                ui.set_find_open(false);
+                ui.invoke_focus_editor();
+            }
+            "toggle-find" | "toggle-replace" => self.find_open(ui, command == "toggle-replace"),
             "find-next" => self.find_step(1),
             "find-prev" => self.find_step(-1),
             "replace-one" | "replace-all" => self.replace_found(&ui.get_find_replacement(), command == "replace-all"),
@@ -1510,7 +1588,10 @@ impl State {
             }
             "reset-zoom" => self.set_zoom(ui, 100),
             "settings" => {
-                self.show_settings(ui);
+                // What is being entered stays.
+                if !self.shell.settings_active {
+                    self.show_settings(ui);
+                }
                 self.shell.settings_open = true;
                 self.shell.settings_active = true;
             }
@@ -1526,11 +1607,27 @@ impl State {
                 let same = url.trim().trim_end_matches('/') == s.sync_url
                     && ui.get_set_user() == s.sync_username.as_str()
                     && ui.get_set_password() == s.sync_password.as_str();
-                let verified = ui.get_test_state() == 2 || (same && s.sync_verified);
+                // A test that succeeded has saved what it was about.
+                let verified = same && s.sync_verified;
                 self.save_sync(ui, verified, true);
             }
             "toggle-sync" => self.command(ui, "save-sync"),
-            "sync" => self.sync_now(),
+            "sync" => {
+                let missing = if !self.shell.configured() {
+                    Some(("尚未配置云同步", "Cloud sync is not configured"))
+                } else if self.shell.root().is_none() {
+                    Some(("尚未设置笔记根目录", "Notes root folder is not set"))
+                } else {
+                    None
+                };
+                match missing {
+                    Some((zh, en)) => {
+                        let message = self.shell.lang.pick(zh, en);
+                        self.shell.fail("settings.sync.syncFailed", message);
+                    }
+                    None => self.sync_now(),
+                }
+            }
             "foreground" => self.toggle_foreground(ui),
             "update" => self.apply_update(ui),
             "update-later" => ui.set_update_ready(false),
@@ -1705,7 +1802,7 @@ impl State {
         match config::save_app_settings(&self.shell.config, language.into(), ui.get_set_numbering(), ui.get_set_grammar()) {
             Ok(settings) => {
                 self.shell.lang = Lang::resolve(&settings.language, &system_language());
-                self.shell.settings = settings;
+                self.shell.settings = allowed(settings);
                 self.derive();
                 self.plan_spelling();
             }
@@ -1725,7 +1822,7 @@ impl State {
         });
         match result {
             Ok(settings) => {
-                self.shell.settings = settings;
+                self.shell.settings = allowed(settings);
                 self.plan_sync(false);
                 if tell {
                     ui.set_settings_saved(true);
@@ -1750,10 +1847,18 @@ impl State {
 
     fn test_sync(&mut self, ui: &BlitzWindow) {
         ui.set_test_state(1);
-        let remote = self.remote(&ui.get_set_url(), &ui.get_set_user(), &ui.get_set_password());
+        let entered = |ui: &BlitzWindow| (ui.get_set_url(), ui.get_set_user(), ui.get_set_password());
+        let tested = entered(ui);
+        let remote = self.remote(&tested.0, &tested.1, &tested.2);
         aside(
             move || sync::test_connection(&remote),
-            |ui, app, result| match result {
+            move |ui, app, result| match result {
+                // The answer is about something else than what is entered by now.
+                _ if entered(ui) != tested => {
+                    if ui.get_test_state() == 1 {
+                        ui.set_test_state(0);
+                    }
+                }
                 Ok(()) => {
                     ui.set_test_state(2);
                     app.save_sync(ui, true, false);
@@ -1883,6 +1988,7 @@ impl State {
                         app.document = Document::parse(content);
                         app.show_document();
                     } else {
+                        tab.parked = None;
                         tab.text = content;
                     }
                 }
@@ -1918,7 +2024,12 @@ impl State {
                 let recent = supported_recent_emojis(&recent, EMOJI_CATALOGUE).into_iter().map(|e| (e, ""));
                 ui.set_emoji_recent(emoji_items(recent.collect()));
                 let icons = ["☺", "☝", "❀", "☕", "✈", "⚽", "⌨", "♯", "⚑"];
+                let coloured = ["☝", "☕", "⚽"];
+                let glyphs = crate::blitz_view::emoji_images(&coloured, EMOJI_SIZE);
+                let glyph = |icon| coloured.iter().position(|c| *c == icon).map(|i| glyphs[i].clone());
                 let categories = EMOJI_CATALOGUE.iter().zip(icons).map(|(c, icon)| EmojiCategory {
+                    has_glyph: glyph(icon).is_some(),
+                    glyph: glyph(icon).unwrap_or_default(),
                     id: c.id.into(),
                     label_key: c.label_key.into(),
                     icon: icon.into(),
@@ -1926,6 +2037,7 @@ impl State {
                 ui.set_emoji_categories(ModelRc::new(VecModel::from(categories.collect::<Vec<_>>())));
                 let category = EMOJI_CATALOGUE.iter().find(|c| c.entries.iter().any(|e| e.emoji == current)).unwrap_or(&EMOJI_CATALOGUE[0]);
                 ui.set_emoji_current(current.into());
+                ui.set_emoji_error(SharedString::new());
                 self.shell.emoji_target = Some(path);
                 self.emoji_category(ui, category.id);
             }
@@ -1942,14 +2054,16 @@ impl State {
     }
 
     pub fn emoji_picked(&mut self, emoji: &str) {
-        let Some((path, root)) = self.shell.emoji_target.take().zip(self.shell.root()) else { return };
-        match icons::set_file_emoji(&root, &path, emoji) {
+        let Some((path, root)) = self.shell.emoji_target.clone().zip(self.shell.root()) else { return };
+        with_window(|ui| match icons::set_file_emoji(&root, &path, emoji) {
             Ok(()) => {
+                ui.set_popup(SharedString::new());
                 self.local_change(false);
                 self.shell.refresh_tree();
             }
-            Err(error) => self.shell.fail("emoji.saveFailed", error),
-        }
+            // It stays open for another try.
+            Err(error) => ui.set_emoji_error(slint::format!("{}: {error}", self.shell.lang.text("emoji.saveFailed"))),
+        });
     }
 
     /// Brings the window in line with the state; cheap when nothing changed.
@@ -1978,7 +2092,16 @@ impl State {
         ui.set_can_redo(self.document.can_redo());
         self.shell.shown = Some(self.shown_now());
 
-        let rows = self.shell.rows();
+        let mut rows = self.shell.rows();
+        // A hint is as high as its words.
+        let scale = ui.window().scale_factor();
+        let hint = ((12.5 * 1.0791 * scale).round() + (12.5 * 0.251 * scale).round()) / scale + 8.;
+        let mut top = 0.;
+        for row in &mut rows {
+            (row.top, row.height) = (top, if row.is_loading || row.is_empty_hint { hint } else { 28. });
+            top += row.height;
+        }
+        ui.set_rows_height(top);
         ui.set_root_empty(rows.is_empty());
         set(&self.shell.shown_rows, rows);
         let shell = &self.shell;
@@ -2000,6 +2123,7 @@ impl State {
             Lang::Zh => 0,
             Lang::En => 1,
         });
+        ui.global::<crate::Theme>().set_scale(ui.window().scale_factor());
         ui.set_find_count(shell.find.matches.len() as i32);
         ui.set_find_index(shell.find.active.map_or(-1, |i| i as i32));
 
@@ -2023,6 +2147,8 @@ impl State {
         ui.set_sync_configured(configured);
         ui.set_syncing(shell.sync.running);
         ui.set_sync_possible(s.sync_verified && configured && !shell.sync.running);
+        ui.set_sync_tip(if failed { s.last_sync_error.as_str().into() } else { SharedString::new() });
+        ui.set_root_path(s.root_dir.as_str().into());
         let (state, message) = match &done {
             _ if shell.sync.running => (3, shell.lang.text("statusbar.sync.syncing").into()),
             _ if failed => (2, shell.lang.text("statusbar.sync.failed").into()),
@@ -2133,16 +2259,16 @@ pub(super) fn window_handle(ui: &BlitzWindow) -> Option<windows::Win32::Foundati
 /// the point is in its lower half.
 fn row_at(ui: &BlitzWindow, x: f32, y: f32) -> Option<(String, bool, bool)> {
     let root = Some((String::new(), true, false));
-    // Below the header, where the root's own row is.
-    if x < 0. || x > ui.get_sidebar_size() || y < 36. || y > ui.get_rows_bottom() {
+    // Below the header.
+    if x < 0. || x > ui.get_sidebar_size() || y < 34. || y > ui.get_rows_bottom() {
         return None;
     }
-    let at = (y - ui.get_rows_y() - ui.get_rows_scroll()) / 28.;
-    if y < ui.get_rows_y() || at < 0. {
+    let at = y - ui.get_rows_y() - ui.get_rows_scroll();
+    if at < 0. {
         return root;
     }
-    match ui.get_rows().row_data(at as usize) {
-        Some(row) if !row.path.is_empty() => Some((row.path.into(), row.is_dir, at.fract() >= 0.5)),
+    match ui.get_rows().iter().find(|r| at < r.top + r.height) {
+        Some(row) if !row.path.is_empty() => Some((row.path.into(), row.is_dir, at >= row.top + row.height / 2.)),
         Some(_) => None,
         None => root,
     }
@@ -2261,7 +2387,10 @@ pub(super) fn connect(ui: &BlitzWindow, state: &Rc<RefCell<State>>) {
     ui.on_confirm_action(|choice| {
         with_app(|ui, state| {
             state.answer(choice);
-            ui.invoke_focus_editor();
+            // Not while there is a next question, whose keys the dialog takes.
+            if state.shell.asking.is_none() {
+                ui.invoke_focus_editor();
+            }
         });
     });
 }
@@ -2271,6 +2400,14 @@ const READ_ONLY_COPY: &str = "开发版只写入 build\\slint-workspace 和临�
 
 fn may_write(path: &Path) -> bool {
     is_test_copy(path)
+}
+
+/// Everything that changes notes starts from the root, so this keeps to copies.
+pub(super) fn allowed(mut settings: Settings) -> Settings {
+    if !may_write(Path::new(&settings.root_dir)) {
+        settings.root_dir.clear();
+    }
+    settings
 }
 
 /// `picture` averaged down to fit so many pixels; none when it is not larger.

@@ -3,9 +3,11 @@ import { Shadow } from "shadow.slint";
 import { Theme } from "theme.slint";
 import { Texts } from "texts.slint";
 import { Icon } from "icon.slint";
+import { HintArea } from "tip.slint";
 
 component FormatButton inherits Rectangle {
     in property <image> source;
+    in property <string> hint;
     in property <length> icon-size: 18px;
     callback clicked();
 
@@ -18,7 +20,8 @@ component FormatButton inherits Rectangle {
         height: root.icon-size;
         original: root.source;
     }
-    ta := TouchArea {
+    ta := HintArea {
+        hint: root.hint;
         mouse-cursor: MouseCursor.pointer;
         clicked => { root.clicked(); }
     }
@@ -40,13 +43,13 @@ export component SelectionToolbar {
     x: root.anchor-x - self.width / 2;
     y: root.anchor-y - self.height - root.gap;
     width: bar-layout.preferred-width;
-    height: 34px;
+    height: 34px + 2 * Theme.line;
 
     Rectangle {
         width: parent.width;
         height: parent.height;
         background: Theme.content-bg;
-        border-width: 1px;
+        border-width: Theme.line;
         border-color: Theme.border;
         border-radius: 8px;
         Shadow {
@@ -62,24 +65,28 @@ export component SelectionToolbar {
         TouchArea {}
 
         bar-layout := HorizontalLayout {
-            padding: 3px;
+            padding: 3px + Theme.line;
             spacing: 0px;
 
             FormatButton {
                 source: @image-url("icons/format-bold.png");
+                hint: Texts.get("editor.bold", Texts.language);
                 clicked => { root.toggle-format("bold"); }
             }
             FormatButton {
                 source: @image-url("icons/format-italic.png");
+                hint: Texts.get("editor.italic", Texts.language);
                 clicked => { root.toggle-format("italic"); }
             }
             FormatButton {
                 source: @image-url("icons/format-strike.png");
+                hint: Texts.get("editor.strike", Texts.language);
                 icon-size: 20px;
                 clicked => { root.toggle-format("strike"); }
             }
             text-color-btn := FormatButton {
                 source: @image-url("icons/format-text-color.png");
+                hint: Texts.get("editor.textColor", Texts.language);
                 clicked => {
                     root.color-picker-requested(
                         "text",
@@ -90,6 +97,7 @@ export component SelectionToolbar {
             }
             highlight-btn := FormatButton {
                 source: @image-url("icons/format-highlight.png");
+                hint: Texts.get("editor.highlight", Texts.language);
                 icon-size: 22px;
                 clicked => {
                     root.color-picker-requested(
@@ -101,21 +109,25 @@ export component SelectionToolbar {
             }
             FormatButton {
                 source: @image-url("icons/format-wavy.png");
+                hint: Texts.get("editor.wavyUnderline", Texts.language);
                 icon-size: 20px;
                 clicked => { root.toggle-format("wavyUnderline"); }
             }
             FormatButton {
                 source: @image-url("icons/format-underline.png");
+                hint: Texts.get("editor.underline", Texts.language);
                 icon-size: 20px;
                 clicked => { root.toggle-format("underline"); }
             }
             FormatButton {
                 source: @image-url("icons/format-dot-underline.png");
+                hint: Texts.get("editor.dotUnderline", Texts.language);
                 icon-size: 20px;
                 clicked => { root.toggle-format("dotUnderline"); }
             }
             underline-color-btn := FormatButton {
                 source: @image-url("icons/format-underline-color.png");
+                hint: Texts.get("editor.underlineColor", Texts.language);
                 icon-size: 20px;
                 clicked => {
                     root.color-picker-requested(
@@ -127,6 +139,7 @@ export component SelectionToolbar {
             }
             FormatButton {
                 source: @image-url("icons/format-clear.png");
+                hint: Texts.get("editor.clearFormatting", Texts.language);
                 icon-size: 20px;
                 clicked => { root.clear-formatting-clicked(); }
             }
@@ -160,7 +173,7 @@ component ColorSwatch {
         height: ta.has-hover ? 20px : 18px;
         border-radius: self.width / 2;
         background: root.swatch-color;
-        border-width: 1px;
+        border-width: Theme.line;
         border-color: rgba(0, 0, 0, 0.1);
     }
 
@@ -192,14 +205,14 @@ export component HighlightColorPicker {
         [#570f15, #5e0808, #613305, #5e5008, #14521f, #0a4e5c, #08295e, #0a115c, #390f57, #590d40],
     ];
 
-    width: 238px;
+    width: 236px + 2 * Theme.line;
     height: picker-layout.preferred-height;
 
     Rectangle {
         width: parent.width;
         height: parent.height;
         background: Theme.content-bg;
-        border-width: 1px;
+        border-width: Theme.line;
         border-color: Theme.border;
         border-radius: 10px;
         Shadow {
@@ -215,11 +228,13 @@ export component HighlightColorPicker {
         TouchArea {}
 
         picker-layout := VerticalLayout {
-            padding: 10px;
+            padding: 10px + Theme.line;
             spacing: 6px;
 
+            VerticalLayout {
+                padding-bottom: 2px;
             Rectangle {
-                height: 28px;
+                height: Theme.text-height(13px) + 10px;
                 border-radius: 6px;
                 background: (none-ta.has-hover || !root.has-color) ? Theme.hover-bg : transparent;
 
@@ -252,6 +267,7 @@ export component HighlightColorPicker {
                     clicked => { root.clear-color(); }
                 }
             }
+            }
 
             for row in root.palette-rows: HorizontalLayout {
                 spacing: 4px;
@@ -262,15 +278,16 @@ export component HighlightColorPicker {
                 }
             }
 
+            VerticalLayout {
+            padding-top: 4px;
             Rectangle {
-                height: 1px;
+                height: Theme.line;
                 background: Theme.border;
             }
 
             HorizontalLayout {
                 spacing: 6px;
-                alignment: start;
-                padding-top: 2px;
+                padding-top: 8px;
 
                 Text {
                     horizontal-stretch: 1;
@@ -283,7 +300,7 @@ export component HighlightColorPicker {
                 Rectangle {
                     width: 22px;
                     height: 22px;
-                    border-width: 1px;
+                    border-width: Theme.line;
                     border-color: Theme.border;
                     border-radius: 6px;
                     background: custom-ta.has-hover ? Theme.hover-bg : transparent;
@@ -301,6 +318,7 @@ export component HighlightColorPicker {
                         clicked => { root.custom-color-requested(); }
                     }
                 }
+            }
             }
         }
     }

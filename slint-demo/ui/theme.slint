@@ -10,4 +10,16 @@ export global Theme {
     out property <color> active-bg: rgba(35, 131, 226, 0.12);
     out property <color> accent: #2383e2;
     out property <color> code-bg: rgba(135, 131, 120, 0.12);
+    // Chromium's own: selected text and the words of an empty field.
+    out property <color> selected-bg: #3367d1;
+    out property <color> placeholder: #757575;
+
+    // Device pixels in a logical one.
+    in-out property <float> scale: 1;
+    // A line of 1px as Chromium draws it: whole device pixels, rounded down.
+    out property <length> line: max(1, floor(root.scale)) / root.scale * 1px;
+    // The height of a line of Segoe UI, whose ascent and descent Chromium rounds.
+    public pure function text-height(size: length) -> length {
+        return (round(size / 1px * 1.0791 * root.scale) + round(size / 1px * 0.251 * root.scale)) / root.scale * 1px;
+    }
 }
