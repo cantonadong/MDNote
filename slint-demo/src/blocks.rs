@@ -315,6 +315,15 @@ fn style_within(style: &str, expected: &str) -> bool {
     declarations(style).iter().all(|d| expected.contains(d))
 }
 
+/// A stretch of a block's text that is shown with a class of its own: an input method's pending
+/// text, a search match, a spelling mistake.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Note {
+    pub from: usize,
+    pub to: usize,
+    pub class: &'static str,
+}
+
 /// Runs of equally formatted text. Never holds empty runs or equal neighbours; `\n` is a hard
 /// break.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -434,17 +443,15 @@ impl Rich {
 
     /// Inline HTML as files hold it.
     pub fn html(&self) -> String {
-        self.write_html(None, false)
+        self.write_html(&[], false)
     }
 
-    /// Inline HTML in the old editor's DOM shape, to be shown. `composing` underlines an input
-    /// method's pending text.
-    pub fn shown_html(&self, composing: Option<(usize, usize)>) -> String {
-        self.write_html(composing, true)
+    /// Inline HTML in the old editor's DOM shape, to be shown with `notes`.
+    pub fn shown_html(&self, notes: &[Note]) -> String {
+        self.write_html(notes, true)
     }
 
-    fn write_html(&self, composing: Option<(usize, usize)>, shown: bool) -> String {
-        const COMPOSING: &str = "<span class=\"mdnote-composing\">";
+    fn write_html(&self, notes: &[Note], shown: bool) -> String {
         let mut out = String::new();
         let mut active: Vec<(String, &str)> = Vec::new();
         let mut at = 0;
@@ -452,16 +459,15 @@ impl Rich {
             let (start, end) = (at, at + text.len());
             at = end;
             let mut cuts = vec![start, end];
-            if let Some((from, to)) = composing {
-                cuts.extend([from.clamp(start, end), to.clamp(start, end)]);
+            if !notes.is_empty() {
+                cuts.extend(notes.iter().flat_map(|n| [n.from.clamp(start, end), n.to.clamp(start, end)]));
                 cuts.sort_unstable();
                 cuts.dedup();
             }
             for cut in cuts.windows(2) {
                 let mut want = marks.tags();
-                if composing.is_some_and(|(from, to)| from <= cut[0] && cut[1] <= to && from < to) {
-                    want.push((COMPOSING.into(), "</span>"));
-                }
+                let over = notes.iter().filter(|n| n.from <= cut[0] && cut[1] <= n.to);
+                want.extend(over.map(|n| (format!("<span class=\"{}\">", n.class), "</span>")));
                 let keep = active.iter().zip(&want).take_while(|(a, b)| a == b).count();
                 for (_, close) in active.drain(keep..).rev() {
                     out.push_str(close);
@@ -554,11 +560,11 @@ impl Block {
 
     /// The content of a text block's element, written from the model as is: collapsing here would
     /// lose spaces the user just typed.
-    pub fn inner_html(&self, composing: Option<(usize, usize)>) -> String {
+    pub fn inner_html(&self, notes: &[Note]) -> String {
         if let Kind::Code(language) = &self.kind {
-            return tiptap_dom::code_text(language.as_deref(), &self.text.text(), composing);
+            return tiptap_dom::code_text(language.as_deref(), &self.text.text(), notes);
         }
-        let mut html = self.text.shown_html(composing);
+        let mut html = self.text.shown_html(notes);
         if self.text.is_empty() || self.text.0.last().is_some_and(|(t, _)| t.ends_with('\n')) {
             html.push_str(TRAILING_BREAK);
         }
@@ -623,7 +629,7 @@ impl Block {
                 let (open, close) = self.frame();
                 out.push_str(&open);
                 if self.kind.is_text() {
-                    out.push_str(&self.inner_html(None));
+                    out.push_str(&self.inner_html(&[]));
                 }
                 for child in &self.children {
                     child.write_html(out);
@@ -1478,9 +1484,23 @@ impl Document {
         self.state != self.saved_state
     }
 
-    pub fn mark_saved(&mut self, content: String) {
+    /// Names what the document holds now, for `mark_saved`.
+    pub fn state(&self) -> u64 {
+        self.state
+    }
+
+    /// The file holds `content`, which is what the document was in `state`.
+    pub fn mark_saved(&mut self, content: String, state: u64) {
         self.saved = content;
-        self.saved_state = self.state;
+        self.saved_state = state;
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
     }
 }
 

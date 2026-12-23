@@ -4,7 +4,7 @@
 //! The behaviour follows the old editor: Tiptap's list keymap and prosemirror-commands.
 
 use crate::blocks::{
-    Block, BlockId, Document, Kind, Mark, Marks, Nodes, Pos, ReadOnly, Revision, Rich, Selection, Splice, at, find,
+    Block, BlockId, Chip, Document, Kind, Mark, Marks, Nodes, Pos, ReadOnly, Revision, Rich, Selection, Splice, at, find,
     leaves, next_grapheme, previous_grapheme,
 };
 use crate::tables;
@@ -961,6 +961,42 @@ impl Document {
                 marks.set(mark, on);
             }
         })
+    }
+
+    /// Puts `with` in place of each of `ranges` (block, from, to), which are in document order.
+    pub fn replace_ranges(&self, ranges: &[(BlockId, usize, usize)], with: &str) -> Edit {
+        let mut draft = Draft::new(self);
+        for (id, from, to) in ranges.iter().rev() {
+            let path = draft.path(*id)?;
+            let block = draft.edit(&path);
+            let mut text = block.text.slice(0, *from);
+            text.push(with, &block.text.marks_after(*from));
+            text.append(&block.text.slice(*to, block.text.len()));
+            block.text = text;
+        }
+        Ok(draft.finish(self.selection))
+    }
+
+    /// Changes the page and file links for which `change` returns another; `None` without any.
+    pub fn change_chips(&self, change: impl Fn(&Chip) -> Option<Chip>) -> Option<Revision> {
+        let mut draft = Draft::new(self);
+        let mut any = false;
+        for leaf in leaves(&self.blocks) {
+            let mut text = leaf.text.clone();
+            let mut changed = false;
+            for (_, marks) in &mut text.0 {
+                if let Some(chip) = marks.chip.as_deref().and_then(&change) {
+                    marks.chip = Some(Arc::new(chip));
+                    changed = true;
+                }
+            }
+            if changed {
+                let path = draft.path(leaf.id).ok()?;
+                draft.edit(&path).text = text;
+                any = true;
+            }
+        }
+        any.then(|| draft.finish(self.selection))
     }
 
     /// Changes what a block is without touching its content: a check box, an open toggle, a code

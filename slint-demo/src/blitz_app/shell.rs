@@ -1,0 +1,1983 @@
+//! What surrounds the note: tabs, saving, the file tree, settings, sync. Behaves like the old
+//! frontend's appState.svelte.ts and the components that use it.
+
+use super::*;
+use crate::{EmojiCategory, EmojiItem, OutlineItem, TabItem, TreeRow, blocks::leaves};
+use mdnote_core::{
+    config::{self, Settings},
+    emoji::{EMOJI_CATALOGUE, supported_recent_emojis},
+    history::History,
+    i18n::Lang,
+    icons, images, links, notes, outline, sync, wordcount,
+    workspace::{self, FileEntry},
+};
+use slint::{Model, ModelRc, SharedString, VecModel};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex, atomic::AtomicBool, mpsc},
+    time::Duration,
+};
+
+type Job = Box<dyn FnOnce() + Send>;
+
+thread_local! {
+    static APP: RefCell<Option<(slint::Weak<BlitzWindow>, Rc<RefCell<State>>)>> = const { RefCell::new(None) };
+}
+
+/// Runs `then` on the UI thread, with the window brought up to date afterwards.
+fn on_ui(then: impl FnOnce(&BlitzWindow, &mut State) + Send + 'static) {
+    let _ = slint::invoke_from_event_loop(move || with_app(then));
+}
+
+pub(super) fn with_app(then: impl FnOnce(&BlitzWindow, &mut State)) {
+    let app = APP.with(|app| app.borrow().clone());
+    if let Some((ui, state)) = app.and_then(|(ui, state)| Some((ui.upgrade()?, state))) {
+        let mut state = state.borrow_mut();
+        then(&ui, &mut state);
+        state.show_shell(&ui);
+    }
+}
+
+/// Runs `job` on a thread of its own, for what may take long.
+fn aside<T: Send + 'static>(
+    job: impl FnOnce() -> T + Send + 'static,
+    then: impl FnOnce(&BlitzWindow, &mut State, T) + Send + 'static,
+) {
+    std::thread::spawn(move || {
+        let result = job();
+        on_ui(move |ui, state| then(ui, state, result));
+    });
+}
+
+pub(super) struct Tab {
+    pub id: u64,
+    pub path: Option<PathBuf>,
+    pub title: String,
+    pub missing: bool,
+    /// Of a tab in the background: its document if that has unsaved changes, else its text. The
+    /// active tab's document is the editor's.
+    parked: Option<Document>,
+    text: String,
+    saving: Option<Saving>,
+    save_again: bool,
+    autosave: slint::Timer,
+}
+
+/// A save on its way: what is written, and in the end where it went.
+struct Saving {
+    result: Arc<Mutex<Option<std::io::Result<PathBuf>>>>,
+    content: String,
+    state: u64,
+    path: PathBuf,
+}
+
+#[derive(Default)]
+struct Tree {
+    children: HashMap<PathBuf, Vec<FileEntry>>,
+    expanded: HashSet<PathBuf>,
+    selected: Option<(PathBuf, bool)>,
+    renaming: Option<PathBuf>,
+    /// The folder a new entry is being named in, and whether that is a folder.
+    new_entry: Option<(PathBuf, bool)>,
+    dragging: Option<(PathBuf, String, bool)>,
+    /// 1 before, 2 after, 3 inside.
+    over: Option<(PathBuf, i32)>,
+}
+
+enum Asking {
+    Close { tab: u64, missing: bool, queue: Vec<u64> },
+    Delete { path: PathBuf, dir: bool },
+}
+
+/// What the link dialog's answer is for.
+pub(super) enum LinkUse {
+    Insert,
+    Edit(BlockId, usize, usize),
+}
+
+struct Find {
+    open: bool,
+    query: String,
+    matches: Vec<(BlockId, usize, usize)>,
+    active: Option<usize>,
+}
+
+#[derive(Default)]
+struct SyncState {
+    running: bool,
+    /// Changes made here, and how many of them the last sync has seen.
+    local: u64,
+    synced: u64,
+    started: u64,
+    requested: bool,
+    pending: bool,
+}
+
+pub(super) struct Shell {
+    config: PathBuf,
+    data: PathBuf,
+    pub settings: Settings,
+    pub lang: Lang,
+    pub tabs: Vec<Tab>,
+    pub active: u64,
+    next_tab: u64,
+    renaming_tab: Option<u64>,
+    settings_open: bool,
+    pub settings_active: bool,
+    tree: Tree,
+    asking: Option<Asking>,
+    pub link: Option<LinkUse>,
+    find: Find,
+    sync: SyncState,
+    /// Notes with unsaved changes, which a sync must not replace.
+    unsaved: Arc<Mutex<HashSet<PathBuf>>>,
+    /// Everything that touches notes goes through one thread, in order.
+    jobs: mpsc::Sender<Job>,
+    toast: String,
+    toast_timer: slint::Timer,
+    pub zoom: i32,
+    derived: slint::Timer,
+    save_sync: slint::Timer,
+    sync_timer: slint::Timer,
+    scroll_timer: slint::Timer,
+    feedback: slint::Timer,
+    pub closing: bool,
+    /// What the window shows, so that only changes are set.
+    shown_tabs: Rc<VecModel<TabItem>>,
+    shown_rows: Rc<VecModel<TreeRow>>,
+    shown_outline: Rc<VecModel<OutlineItem>>,
+    shown: Option<(u64, bool, bool, bool, usize)>,
+    emoji_target: Option<PathBuf>,
+    emoji_images: HashMap<String, slint::Image>,
+}
+
+fn strip_md(name: &str) -> &str {
+    match name.get(name.len().wrapping_sub(3)..) {
+        Some(end) if end.eq_ignore_ascii_case(".md") => &name[..name.len() - 3],
+        _ => name,
+    }
+}
+
+fn with_md(name: &str) -> String {
+    if strip_md(name).len() < name.len() { name.into() } else { format!("{name}.md") }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+}
+
+fn text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+fn parent(path: &Path) -> PathBuf {
+    path.parent().unwrap_or(path).into()
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
+    norm(a) == norm(b)
+}
+
+/// `path` after `from` became `to`, if it is that or inside it.
+fn moved(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+    let rest = path.strip_prefix(from).ok()?;
+    Some(if rest.as_os_str().is_empty() { to.into() } else { to.join(rest) })
+}
+
+fn system_language() -> String {
+    let mut name = [0u16; 85];
+    let len = unsafe { windows::Win32::Globalization::GetUserDefaultLocaleName(&mut name) };
+    String::from_utf16_lossy(&name[..(len.max(1) - 1) as usize])
+}
+
+/// Turns the rows of `model` into `now`, leaving those that stay alone: a row that is built
+/// again loses the pointer and the text being entered in it.
+fn set<T: Clone + PartialEq + 'static>(model: &VecModel<T>, now: Vec<T>) {
+    let count = model.row_count().min(now.len());
+    for (i, row) in now.iter().take(count).enumerate() {
+        if model.row_data(i).as_ref() != Some(row) {
+            model.set_row_data(i, row.clone());
+        }
+    }
+    while model.row_count() > now.len() {
+        model.remove(model.row_count() - 1);
+    }
+    now.into_iter().skip(count).for_each(|row| model.push(row));
+}
+
+/// Where the settings, the history and the sync state are: beside the program, like the old
+/// one's, or in MDNOTE_DATA_DIR.
+pub(super) fn data_dir() -> std::io::Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("MDNOTE_DATA_DIR") {
+        std::fs::create_dir_all(&dir)?;
+        return Ok(dir.into());
+    }
+    Ok(parent(&std::env::current_exe()?))
+}
+
+fn sync_time(iso: &str, lang: Lang) -> Option<String> {
+    let time = chrono::DateTime::parse_from_rfc3339(iso).ok()?.with_timezone(&chrono::Local);
+    Some(time.format(lang.pick("%-m月%-d日 %H:%M", "%b %-d, %H:%M")).to_string())
+}
+
+impl Shell {
+    pub fn new(data: PathBuf) -> Self {
+        let (jobs, queue) = mpsc::channel::<Job>();
+        std::thread::spawn(move || queue.into_iter().for_each(|job| job()));
+        let config = data.join("config.ini");
+        let system = system_language();
+        let mut settings = config::get_settings(&config, Lang::resolve("system", &system)).unwrap_or_default();
+        // Everything that changes notes starts from the root, so this keeps to copies.
+        if !may_write(Path::new(&settings.root_dir)) {
+            settings.root_dir.clear();
+        }
+        Self {
+            lang: Lang::resolve(&settings.language, &system),
+            settings,
+            config,
+            data,
+            tabs: Vec::new(),
+            active: 0,
+            next_tab: 1,
+            renaming_tab: None,
+            settings_open: false,
+            settings_active: false,
+            tree: Tree::default(),
+            asking: None,
+            link: None,
+            find: Find { open: false, query: String::new(), matches: Vec::new(), active: None },
+            sync: SyncState::default(),
+            unsaved: Arc::default(),
+            jobs,
+            toast: String::new(),
+            toast_timer: slint::Timer::default(),
+            zoom: 100,
+            derived: slint::Timer::default(),
+            save_sync: slint::Timer::default(),
+            sync_timer: slint::Timer::default(),
+            scroll_timer: slint::Timer::default(),
+            feedback: slint::Timer::default(),
+            closing: false,
+            shown_tabs: Rc::default(),
+            shown_rows: Rc::default(),
+            shown_outline: Rc::default(),
+            shown: None,
+            emoji_target: None,
+            emoji_images: HashMap::new(),
+        }
+    }
+
+    /// The MDNote folder with the notes; `None` until one is chosen.
+    pub fn root(&self) -> Option<PathBuf> {
+        (!self.settings.root_dir.is_empty()).then(|| Path::new(&self.settings.root_dir).join("MDNote"))
+    }
+
+    pub fn images_dir(&self) -> Option<PathBuf> {
+        self.root().map(|root| root.join("Images"))
+    }
+
+    fn history(&self) -> History {
+        History { dir: self.data.join("history"), root: self.root().unwrap_or_default(), log: self.data.join("sync.log") }
+    }
+
+    pub fn tab(&self) -> Option<&Tab> {
+        self.tabs.iter().find(|t| t.id == self.active)
+    }
+
+    fn tab_mut(&mut self, id: u64) -> Option<&mut Tab> {
+        self.tabs.iter_mut().find(|t| t.id == id)
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.tab()?.path.as_deref()
+    }
+
+    pub fn say(&mut self, message: impl Into<String>) {
+        self.toast = message.into();
+        self.toast_timer.start(slint::TimerMode::SingleShot, Duration::from_secs(3), || {
+            with_app(|_, state| state.shell.toast.clear());
+        });
+    }
+
+    pub fn fail(&mut self, key: &str, error: impl std::fmt::Display) {
+        let message = format!("{}: {error}", self.lang.text(key));
+        self.say(message);
+    }
+
+    /// Where new entries go and dialogs open.
+    fn target_dir(&self) -> Option<PathBuf> {
+        match &self.tree.selected {
+            Some((path, true)) => Some(path.clone()),
+            Some((path, false)) => Some(parent(path)),
+            None => self.root(),
+        }
+    }
+
+    fn new_tab(&mut self, path: Option<PathBuf>, title: String, text: String) -> Tab {
+        self.next_tab += 1;
+        Tab {
+            id: self.next_tab,
+            path,
+            title,
+            missing: false,
+            parked: None,
+            text,
+            saving: None,
+            save_again: false,
+            autosave: slint::Timer::default(),
+        }
+    }
+
+    fn remember_tabs(&self) {
+        let paths = self.tabs.iter().filter_map(|t| t.path.as_deref()).map(text).collect();
+        let active = self.path().map(text).unwrap_or_default();
+        let config = self.config.clone();
+        let _ = self.jobs.send(Box::new(move || {
+            let _ = config::save_open_tabs(&config, paths, active);
+        }));
+    }
+
+    fn work<T: Send + 'static>(
+        &self,
+        job: impl FnOnce() -> T + Send + 'static,
+        then: impl FnOnce(&BlitzWindow, &mut State, T) + Send + 'static,
+    ) {
+        let _ = self.jobs.send(Box::new(move || {
+            let result = job();
+            on_ui(move |ui, state| then(ui, state, result));
+        }));
+    }
+
+    /// Reads a folder again.
+    fn list(&self, dir: PathBuf, quiet: bool) {
+        let Some(root) = self.root() else { return };
+        self.work(
+            {
+                let dir = dir.clone();
+                move || workspace::list_dir(&root, &dir)
+            },
+            move |_, state, result| {
+                let entries = result.unwrap_or_else(|error| {
+                    if !quiet {
+                        let key = if state.shell.root().as_deref() == Some(&*dir) { "toast.readRootFailed" } else { "tree.readDirFailed" };
+                        state.shell.fail(key, error);
+                    }
+                    Vec::new()
+                });
+                state.shell.tree.children.insert(dir, entries);
+            },
+        );
+    }
+
+    fn refresh_tree(&mut self) {
+        let Some(root) = self.root() else { return };
+        self.tree.expanded.retain(|dir| dir.is_dir());
+        self.tree.children.retain(|dir, _| *dir == root || self.tree.expanded.contains(dir));
+        self.list(root, false);
+        self.tree.expanded.iter().for_each(|dir| self.list(dir.clone(), true));
+    }
+
+    fn expand(&mut self, dir: &Path) {
+        if self.root().as_deref() != Some(dir) && self.tree.expanded.insert(dir.into()) {
+            self.list(dir.into(), false);
+        }
+    }
+
+    /// Selects an entry and opens the folders above it.
+    fn select(&mut self, path: PathBuf, dir: bool) {
+        if let Some(root) = self.root() {
+            let above: Vec<PathBuf> = path.ancestors().skip(1).take_while(|p| p.starts_with(&root) && *p != root).map(PathBuf::from).collect();
+            above.iter().rev().for_each(|dir| self.expand(dir));
+        }
+        self.tree.selected = Some((path, dir));
+    }
+
+    fn rows(&mut self) -> Vec<TreeRow> {
+        let Some(root) = self.root() else { return Vec::new() };
+        let mut out = Vec::new();
+        let used: HashSet<String> = self.tree.children.values().flatten().map(|e| e.emoji.clone()).filter(|e| !e.is_empty()).collect();
+        let missing: Vec<&str> = used.iter().filter(|e| !self.emoji_images.contains_key(*e)).map(String::as_str).collect();
+        let images = crate::blitz_view::emoji_images(&missing, EMOJI_SIZE);
+        self.emoji_images.extend(missing.iter().map(|e| e.to_string()).zip(images));
+        self.emoji_images.retain(|e, _| used.contains(e));
+        self.rows_in(&root, 1, &mut out);
+        out
+    }
+
+    fn rows_in(&mut self, dir: &Path, depth: i32, out: &mut Vec<TreeRow>) {
+        let hint = |name: &str, loading: bool| TreeRow {
+            name: name.into(),
+            depth,
+            is_loading: loading,
+            is_empty_hint: !loading,
+            ..TreeRow::default()
+        };
+        let root = depth == 1;
+        let Some(entries) = self.tree.children.get(dir).cloned() else {
+            out.push(hint(self.lang.text("sidebar.loading"), true));
+            return;
+        };
+        let naming = self.tree.new_entry.clone();
+        if let Some((_, folder)) = naming.as_ref().filter(|(parent, _)| parent == dir) {
+            out.push(TreeRow { depth, is_dir: *folder, is_new_entry: true, ..TreeRow::default() });
+        }
+        // An empty root has a longer hint of its own.
+        if entries.is_empty() && naming.is_none() && !root {
+            out.push(hint(self.lang.text("tree.emptyFolder"), false));
+        }
+        for entry in entries {
+            let expanded = entry.is_dir && self.tree.expanded.contains(&entry.path);
+            let name = if entry.is_dir { &entry.name } else { strip_md(&entry.name) };
+            let glyph = self.emoji_images.get(&entry.emoji).cloned();
+            out.push(TreeRow {
+                path: text(&entry.path).into(),
+                name: name.into(),
+                depth,
+                is_dir: entry.is_dir,
+                is_expanded: expanded,
+                is_selected: self.tree.selected.as_ref().is_some_and(|s| s.0 == entry.path),
+                is_renaming: self.tree.renaming.as_ref() == Some(&entry.path),
+                emoji: entry.emoji.as_str().into(),
+                has_emoji_image: glyph.is_some(),
+                emoji_image: glyph.unwrap_or_default(),
+                is_dragging: self.tree.dragging.as_ref().is_some_and(|d| d.0 == entry.path),
+                drop_position: self.tree.over.as_ref().filter(|o| o.0 == entry.path).map_or(0, |o| o.1),
+                ..TreeRow::default()
+            });
+            if expanded {
+                self.rows_in(&entry.path, depth + 1, out);
+            }
+        }
+    }
+
+
+    fn configured(&self) -> bool {
+        let s = &self.settings;
+        !s.sync_url.is_empty() && !s.sync_username.is_empty() && !s.sync_password.is_empty()
+    }
+}
+
+impl State {
+    fn dirty(&self, id: u64) -> bool {
+        if id == self.shell.active { self.document.dirty() } else { self.shell.tabs.iter().any(|t| t.id == id && t.parked.is_some()) }
+    }
+
+    /// Opens what the last session had open, then `initial`.
+    pub fn restore(&mut self, initial: Option<PathBuf>) {
+        let (paths, active) = (self.shell.settings.open_tab_paths.clone(), self.shell.settings.active_tab_path.clone());
+        for path in paths.iter().map(PathBuf::from).filter(|p| p.is_file()) {
+            self.open(&path, true, false, false);
+        }
+        match initial {
+            Some(path) => {
+                self.open(&path, false, false, true);
+            }
+            None => {
+                if let Some(id) = self.shell.tabs.iter().find(|t| t.path.as_deref() == Some(Path::new(&active))).map(|t| t.id) {
+                    self.activate(id);
+                }
+            }
+        }
+        if self.shell.tabs.is_empty() {
+            self.new_note();
+        }
+        self.shell.remember_tabs();
+        if let Some(path) = self.shell.path().map(parent) {
+            self.shell.select(path, true);
+        }
+        self.shell.refresh_tree();
+        self.plan_sync(true);
+    }
+
+    pub fn new_note(&mut self) {
+        let title = self.shell.lang.text("tabs.untitled").into();
+        let tab = self.shell.new_tab(None, title, String::new());
+        let id = tab.id;
+        self.shell.tabs.push(tab);
+        self.activate(id);
+        self.shell.settings_active = false;
+        self.shell.remember_tabs();
+    }
+
+    /// Whether the active tab is an untouched new one, which opening a note replaces.
+    fn pristine(&self) -> bool {
+        self.shell.tab().is_some_and(|t| t.path.is_none() && ["未命名.md", "Untitled.md"].contains(&t.title.as_str()))
+            && !self.document.dirty()
+    }
+
+    pub fn open(&mut self, path: &Path, quiet: bool, beside: bool, remember: bool) -> bool {
+        self.shell.settings_active = false;
+        if let Some(id) = self.shell.tabs.iter().find(|t| t.path.as_deref() == Some(path)).map(|t| t.id) {
+            self.activate(id);
+        } else {
+            let content = match notes::read(&self.shell.history(), path) {
+                Ok(content) => content,
+                Err(error) => {
+                    if !quiet {
+                        self.shell.fail("toast.openFailed", error);
+                    }
+                    return false;
+                }
+            };
+            let stale = self.pristine().then_some(self.shell.active);
+            let tab = self.shell.new_tab(Some(path.into()), file_name(path), content);
+            let id = tab.id;
+            let after = self.shell.tabs.iter().position(|t| t.id == self.shell.active).filter(|_| beside);
+            self.shell.tabs.insert(after.map_or(self.shell.tabs.len(), |i| i + 1), tab);
+            self.activate(id);
+            if let Some(stale) = stale {
+                self.shell.tabs.retain(|t| t.id != stale);
+            }
+        }
+        if remember {
+            self.shell.remember_tabs();
+        }
+        true
+    }
+
+    /// Shows a tab's note from the start.
+    pub fn activate(&mut self, id: u64) {
+        if id == self.shell.active {
+            return;
+        }
+        let Some(tab) = self.shell.tab_mut(id) else { return };
+        let next = tab.parked.take().unwrap_or_else(|| Document::parse(std::mem::take(&mut tab.text)));
+        let document = std::mem::replace(&mut self.document, next);
+        let left = std::mem::replace(&mut self.shell.active, id);
+        if let Some(tab) = self.shell.tab_mut(left) {
+            if document.dirty() {
+                tab.parked = Some(document);
+            } else {
+                tab.text = document.saved;
+            }
+        }
+        self.show_document();
+    }
+
+    /// The document was replaced as a whole.
+    fn show_document(&mut self) {
+        self.composition = None;
+        self.foreign = None;
+        self.stop_scrolling();
+        // A new page also lets go of the pictures of the last one.
+        self.new_view();
+        self.view.scroll_by(f32::MIN);
+        let first = blocks::visible(&self.document.blocks).first().map(|b| b.id);
+        if let Some(id) = first {
+            self.document.selection = Selection::caret(id, 0);
+        }
+        self.follow();
+        self.reveal = false;
+        self.derive();
+    }
+
+    pub fn stop_scrolling(&mut self) {
+        self.shell.scroll_timer.stop();
+    }
+
+    /// After every change of the active document.
+    pub fn changed(&mut self) {
+        let id = self.shell.active;
+        self.find_again();
+        self.shell.derived.start(slint::TimerMode::SingleShot, Duration::from_millis(200), || {
+            with_app(|_, state| state.derive());
+        });
+        let dirty = self.document.dirty();
+        if let Some(tab) = self.shell.tab_mut(id).filter(|t| dirty && t.path.is_some()) {
+            tab.autosave.start(slint::TimerMode::SingleShot, Duration::from_millis(1500), move || {
+                with_app(|_, state| {
+                    if state.shell.tabs.iter().any(|t| t.id == id && !t.missing) && state.dirty(id) {
+                        state.save(id);
+                    }
+                });
+            });
+        }
+    }
+
+    /// Outline and word count.
+    fn derive(&mut self) {
+        with_window(|ui| {
+            let leaves = leaves(&self.document.blocks);
+            let whole: Vec<String> = leaves.iter().map(|l| l.text.plain()).collect();
+            ui.set_word_count(wordcount::count_words(&whole.join("\n\n")) as i32);
+            let headings: Vec<(u8, &str, BlockId)> = leaves
+                .iter()
+                .zip(&whole)
+                .filter_map(|(l, text)| match l.kind {
+                    Kind::Heading(level) => Some((level, text.as_str(), l.id)),
+                    _ => None,
+                })
+                .collect();
+            let numbers = if self.shell.settings.outline_auto_number {
+                outline::number_outline(&headings.iter().map(|h| (h.0, h.1)).collect::<Vec<_>>())
+            } else {
+                Vec::new()
+            };
+            let empty = self.shell.lang.text("outline.emptyHeading");
+            let items = headings.iter().enumerate().map(|(i, (level, text, id))| OutlineItem {
+                level: *level as i32,
+                text: if text.is_empty() { empty.into() } else { (*text).into() },
+                pos: *id as i32,
+                number: numbers.get(i).map(SharedString::from).unwrap_or_default(),
+            });
+            set(&self.shell.shown_outline, items.collect());
+        });
+    }
+
+    /// The content of a tab as it would be saved, with the document's state then.
+    fn content(&self, id: u64) -> Result<(String, String, u64), String> {
+        if id != self.shell.active {
+            let tab = self.shell.tabs.iter().find(|t| t.id == id).ok_or("")?;
+            if tab.parked.is_none() {
+                return Ok((tab.text.clone(), tab.text.clone(), 0));
+            }
+        }
+        let parked = self.shell.tabs.iter().find(|t| t.id == id).and_then(|t| t.parked.as_ref());
+        let document = if id == self.shell.active { &self.document } else { parked.ok_or("")? };
+        if !document.dirty() {
+            return Ok((document.saved.clone(), document.saved.clone(), document.state()));
+        }
+        Ok((markdown_out::serialize(document)?, document.saved.clone(), document.state()))
+    }
+
+    /// Everything that is open, for finding out which pictures are still used.
+    fn contents(&self) -> Vec<String> {
+        self.shell
+            .tabs
+            .iter()
+            .flat_map(|t| match self.content(t.id) {
+                Ok((now, saved, _)) => vec![now, saved],
+                // Cannot be written, but its pictures are in the document.
+                Err(_) => {
+                    let document = if t.id == self.shell.active { Some(&self.document) } else { t.parked.as_ref() };
+                    document.into_iter().flat_map(|d| [d.saved.clone(), d.blocks.iter().map(|b| b.html().0).collect()]).collect()
+                }
+            })
+            .collect()
+    }
+
+    fn clean_images(&self) {
+        let (config, contents) = (self.shell.config.clone(), self.contents());
+        if let Some(root) = self.shell.root() {
+            let _ = self.shell.jobs.send(Box::new(move || {
+                let _ = images::cleanup_unused_images(&config, &root, &contents);
+            }));
+        }
+    }
+
+    /// `path` now holds `content`, which was the tab's when its document was in `state`.
+    fn saved(&mut self, id: u64, content: String, state: u64, path: PathBuf) {
+        let active = id == self.shell.active;
+        let Some(tab) = self.shell.tab_mut(id) else { return };
+        if tab.path.as_ref() != Some(&path) {
+            tab.title = file_name(&path);
+            tab.path = Some(path);
+        }
+        tab.missing = false;
+        if active {
+            self.document.mark_saved(content, state);
+        } else if let Some(document) = &mut tab.parked {
+            document.mark_saved(content, state);
+            if !document.dirty() {
+                tab.text = tab.parked.take().unwrap().saved;
+            }
+        } else {
+            tab.text = content;
+        }
+        self.local_change(true);
+        self.clean_images();
+    }
+
+    pub fn save(&mut self, id: u64) {
+        let Some(tab) = self.shell.tabs.iter().find(|t| t.id == id) else { return };
+        let Some(path) = tab.path.clone() else { return self.save_as(id, None) };
+        if tab.saving.is_some() {
+            if let Some(tab) = self.shell.tab_mut(id) {
+                tab.save_again = true;
+            }
+            return;
+        }
+        let (content, expected, state) = match self.content(id) {
+            Ok(content) => content,
+            Err(error) => return self.shell.fail("toast.saveFailed", error),
+        };
+        if !may_write(&path) {
+            return self.shell.fail("toast.saveFailed", READ_ONLY_COPY);
+        }
+        let history = self.shell.history();
+        let result = Arc::new(Mutex::new(None));
+        let Some(tab) = self.shell.tab_mut(id) else { return };
+        tab.saving = Some(Saving { result: result.clone(), content: content.clone(), state, path: path.clone() });
+        self.shell.work(
+            move || {
+                let written = notes::write_checked(&history, &path, &content, &expected);
+                *result.lock().unwrap_or_else(|e| e.into_inner()) = Some(written);
+            },
+            move |_, app, ()| app.settle(id),
+        );
+    }
+
+    /// Takes note of a save that has come to an end; without one, does nothing.
+    fn settle(&mut self, id: u64) {
+        let Some(tab) = self.shell.tab_mut(id) else { return };
+        let Some(result) = tab.saving.as_ref().and_then(|s| s.result.lock().ok()?.take()) else { return };
+        let Some(Saving { content, state, path, .. }) = tab.saving.take() else { return };
+        let again = std::mem::take(&mut tab.save_again);
+        match result {
+            Ok(to) => {
+                let conflict = to != path;
+                self.saved(id, content, state, to);
+                if conflict {
+                    self.tell_conflict();
+                }
+                if again && self.dirty(id) {
+                    self.save(id);
+                }
+            }
+            Err(error) => self.shell.fail("toast.saveFailed", error),
+        }
+    }
+
+    fn tell_conflict(&mut self) {
+        self.shell.remember_tabs();
+        self.shell.refresh_tree();
+        let message = self.shell.lang.pick(
+            "原文已更新；你的内容已保存为冲突副本，原文未被覆盖。",
+            "The original changed. Your content was saved as a conflict copy.",
+        );
+        self.shell.say(message);
+    }
+
+    /// Asks where to save a tab; afterwards the tabs in `then` are closed.
+    pub fn save_as(&mut self, id: u64, then: Option<Vec<u64>>) {
+        let Some(tab) = self.shell.tabs.iter().find(|t| t.id == id) else { return };
+        let name = strip_md(&tab.title).to_owned();
+        let (dir, lang) = (self.shell.target_dir(), self.shell.lang);
+        dialog(
+            move || workspace::file_dialog(workspace::Dialog::Save(&name), dir.as_deref(), lang),
+            move |_, app, picked| {
+                let path = match picked {
+                    Ok(Some(path)) => path,
+                    Ok(None) => return,
+                    Err(error) => return app.shell.fail("toast.saveAsFailed", error),
+                };
+                let written = app.content(id).and_then(|(content, _, state)| {
+                    if !may_write(&path) {
+                        return Err(READ_ONLY_COPY.into());
+                    }
+                    notes::write(&app.shell.history(), &path, &content).map_err(|e| e.to_string())?;
+                    Ok((content, state))
+                });
+                match written {
+                    Ok((content, state)) => {
+                        app.saved(id, content, state, path);
+                        app.shell.remember_tabs();
+                        app.shell.refresh_tree();
+                        if let Some(queue) = then {
+                            app.close_now(id);
+                            app.close(queue);
+                        }
+                    }
+                    Err(error) => app.shell.fail("toast.saveAsFailed", error),
+                }
+            },
+        );
+    }
+
+    /// Closes tabs, asking about each that has something to lose.
+    pub fn close(&mut self, mut ids: Vec<u64>) {
+        while !ids.is_empty() {
+            let id = ids.remove(0);
+            let Some(tab) = self.shell.tab_mut(id) else { continue };
+            tab.missing = tab.path.as_ref().is_some_and(|p| !p.is_file());
+            let missing = tab.missing;
+            if missing || self.dirty(id) {
+                self.shell.asking = Some(Asking::Close { tab: id, missing, queue: ids });
+                return;
+            }
+            self.close_now(id);
+        }
+    }
+
+    fn close_now(&mut self, id: u64) {
+        let Some(index) = self.shell.tabs.iter().position(|t| t.id == id) else { return };
+        if self.shell.tabs.len() == 1 {
+            self.new_note();
+        } else if id == self.shell.active {
+            let next = self.shell.tabs.get(index + 1).or(self.shell.tabs.get(index.wrapping_sub(1))).map(|t| t.id);
+            next.into_iter().for_each(|next| self.activate(next));
+        }
+        self.shell.tabs.retain(|t| t.id != id);
+        self.shell.remember_tabs();
+        self.clean_images();
+    }
+
+    fn answer(&mut self, choice: i32) {
+        match self.shell.asking.take() {
+            Some(Asking::Close { tab, missing, queue }) if choice == 1 => {
+                if missing || self.shell.tabs.iter().any(|t| t.id == tab && t.path.is_none()) {
+                    return self.save_as(tab, Some(queue));
+                }
+                if self.save_now(tab) {
+                    self.close_now(tab);
+                    self.close(queue);
+                }
+            }
+            Some(Asking::Close { tab, queue, .. }) if choice == 2 => {
+                self.close_now(tab);
+                self.close(queue);
+            }
+            Some(Asking::Delete { path, dir }) if choice == 3 => self.delete(&path, dir),
+            _ => {}
+        }
+    }
+
+    /// Saves before going on, once whatever is being saved already is.
+    fn save_now(&mut self, id: u64) -> bool {
+        self.wait();
+        let Some(path) = self.shell.tabs.iter().find(|t| t.id == id).and_then(|t| t.path.clone()) else { return false };
+        let result = self.content(id).and_then(|(content, expected, state)| {
+            if !may_write(&path) {
+                return Err(READ_ONLY_COPY.into());
+            }
+            let to = notes::write_checked(&self.shell.history(), &path, &content, &expected).map_err(|e| e.to_string())?;
+            Ok((to, content, state))
+        });
+        match result {
+            Ok((to, content, state)) => {
+                let conflict = to != path;
+                self.saved(id, content, state, to);
+                if conflict {
+                    self.tell_conflict();
+                }
+                true
+            }
+            Err(error) => {
+                self.shell.fail("toast.saveFailed", error);
+                false
+            }
+        }
+    }
+
+    /// Until all work with notes that was begun is done, saves included.
+    fn wait(&mut self) {
+        let (done, wait) = mpsc::channel();
+        let _ = self.shell.jobs.send(Box::new(move || {
+            let _ = done.send(());
+        }));
+        let _ = wait.recv_timeout(Duration::from_secs(20));
+        let ids: Vec<u64> = self.shell.tabs.iter().map(|t| t.id).collect();
+        ids.into_iter().for_each(|id| self.settle(id));
+    }
+
+    /// Saves everything that has a file; whether the window may close.
+    pub fn quit(&mut self) -> bool {
+        self.wait();
+        let dirty: Vec<u64> = self.shell.tabs.iter().filter(|t| t.path.is_some()).map(|t| t.id).filter(|id| self.dirty(*id)).collect();
+        let mut all = true;
+        for id in dirty {
+            let missing = self.shell.tabs.iter().any(|t| t.id == id && (t.missing || t.path.as_ref().is_some_and(|p| !p.is_file())));
+            if missing || !self.save_now(id) {
+                all = false;
+            }
+        }
+        if !all {
+            let message = self.shell.lang.pick("有内容未能保存，窗口没有关闭。", "Some changes could not be saved, so the window stayed open.");
+            self.shell.say(message);
+            return false;
+        }
+        self.wait();
+        true
+    }
+
+    pub fn before_exit(&self, maximized: bool) {
+        let _ = config::on_before_close(&self.shell.config, maximized, false);
+    }
+
+    // The tree.
+
+    fn create(&mut self, name: &str) {
+        let Some(((dir, folder), root)) = self.shell.tree.new_entry.take().zip(self.shell.root()) else { return };
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        let name = if folder { name.into() } else { with_md(name) };
+        match workspace::create_entry(&root, &dir, &name, folder) {
+            Ok(entry) => {
+                self.local_change(false);
+                self.shell.refresh_tree();
+                if !folder {
+                    self.open(&entry.path, false, false, true);
+                }
+            }
+            Err(error) => self.shell.fail("toast.createFailed", error),
+        }
+    }
+
+    /// A new page next to the current note, for a link to it.
+    pub fn create_page(&mut self) -> Option<blocks::Chip> {
+        let Some(root) = self.shell.root() else {
+            let message = self.shell.lang.text("toast.selectRootFirst");
+            self.shell.say(message);
+            return None;
+        };
+        let dir = self.shell.path().map(parent).or(self.shell.target_dir()).unwrap_or_else(|| root.clone());
+        let base = strip_md(self.shell.lang.text("tabs.untitled"));
+        let mut result = Err(std::io::Error::other(""));
+        for n in 1..=999 {
+            let name = if n == 1 { format!("{base}.md") } else { format!("{base} {n}.md") };
+            result = workspace::create_entry(&root, &dir, &name, false);
+            if result.is_ok() {
+                break;
+            }
+        }
+        match result {
+            Ok(entry) => {
+                self.local_change(false);
+                self.shell.refresh_tree();
+                let id = links::ensure_link_id(&root, &entry.path).ok();
+                Some(blocks::Chip { page: true, path: text(&entry.path), id })
+            }
+            Err(error) => {
+                self.shell.fail("toast.newPageFailed", error);
+                None
+            }
+        }
+    }
+
+    fn rename(&mut self, path: &Path, name: &str, folder: bool) {
+        let name = name.trim();
+        let Some(root) = self.shell.root().filter(|_| !name.is_empty()) else { return };
+        let name = if folder { name.into() } else { with_md(name) };
+        if name == file_name(path) {
+            return;
+        }
+        self.wait();
+        match workspace::rename_entry(&root, path, &name) {
+            Ok(to) => self.relocated(path, &to),
+            Err(error) => self.shell.fail("toast.renameFailed", error),
+        }
+    }
+
+    fn relocate(&mut self, path: &Path, dir: &Path) {
+        let Some(root) = self.shell.root() else { return };
+        self.wait();
+        match workspace::move_entry(&root, path, dir) {
+            Ok(to) => {
+                self.relocated(path, &to);
+                self.shell.expand(dir);
+            }
+            Err(error) if error.to_string().contains("already in target directory") => {}
+            Err(error) => self.shell.fail("toast.moveFailed", error),
+        }
+    }
+
+    /// Tabs, the selection and links follow a file or folder that got another path.
+    fn relocated(&mut self, from: &Path, to: &Path) {
+        self.local_change(false);
+        for tab in &mut self.shell.tabs {
+            if let Some(path) = tab.path.as_deref().and_then(|p| moved(p, from, to)) {
+                tab.title = file_name(&path);
+                tab.path = Some(path);
+            }
+        }
+        if let Some((path, _)) = &mut self.shell.tree.selected {
+            if let Some(new) = moved(path, from, to) {
+                *path = new;
+            }
+        }
+        let expanded = std::mem::take(&mut self.shell.tree.expanded);
+        self.shell.tree.expanded = expanded.into_iter().map(|p| moved(&p, from, to).unwrap_or(p)).collect();
+        let change = |chip: &blocks::Chip| {
+            let path = moved(Path::new(&chip.path), from, to)?;
+            Some(blocks::Chip { path: text(&path), ..chip.clone() })
+        };
+        if let Some(revision) = self.document.change_chips(change) {
+            self.edit(Ok(revision), false);
+        }
+        for i in 0..self.shell.tabs.len() {
+            let tab = &mut self.shell.tabs[i];
+            if tab.id == self.shell.active {
+                continue;
+            }
+            if tab.parked.is_none() && !tab.text.contains(&*from.to_string_lossy()) {
+                continue;
+            }
+            let mut document = tab.parked.take().unwrap_or_else(|| Document::parse(std::mem::take(&mut tab.text)));
+            let revision = document.change_chips(change);
+            let id = tab.id;
+            let changed = revision.is_some();
+            revision.into_iter().for_each(|r| document.commit(r, false));
+            if document.dirty() {
+                tab.parked = Some(document);
+            } else {
+                tab.text = document.saved;
+            }
+            if changed && tab.path.is_some() {
+                self.save(id);
+            }
+        }
+        self.shell.refresh_tree();
+        self.shell.remember_tabs();
+    }
+
+    fn delete(&mut self, path: &Path, folder: bool) {
+        let Some(root) = self.shell.root() else { return };
+        self.wait();
+        if let Err(error) = workspace::delete_entry(&root, path) {
+            return self.shell.fail("toast.deleteFailed", error);
+        }
+        self.local_change(false);
+        let gone = |p: &Path| p == path || (folder && p.starts_with(path));
+        let ids: Vec<u64> = self.shell.tabs.iter().filter(|t| t.path.as_deref().is_some_and(gone)).map(|t| t.id).collect();
+        ids.into_iter().for_each(|id| self.close_now(id));
+        self.shell.tree.selected.take_if(|s| gone(&s.0));
+        self.shell.refresh_tree();
+    }
+
+    pub fn tree_clicked(&mut self, path: &str, folder: bool) {
+        let path = PathBuf::from(path);
+        self.shell.select(path.clone(), folder);
+        if folder {
+            self.toggle_folder(&path);
+        } else {
+            self.open(&path, false, false, true);
+        }
+    }
+
+    fn toggle_folder(&mut self, path: &Path) {
+        if !self.shell.tree.expanded.remove(path) {
+            self.shell.expand(path);
+        }
+    }
+
+    fn name_entry(&mut self, target: &str, folder: bool) {
+        let dir = if target.is_empty() { self.shell.target_dir() } else { Some(target.into()) };
+        if let Some(dir) = dir {
+            self.shell.expand(&dir);
+            self.shell.tree.new_entry = Some((dir, folder));
+        }
+    }
+
+    pub fn tree_command(&mut self, ui: &BlitzWindow, command: &str, target: &str) {
+        let path = PathBuf::from(target);
+        match command {
+            "select-root" => {
+                if let Some(root) = self.shell.root() {
+                    self.shell.select(root, true);
+                }
+            }
+            "choose-root" | "migrate" => self.choose_root(command == "migrate"),
+            "new-file" | "new-folder" => {
+                ui.set_new_entry_text("".into());
+                self.name_entry(target, command == "new-folder");
+            }
+            "cancel-new" => self.shell.tree.new_entry = None,
+            "refresh" => self.shell.refresh_tree(),
+            "toggle" => {
+                self.shell.select(path.clone(), true);
+                self.toggle_folder(&path);
+            }
+            "rename" => {
+                let name = file_name(&path);
+                ui.set_tree_rename_text(if path.is_dir() { name.as_str() } else { strip_md(&name) }.into());
+                self.shell.tree.renaming = Some(path);
+            }
+            "cancel-rename" => self.shell.tree.renaming = None,
+            "reveal" => {
+                if let Err(error) = workspace::reveal_in_explorer(&path) {
+                    self.shell.fail("toast.openFailed", error);
+                }
+            }
+            "delete" => self.shell.asking = Some(Asking::Delete { dir: path.is_dir(), path }),
+            _ => {}
+        }
+    }
+
+    pub fn tree_renamed(&mut self, target: &str, name: &str) {
+        // Leaving the field reports a second time.
+        if let Some(path) = self.shell.tree.renaming.take_if(|p| *p == Path::new(target)) {
+            let folder = path.is_dir();
+            self.rename(&path, name, folder);
+        }
+    }
+
+    pub fn tree_new_entry(&mut self, name: &str) {
+        self.create(name);
+    }
+
+    /// Steps: 0 start, 1 move, 2 drop, 3 cancel. `over` is the row under the pointer.
+    pub fn tree_drag(&mut self, over: Option<(String, bool, bool)>, start: Option<(String, String, bool)>, step: i32) {
+        if let Some((path, label, folder)) = start {
+            self.shell.tree.dragging = Some((path.into(), label, folder));
+        }
+        let Some((dragged, ..)) = self.shell.tree.dragging.clone() else { return };
+        self.shell.tree.over = over.map(|(path, folder, lower)| {
+            let path = if path.is_empty() { self.shell.root().unwrap_or_default() } else { path.into() };
+            (path, if folder { 3 } else { 1 + i32::from(lower) })
+        });
+        self.shell.tree.over.take_if(|o| o.0 == dragged);
+        if step < 2 {
+            return;
+        }
+        self.shell.tree.dragging = None;
+        let Some((path, position)) = self.shell.tree.over.take().filter(|_| step == 2) else { return };
+        let dir = if position == 3 { path } else { parent(&path) };
+        if !same_path(&dir, &parent(&dragged)) {
+            self.relocate(&dragged, &dir);
+        }
+    }
+
+    fn choose_root(&mut self, migrate: bool) {
+        let (config, lang) = (self.shell.config.clone(), self.shell.lang);
+        let old = self.shell.root();
+        self.wait();
+        dialog(
+            move || {
+                let kind = if migrate { workspace::Dialog::Migration } else { workspace::Dialog::Root };
+                let Some(dir) = workspace::file_dialog(kind, None, lang)? else { return Ok(None) };
+                if !may_write(&dir) {
+                    return Err(std::io::Error::other(READ_ONLY_COPY));
+                }
+                let settings = if migrate {
+                    workspace::migrate_root_dir(&config, &dir, lang)
+                } else {
+                    workspace::select_root_dir(&config, &dir, lang)
+                };
+                settings.map(Some)
+            },
+            move |_, app, result: std::io::Result<Option<Settings>>| match result {
+                Ok(Some(settings)) => {
+                    app.shell.settings = settings;
+                    if let Some((old, new)) = old.zip(app.shell.root()).filter(|(old, new)| migrate && old != new) {
+                        for tab in &mut app.shell.tabs {
+                            if let Some(path) = tab.path.as_deref().and_then(|p| moved(p, &old, &new)) {
+                                tab.path = Some(path);
+                            }
+                        }
+                    }
+                    app.shell.tree = Tree::default();
+                    app.new_view();
+                    app.shell.refresh_tree();
+                    app.shell.remember_tabs();
+                }
+                Ok(None) => {}
+                Err(error) => app.shell.fail("toast.migrateFailed", error),
+            },
+        );
+    }
+
+    /// Pictures are looked up in another folder from now on.
+    fn new_view(&mut self) {
+        let mut view = BlitzView::new(&self.document.blocks, self.shell.images_dir());
+        view.replaces(&self.view);
+        self.view = view;
+        self.follow();
+    }
+
+    pub fn open_dialog(&mut self) {
+        let (dir, lang) = (self.shell.target_dir(), self.shell.lang);
+        dialog(
+            move || workspace::file_dialog(workspace::Dialog::Open, dir.as_deref(), lang),
+            |_, app, picked| match picked {
+                Ok(Some(path)) => {
+                    app.open(&path, false, false, true);
+                }
+                Ok(None) => {}
+                Err(error) => app.shell.fail("toast.openFailed", error),
+            },
+        );
+    }
+
+    /// Asks for a file to link to.
+    pub fn pick_file(&mut self, then: impl FnOnce(&mut State, blocks::Chip) + Send + 'static) {
+        let (lang, root) = (self.shell.lang, self.shell.root());
+        dialog(
+            move || {
+                let path = workspace::file_dialog(workspace::Dialog::Any, None, lang)?;
+                Ok(path.map(|path| {
+                    let id = root.and_then(|root| links::ensure_link_id(&root, &path).ok());
+                    blocks::Chip { page: false, path: text(&path), id }
+                }))
+            },
+            |_, app, picked: std::io::Result<Option<blocks::Chip>>| match picked {
+                Ok(Some(chip)) => then(app, chip),
+                Ok(None) => {}
+                Err(error) => app.shell.fail("toast.pickFailed", error),
+            },
+        );
+    }
+
+    // Tabs.
+
+    pub fn tab_command(&mut self, ui: &BlitzWindow, command: &str, id: &str) {
+        let id: u64 = id.parse().unwrap_or(0);
+        let index = self.shell.tabs.iter().position(|t| t.id == id);
+        let ids = |range: &[Tab]| range.iter().map(|t| t.id).collect::<Vec<_>>();
+        match (command, index) {
+            ("select", Some(i)) => {
+                self.activate(id);
+                self.shell.settings_active = false;
+                let tab = &mut self.shell.tabs[i];
+                tab.missing = tab.path.as_ref().is_some_and(|p| !p.is_file());
+                self.shell.remember_tabs();
+            }
+            ("close", Some(_)) => self.close(vec![id]),
+            ("close-others", Some(_)) => {
+                let others = self.shell.tabs.iter().map(|t| t.id).filter(|t| *t != id).collect();
+                self.close(others);
+            }
+            ("close-left", Some(i)) => self.close(ids(&self.shell.tabs[..i])),
+            ("close-right", Some(i)) => self.close(ids(&self.shell.tabs[i + 1..])),
+            ("reveal", Some(i)) => {
+                let shown = self.shell.tabs[i].path.as_deref().map(workspace::reveal_in_explorer);
+                if let Some(Err(error)) = shown {
+                    self.shell.fail("toast.openFailed", error);
+                }
+            }
+            ("rename", Some(i)) => {
+                let tab = &self.shell.tabs[i];
+                let unnamed = tab.path.is_none() && ["未命名.md", "Untitled.md"].contains(&tab.title.as_str());
+                ui.set_tab_rename_text(if unnamed { "" } else { strip_md(&tab.title) }.into());
+                self.shell.renaming_tab = Some(id);
+            }
+            ("cancel-rename", _) => self.shell.renaming_tab = None,
+            _ => {}
+        }
+    }
+
+    pub fn tab_renamed(&mut self, id: &str, name: &str) {
+        let Some(id) = self.shell.renaming_tab.take_if(|t| Some(*t) == id.parse().ok()) else { return };
+        let name = name.trim();
+        let Some(tab) = self.shell.tab_mut(id).filter(|_| !name.is_empty()) else { return };
+        match tab.path.clone() {
+            Some(path) => self.rename(&path, name, false),
+            None => tab.title = with_md(name),
+        }
+    }
+
+    pub fn tab_moved(&mut self, from: &str, to: &str) {
+        let find = |id: &str| self.shell.tabs.iter().position(|t| Some(t.id) == id.parse().ok());
+        let (Some(from), to) = (find(from), find(to)) else { return };
+        let to = to.unwrap_or(self.shell.tabs.len());
+        let tab = self.shell.tabs.remove(from);
+        self.shell.tabs.insert(if from < to { to - 1 } else { to }, tab);
+        self.shell.remember_tabs();
+    }
+
+    // Find and replace.
+
+    pub fn find_open(&mut self, ui: &BlitzWindow, replacement: bool) {
+        self.shell.settings_active = false;
+        self.shell.find.open = true;
+        ui.set_find_open(true);
+        ui.invoke_focus_find(replacement);
+        self.find_for(&ui.get_find_query(), Some(0));
+    }
+
+    pub fn find_for(&mut self, query: &str, active: Option<usize>) {
+        self.shell.find.query = query.into();
+        self.shell.find.active = active;
+        self.find_again();
+        self.show_notes();
+        self.reveal = false;
+        self.find_reveal();
+    }
+
+    /// Finds the matches in what the document holds now.
+    pub fn find_again(&mut self) {
+        let find = &mut self.shell.find;
+        find.matches.clear();
+        if !find.query.is_empty() {
+            for leaf in leaves(&self.document.blocks).into_iter().filter(|l| l.kind.is_text()) {
+                // Like the old editor, not across changes of formatting.
+                let mut at = 0;
+                for (text, _) in &leaf.text.mentions().0 {
+                    let found = mdnote_core::search::find_matches(&[text], &find.query, Default::default());
+                    find.matches.extend(found.iter().map(|m| (leaf.id, at + m.start, at + m.end)));
+                    at += text.len();
+                }
+            }
+        }
+        find.active = find.active.map(|i| i.min(find.matches.len().saturating_sub(1))).filter(|_| !find.matches.is_empty());
+        if find.active.is_none() && !find.matches.is_empty() {
+            find.active = Some(0);
+        }
+    }
+
+    fn find_reveal(&mut self) {
+        if let Some((block, from, _)) = self.shell.find.active.and_then(|i| self.shell.find.matches.get(i)).copied() {
+            self.slide_to(Place { block, offset: from, upstream: false });
+        }
+    }
+
+    pub fn find_step(&mut self, by: isize) {
+        let count = self.shell.find.matches.len() as isize;
+        if count > 0 {
+            let at = self.shell.find.active.unwrap_or(0) as isize;
+            self.shell.find.active = Some((at + by).rem_euclid(count) as usize);
+            self.show_notes();
+            self.find_reveal();
+        }
+    }
+
+    pub fn replace_found(&mut self, with: &str, all: bool) {
+        let find = &self.shell.find;
+        let ranges = if all {
+            find.matches.clone()
+        } else {
+            find.active.and_then(|i| find.matches.get(i)).copied().into_iter().collect()
+        };
+        if !ranges.is_empty() {
+            if all {
+                self.shell.find.active = Some(0);
+            }
+            let revision = self.document.replace_ranges(&ranges, with);
+            self.edit(revision, false);
+            self.find_reveal();
+        }
+    }
+
+    pub fn find_close(&mut self, ui: &BlitzWindow) {
+        self.shell.find.open = false;
+        ui.set_find_open(false);
+        ui.set_find_query("".into());
+        ui.set_find_replacement("".into());
+        self.find_for("", None);
+        ui.invoke_focus_editor();
+    }
+
+    /// What is marked in the text, apart from what is being composed.
+    pub fn notes(&self) -> crate::blitz_view::Notes {
+        let mut notes = crate::blitz_view::Notes::new();
+        for (i, (block, from, to)) in self.shell.find.matches.iter().enumerate() {
+            let active = self.shell.find.active == Some(i);
+            let class = if active { "search-match search-match-active" } else { "search-match" };
+            notes.entry(*block).or_default().push(blocks::Note { from: *from, to: *to, class });
+        }
+        notes
+    }
+
+    pub fn show_notes(&mut self) {
+        let notes = self.notes();
+        self.view.show_notes(notes);
+        self.show_selection();
+        self.repaint = true;
+    }
+
+    /// Slides a place to just below the top edge; from far away, only the last half screen.
+    pub fn slide_to(&mut self, place: Place) {
+        let Some(caret) = self.view.caret(place) else { return };
+        let limit = (self.view.content_height() - self.view.height()).max(0.);
+        let start = self.view.scroll_y();
+        let target = (caret.y + start - 48.).clamp(0., limit);
+        let half = self.view.height() / 2.;
+        let distance = target - start;
+        let start = if distance.abs() > half { (target - distance.signum() * half).clamp(0., limit) } else { start };
+        self.view.scroll_by(start - self.view.scroll_y());
+        self.repaint = true;
+        let began = Instant::now();
+        self.shell.scroll_timer.start(slint::TimerMode::Repeated, Duration::from_millis(16), move || {
+            with_app(|_, state| {
+                let t = (began.elapsed().as_secs_f32() / 0.32).min(1.);
+                let y = start + (target - start) * (1. - (1. - t).powi(3));
+                state.view.scroll_by(y - state.view.scroll_y());
+                state.repaint = true;
+                if t >= 1. {
+                    state.shell.scroll_timer.stop();
+                }
+            });
+        });
+    }
+
+    pub fn outline_jump(&mut self, id: i32) {
+        let place = Place { block: id as BlockId, offset: 0, upstream: false };
+        if self.document.find(place.block).is_some() {
+            self.go(place, false);
+            self.reveal = false;
+            self.slide_to(place);
+        }
+    }
+
+    // Settings and sync.
+
+    pub fn command(&mut self, ui: &BlitzWindow, command: &str) {
+        match command {
+            "open" => self.open_dialog(),
+            "new" => self.new_note(),
+            "save" => self.save(self.shell.active),
+            "save-as" => self.save_as(self.shell.active, None),
+            "find" => self.find_open(ui, false),
+            "replace" => self.find_open(ui, true),
+            "find-next" => self.find_step(1),
+            "find-prev" => self.find_step(-1),
+            "replace-one" | "replace-all" => self.replace_found(&ui.get_find_replacement(), command == "replace-all"),
+            "close-find" => self.find_close(ui),
+            "undo" | "redo" => {
+                self.undo(command == "redo");
+                ui.invoke_focus_editor();
+            }
+            "reset-zoom" => self.set_zoom(ui, 100),
+            "settings" => {
+                self.show_settings(ui);
+                self.shell.settings_open = true;
+                self.shell.settings_active = true;
+            }
+            "close-settings" => {
+                self.shell.settings_open = false;
+                self.shell.settings_active = false;
+            }
+            "save-settings" => self.save_settings(ui),
+            "test-sync" => self.test_sync(ui),
+            "save-sync" => {
+                let s = &self.shell.settings;
+                let url = ui.get_set_url();
+                let same = url.trim().trim_end_matches('/') == s.sync_url
+                    && ui.get_set_user() == s.sync_username.as_str()
+                    && ui.get_set_password() == s.sync_password.as_str();
+                let verified = ui.get_test_state() == 2 || (same && s.sync_verified);
+                self.save_sync(ui, verified, true);
+            }
+            "toggle-sync" => self.command(ui, "save-sync"),
+            "sync" => self.sync_now(true),
+            _ => {}
+        }
+    }
+
+    pub fn set_zoom(&mut self, ui: &BlitzWindow, zoom: i32) {
+        self.shell.zoom = zoom.clamp(50, 150);
+        ui.set_zoom(self.shell.zoom);
+        resize(ui, self);
+        self.moved = true;
+    }
+
+    /// Keys that work wherever the focus is; returns whether this was one.
+    pub fn shortcut(&mut self, ui: &BlitzWindow, logical: &Key, physical: winit::keyboard::PhysicalKey) -> bool {
+        use winit::keyboard::{KeyCode::*, PhysicalKey::Code};
+        if !self.modifiers.control_key() || self.modifiers.alt_key() || self.modifiers.super_key() {
+            return false;
+        }
+        let zoom = match physical {
+            Code(Equal | NumpadAdd) => Some(self.shell.zoom + 10),
+            Code(Minus | NumpadSubtract) => Some(self.shell.zoom - 10),
+            Code(Digit0 | Numpad0) => Some(100),
+            _ => None,
+        };
+        if let Some(zoom) = zoom.filter(|_| !self.shell.settings_active) {
+            self.set_zoom(ui, zoom);
+            return true;
+        }
+        let Key::Character(letter) = logical else { return false };
+        let command = match letter.to_lowercase().as_str() {
+            "s" if self.modifiers.shift_key() => "save-as",
+            "s" => "save",
+            "o" => "open",
+            "n" => "new",
+            "f" => "find",
+            "h" => "replace",
+            "w" => {
+                self.close(vec![self.shell.active]);
+                return true;
+            }
+            _ => return false,
+        };
+        self.cancel_composition();
+        self.command(ui, command);
+        true
+    }
+
+    fn show_settings(&mut self, ui: &BlitzWindow) {
+        let s = &self.shell.settings;
+        ui.set_set_language(match s.language.as_str() {
+            "zh" => 0,
+            "en" => 1,
+            _ => 2,
+        });
+        ui.set_set_numbering(s.outline_auto_number);
+        ui.set_set_grammar(s.grammar_check_enabled);
+        ui.set_set_sync(s.sync_enabled);
+        ui.set_set_url(s.sync_url.as_str().into());
+        ui.set_set_user(s.sync_username.as_str().into());
+        ui.set_set_password(s.sync_password.as_str().into());
+        ui.set_set_interval(slint::format!("{}", s.sync_interval_minutes.max(1)));
+        ui.set_test_state(0);
+        ui.set_settings_saved(false);
+    }
+
+    fn save_settings(&mut self, ui: &BlitzWindow) {
+        let language = ["zh", "en", "system"][ui.get_set_language().clamp(0, 2) as usize];
+        match config::save_app_settings(&self.shell.config, language.into(), ui.get_set_numbering(), ui.get_set_grammar()) {
+            Ok(settings) => {
+                self.shell.lang = Lang::resolve(&settings.language, &system_language());
+                self.shell.settings = settings;
+                self.derive();
+            }
+            Err(error) => self.shell.fail("toast.saveSettingsFailed", error),
+        }
+    }
+
+    fn save_sync(&mut self, ui: &BlitzWindow, verified: bool, tell: bool) {
+        let interval = ui.get_set_interval().trim().parse::<i64>().ok().filter(|n| *n >= 1).unwrap_or(5);
+        let result = config::update_settings(&self.shell.config, |s| {
+            s.sync_enabled = ui.get_set_sync();
+            s.sync_url = ui.get_set_url().trim().trim_end_matches('/').into();
+            s.sync_username = ui.get_set_user().into();
+            s.sync_password = ui.get_set_password().into();
+            s.sync_interval_minutes = interval;
+            s.sync_verified = verified && !s.sync_url.is_empty() && !s.sync_username.is_empty() && !s.sync_password.is_empty();
+        });
+        match result {
+            Ok(settings) => {
+                self.shell.settings = settings;
+                self.plan_sync(false);
+                if tell {
+                    ui.set_settings_saved(true);
+                    self.shell.feedback.start(slint::TimerMode::SingleShot, Duration::from_secs(2), || {
+                        with_app(|ui, _| ui.set_settings_saved(false));
+                    });
+                }
+            }
+            Err(error) => self.shell.fail("toast.saveSettingsFailed", error),
+        }
+    }
+
+    fn remote(&self, url: &str, username: &str, password: &str) -> sync::Remote {
+        sync::Remote {
+            url: url.trim().trim_end_matches('/').into(),
+            username: username.into(),
+            password: password.into(),
+            lang: self.shell.lang,
+            timeout: None,
+        }
+    }
+
+    fn test_sync(&mut self, ui: &BlitzWindow) {
+        ui.set_test_state(1);
+        let remote = self.remote(&ui.get_set_url(), &ui.get_set_user(), &ui.get_set_password());
+        aside(
+            move || sync::test_connection(&remote),
+            |ui, app, result| match result {
+                Ok(()) => {
+                    ui.set_test_state(2);
+                    app.save_sync(ui, true, false);
+                }
+                Err(message) => {
+                    ui.set_test_state(3);
+                    ui.set_test_message(message.into());
+                }
+            },
+        );
+    }
+
+    /// Something was changed here that the cloud does not have; a save is synced after 10 s.
+    fn local_change(&mut self, saved: bool) {
+        self.shell.sync.local += 1;
+        if saved {
+            self.shell.sync.pending = false;
+            self.shell.save_sync.start(slint::TimerMode::SingleShot, Duration::from_secs(10), || {
+                with_app(|_, app| {
+                    app.shell.sync.pending = true;
+                    app.pending_sync();
+                });
+            });
+        }
+    }
+
+    fn pending_sync(&mut self) {
+        if self.shell.sync.pending && !self.shell.sync.running {
+            self.shell.sync.pending = false;
+            if self.shell.settings.sync_enabled && self.shell.configured() {
+                self.sync_now(false);
+            }
+        }
+    }
+
+    /// Wakes up when the next sync is due, not before.
+    fn plan_sync(&mut self, start: bool) {
+        let s = &self.shell.settings;
+        if !s.sync_enabled || !self.shell.configured() {
+            return self.shell.sync_timer.stop();
+        }
+        let interval = s.sync_interval_minutes.max(1) * 60;
+        let since = chrono::DateTime::parse_from_rfc3339(&s.last_sync_time)
+            .map_or(interval, |t| (chrono::Utc::now() - t.to_utc()).num_seconds());
+        let wait = (interval - since).clamp(if start { 10 } else { 1 }, interval) as u64;
+        self.shell.sync_timer.start(slint::TimerMode::SingleShot, Duration::from_secs(wait), || {
+            with_app(|_, app| app.sync_now(false));
+        });
+    }
+
+    pub fn sync_now(&mut self, asked: bool) {
+        let shell = &mut self.shell;
+        if shell.sync.running || !shell.configured() || shell.root().is_none() {
+            return;
+        }
+        shell.sync.running = true;
+        shell.sync.requested = asked;
+        shell.sync.started = shell.sync.local;
+        let (config, manifest) = (shell.config.clone(), shell.data.join("syncstate.json"));
+        let (history, unsaved) = (shell.history(), shell.unsaved.clone());
+        let s = &self.shell.settings;
+        let remote = self.remote(&s.sync_url, &s.sync_username, &s.sync_password);
+        aside(
+            move || {
+                let protected = |path: &Path| unsaved.lock().is_ok_and(|set| set.iter().any(|p| same_path(p, path)));
+                let result = sync::perform(&remote, &history, &manifest, &protected, &AtomicBool::new(false));
+                let settings = config::update_settings(&config, |s| {
+                    s.last_sync_time = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                    s.last_sync_error = if result.success { String::new() } else { result.message.clone() };
+                });
+                (result, settings)
+            },
+            |_, app, (result, settings)| {
+                app.shell.sync.running = false;
+                if let Ok(settings) = settings {
+                    app.shell.settings.last_sync_time = settings.last_sync_time;
+                    app.shell.settings.last_sync_error = settings.last_sync_error;
+                }
+                if result.success {
+                    app.shell.sync.synced = app.shell.sync.started;
+                } else {
+                    app.shell.fail("settings.sync.syncFailed", result.message);
+                }
+                // Pictures may have arrived.
+                if app.view.misses_images() {
+                    app.new_view();
+                    app.reveal = false;
+                }
+                app.reload_tabs();
+                app.plan_sync(false);
+                app.pending_sync();
+            },
+        );
+    }
+
+    /// Takes over what a sync changed on disk.
+    fn reload_tabs(&mut self) {
+        self.shell.refresh_tree();
+        let open: Vec<(u64, PathBuf)> = self.shell.tabs.iter().filter_map(|t| Some((t.id, t.path.clone()?))).collect();
+        let history = self.shell.history();
+        self.shell.work(
+            move || open.into_iter().map(|(id, path)| (id, notes::read(&history, &path).map_err(|_| path.is_file()), path)).collect::<Vec<_>>(),
+            |_, app, files| {
+                for (id, content, path) in files {
+                    let active = id == app.shell.active;
+                    let dirty = app.dirty(id);
+                    let saved = app.document.saved.clone();
+                    let Some(tab) = app.shell.tab_mut(id).filter(|t| t.path.as_ref() == Some(&path) && t.saving.is_none()) else { continue };
+                    let content = match content {
+                        Ok(content) => content,
+                        Err(exists) => {
+                            tab.missing = !exists;
+                            continue;
+                        }
+                    };
+                    tab.missing = false;
+                    let baseline = if active { &saved } else { tab.parked.as_ref().map_or(&tab.text, |d| &d.saved) };
+                    if content == *baseline {
+                        continue;
+                    }
+                    if dirty {
+                        let message = app.shell.lang.pick(
+                            "云端文档已更新；你的未保存修改已保留，保存时将另存冲突副本。",
+                            "Cloud document changed. Your edits are kept and will save as a conflict copy.",
+                        );
+                        app.shell.say(message);
+                    } else if active {
+                        app.document = Document::parse(content);
+                        app.show_document();
+                    } else {
+                        tab.text = content;
+                    }
+                }
+            },
+        );
+    }
+
+    // The icon picker.
+
+    pub fn menu_opened(&mut self, ui: &BlitzWindow, name: &str, target: &str) {
+        match name {
+            // Closed: the pictures of the icon picker are not needed any more.
+            "" => {
+                ui.set_emoji_entries(ModelRc::default());
+                ui.set_emoji_recent(ModelRc::default());
+            }
+            "tab" => {
+                let index = self.shell.tabs.iter().position(|t| Some(t.id) == target.parse().ok());
+                let Some(index) = index else { return };
+                ui.set_tab_has_others(self.shell.tabs.len() > 1);
+                ui.set_tab_has_left(index > 0);
+                ui.set_tab_has_right(index + 1 < self.shell.tabs.len());
+                ui.set_tab_has_path(self.shell.tabs[index].path.is_some());
+            }
+            "emoji" => {
+                let path = PathBuf::from(target);
+                let entry = self.shell.tree.children.get(&parent(&path)).and_then(|e| e.iter().find(|e| e.path == path));
+                let current = entry.map(|e| e.emoji.clone()).unwrap_or_default();
+                let recent = self.shell.root().and_then(|root| icons::get_recent_file_emojis(&root).ok()).unwrap_or_default();
+                let recent = supported_recent_emojis(&recent, EMOJI_CATALOGUE).into_iter().map(|e| (e, ""));
+                ui.set_emoji_recent(emoji_items(recent.collect()));
+                let icons = ["☺", "☝", "❀", "☕", "✈", "⚽", "⌨", "♯", "⚑"];
+                let categories = EMOJI_CATALOGUE.iter().zip(icons).map(|(c, icon)| EmojiCategory {
+                    id: c.id.into(),
+                    label_key: c.label_key.into(),
+                    icon: icon.into(),
+                });
+                ui.set_emoji_categories(ModelRc::new(VecModel::from(categories.collect::<Vec<_>>())));
+                let category = EMOJI_CATALOGUE.iter().find(|c| c.entries.iter().any(|e| e.emoji == current)).unwrap_or(&EMOJI_CATALOGUE[0]);
+                ui.set_emoji_current(current.into());
+                self.shell.emoji_target = Some(path);
+                self.emoji_category(ui, category.id);
+            }
+            _ => {}
+        }
+    }
+
+
+    pub fn emoji_category(&mut self, ui: &BlitzWindow, id: &str) {
+        let Some(category) = EMOJI_CATALOGUE.iter().find(|c| c.id == id) else { return };
+        ui.set_emoji_category(id.into());
+        ui.set_emoji_category_label(self.shell.lang.text(category.label_key).into());
+        ui.set_emoji_entries(emoji_items(category.entries.iter().map(|e| (e.emoji, e.name)).collect()));
+    }
+
+    pub fn emoji_picked(&mut self, emoji: &str) {
+        let Some((path, root)) = self.shell.emoji_target.take().zip(self.shell.root()) else { return };
+        match icons::set_file_emoji(&root, &path, emoji) {
+            Ok(()) => {
+                self.local_change(false);
+                self.shell.refresh_tree();
+            }
+            Err(error) => self.shell.fail("emoji.saveFailed", error),
+        }
+    }
+
+    /// Brings the window in line with the state; cheap when nothing changed.
+    pub fn show_shell(&mut self, ui: &BlitzWindow) {
+        let tabs: Vec<TabItem> = self
+            .shell
+            .tabs
+            .iter()
+            .map(|t| TabItem {
+                id: slint::format!("{}", t.id),
+                title: strip_md(&t.title).into(),
+                path: t.path.as_deref().map(text).unwrap_or_default().into(),
+                is_dirty: self.dirty(t.id),
+                is_missing: t.missing,
+                is_renaming: self.shell.renaming_tab == Some(t.id),
+            })
+            .collect();
+        if let Ok(mut unsaved) = self.shell.unsaved.lock() {
+            *unsaved = tabs.iter().filter(|t| t.is_dirty && !t.path.is_empty()).map(|t| PathBuf::from(t.path.as_str())).collect();
+        }
+        let unsynced = self.shell.sync.local != self.shell.sync.synced || tabs.iter().any(|t| t.is_dirty);
+        set(&self.shell.shown_tabs, tabs);
+        ui.set_active_tab(slint::format!("{}", self.shell.active));
+        ui.set_note_title(self.shell.tab().map(|t| strip_md(&t.title).into()).unwrap_or_default());
+        ui.set_can_undo(self.document.can_undo());
+        ui.set_can_redo(self.document.can_redo());
+        self.shell.shown = Some(self.shown_now());
+
+        let rows = self.shell.rows();
+        ui.set_root_empty(rows.is_empty());
+        set(&self.shell.shown_rows, rows);
+        let shell = &self.shell;
+        let root = shell.root();
+        ui.set_has_root(root.is_some());
+        ui.set_root_name(file_name(Path::new(&shell.settings.root_dir)).into());
+        ui.set_root_selected(root.is_some() && shell.tree.selected.as_ref().map(|s| &s.0) == root.as_ref());
+        ui.set_root_drop_active(root.is_some() && shell.tree.over.as_ref().map(|o| &o.0) == root.as_ref());
+        ui.set_ghost(shell.tree.dragging.is_some());
+        if let Some((_, label, folder)) = &shell.tree.dragging {
+            ui.set_ghost_label(label.as_str().into());
+            ui.set_ghost_dir(*folder);
+        }
+        ui.set_settings_open(shell.settings_open);
+        ui.set_settings_active(shell.settings_active);
+        ui.set_zoom(shell.zoom);
+        ui.set_toast(shell.toast.as_str().into());
+        ui.global::<crate::Texts>().set_language(match shell.lang {
+            Lang::Zh => 0,
+            Lang::En => 1,
+        });
+        ui.set_find_count(shell.find.matches.len() as i32);
+        ui.set_find_index(shell.find.active.map_or(-1, |i| i as i32));
+
+        ui.set_confirm_visible(shell.asking.is_some());
+        match &shell.asking {
+            Some(Asking::Close { missing, .. }) => ui.set_confirm_mode(i32::from(*missing)),
+            Some(Asking::Delete { path, dir }) => {
+                let name = file_name(path);
+                let kind = shell.lang.text(if *dir { "confirm.deleteFolder" } else { "confirm.deleteFile" });
+                ui.set_confirm_mode(2);
+                ui.set_confirm_message(shell.lang.format("confirm.deleteTitle", &[("type", kind), ("name", &name)]).into());
+            }
+            None => {}
+        }
+
+        let s = &shell.settings;
+        let configured = shell.configured();
+        let done = sync_time(&s.last_sync_time, shell.lang);
+        let failed = !s.last_sync_error.is_empty();
+        ui.set_sync_enabled(s.sync_enabled);
+        ui.set_sync_configured(configured);
+        ui.set_syncing(shell.sync.running);
+        ui.set_sync_possible(s.sync_verified && configured && !shell.sync.running);
+        let (state, message) = match &done {
+            _ if shell.sync.running => (3, shell.lang.text("statusbar.sync.syncing").into()),
+            _ if failed => (2, shell.lang.text("statusbar.sync.failed").into()),
+            _ if unsynced => (3, shell.lang.text("statusbar.sync.pending").into()),
+            Some(time) => (1, shell.lang.format("statusbar.sync.synced", &[("time", time)])),
+            None => (0, shell.lang.text("statusbar.sync.never").into()),
+        };
+        ui.set_sync_state(state);
+        ui.set_sync_text(message.into());
+        ui.set_last_sync(done.unwrap_or_else(|| shell.lang.text("settings.sync.never").into()).into());
+        if self.repaint || self.moved {
+            ui.window().request_redraw();
+        }
+    }
+
+    /// Whether the tab bar and buttons are behind the document.
+    pub fn shell_behind(&self) -> bool {
+        self.shell.shown != Some(self.shown_now())
+    }
+
+    fn shown_now(&self) -> (u64, bool, bool, bool, usize) {
+        let document = &self.document;
+        (self.shell.active, document.dirty(), document.can_undo(), document.can_redo(), self.shell.find.matches.len())
+    }
+}
+
+/// Device pixels of an icon's picture; shown at half of that or less.
+const EMOJI_SIZE: u32 = 48;
+
+fn emoji_items(emojis: Vec<(&str, &str)>) -> ModelRc<EmojiItem> {
+    let images = crate::blitz_view::emoji_images(&emojis.iter().map(|e| e.0).collect::<Vec<_>>(), EMOJI_SIZE);
+    let items = emojis.iter().zip(images).map(|((emoji, name), glyph)| EmojiItem {
+        emoji: (*emoji).into(),
+        name: (*name).into(),
+        glyph,
+        has_glyph: true,
+    });
+    ModelRc::new(VecModel::from(items.collect::<Vec<_>>()))
+}
+
+fn with_window(then: impl FnOnce(&BlitzWindow)) {
+    if let Some(ui) = APP.with(|app| app.borrow().as_ref().and_then(|a| a.0.upgrade())) {
+        then(&ui);
+    }
+}
+
+/// Shows a system dialog from a thread of its own; the window takes no input meanwhile.
+fn dialog<T: Send + 'static>(
+    show: impl FnOnce() -> T + Send + 'static,
+    then: impl FnOnce(&BlitzWindow, &mut State, T) + Send + 'static,
+) {
+    use windows::Win32::UI::{Input::KeyboardAndMouse::EnableWindow, WindowsAndMessaging::SetForegroundWindow};
+    let enable = |ui: &BlitzWindow, on: bool| {
+        if let Some(hwnd) = window_handle(ui) {
+            unsafe {
+                let _ = EnableWindow(hwnd, on);
+                if on {
+                    let _ = SetForegroundWindow(hwnd);
+                }
+            }
+        }
+    };
+    with_window(|ui| enable(ui, false));
+    aside(show, move |ui, state, result| {
+        enable(ui, true);
+        then(ui, state, result);
+    });
+}
+
+pub(super) fn window_handle(ui: &BlitzWindow) -> Option<windows::Win32::Foundation::HWND> {
+    use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let mut handle = None;
+    ui.window().with_winit_window(|window| {
+        if let Ok(RawWindowHandle::Win32(h)) = window.window_handle().map(|h| h.as_raw()) {
+            handle = Some(windows::Win32::Foundation::HWND(h.hwnd.get() as *mut _));
+        }
+    });
+    handle
+}
+
+/// The row of the tree at a point of the window: its path, whether it takes entries, and whether
+/// the point is in its lower half.
+fn row_at(ui: &BlitzWindow, x: f32, y: f32) -> Option<(String, bool, bool)> {
+    let root = Some((String::new(), true, false));
+    // Below the header, where the root's own row is.
+    if x < 0. || x > ui.get_sidebar_size() || y < 36. || y > ui.get_rows_bottom() {
+        return None;
+    }
+    let at = (y - ui.get_rows_y() - ui.get_rows_scroll()) / 28.;
+    if y < ui.get_rows_y() || at < 0. {
+        return root;
+    }
+    match ui.get_rows().row_data(at as usize) {
+        Some(row) if !row.path.is_empty() => Some((row.path.into(), row.is_dir, at.fract() >= 0.5)),
+        Some(_) => None,
+        None => root,
+    }
+}
+
+/// Connects the window's callbacks to the state.
+pub(super) fn connect(ui: &BlitzWindow, state: &Rc<RefCell<State>>) {
+    APP.with(|app| *app.borrow_mut() = Some((ui.as_weak(), state.clone())));
+    ui.global::<crate::Texts>().on_get(|key, language| {
+        let lang = if language == 1 { Lang::En } else { Lang::Zh };
+        lang.text(&key).into()
+    });
+    ui.set_version(env!("CARGO_PKG_VERSION").into());
+    {
+        let shell = &state.borrow().shell;
+        ui.set_tabs(shell.shown_tabs.clone().into());
+        ui.set_rows(shell.shown_rows.clone().into());
+        ui.set_outline_items(shell.shown_outline.clone().into());
+    }
+    ui.on_command(|command| with_app(|ui, state| state.command(ui, &command)));
+    ui.on_tab_command(|command, id| with_app(|ui, state| state.tab_command(ui, &command, &id)));
+    ui.on_tab_moved(|from, to| with_app(|_, state| state.tab_moved(&from, &to)));
+    ui.on_tab_renamed(|id, name| with_app(|_, state| state.tab_renamed(&id, &name)));
+    ui.on_tree_command(|command, path| with_app(|ui, state| state.tree_command(ui, &command, &path)));
+    ui.on_tree_clicked(|path, folder| with_app(|_, state| state.tree_clicked(&path, folder)));
+    ui.on_tree_renamed(|path, name| with_app(|_, state| state.tree_renamed(&path, &name)));
+    ui.on_tree_new_entry(|name| with_app(|_, state| state.tree_new_entry(&name)));
+    ui.on_tree_drag(|path, label, folder, x, y, step| {
+        with_app(|ui, state| {
+            ui.set_ghost_x(x);
+            ui.set_ghost_y(y);
+            let start = (step == 0).then(|| (path.to_string(), label.to_string(), folder));
+            state.tree_drag(row_at(ui, x, y), start, step);
+        });
+    });
+    ui.on_outline_jump(|id| {
+        with_app(|ui, state| {
+            ui.invoke_focus_editor();
+            state.outline_jump(id);
+        });
+    });
+    ui.on_menu_opened(|name, target| with_app(|ui, state| state.menu_opened(ui, &name, &target)));
+    ui.on_emoji_picked(|emoji| with_app(|_, state| state.emoji_picked(&emoji)));
+    ui.on_emoji_category_picked(|id| with_app(|ui, state| state.emoji_category(ui, &id)));
+    ui.on_find_changed(|query| with_app(|_, state| state.find_for(&query, Some(0))));
+    ui.on_confirm_action(|choice| {
+        with_app(|ui, state| {
+            state.answer(choice);
+            ui.invoke_focus_editor();
+        });
+    });
+}
+
+/// During development only copies are written, never the user's notes.
+const READ_ONLY_COPY: &str = "开发版只写入 build\\slint-workspace 和临时文件夹内的副本";
+
+fn may_write(path: &Path) -> bool {
+    is_test_copy(path)
+}
+
+

@@ -183,10 +183,10 @@ export component SlashMenu {
     // Keep the highlighted row visible inside the ListView viewport.
     changed highlight-index => {
         if root.items.length > 0 && root.highlight-index >= 0 {
-            if (root.highlight-index * 30px) + list.viewport-y < 0px {
-                list.viewport-y = -(root.highlight-index * 30px);
-            } else if (root.highlight-index * 30px + 30px) + list.viewport-y > list.visible-height {
-                list.viewport-y = list.visible-height - (root.highlight-index * 30px + 30px);
+            if (root.highlight-index * 30px) + list.content-y < 0px {
+                list.content-y = -(root.highlight-index * 30px);
+            } else if (root.highlight-index * 30px + 30px) + list.content-y > list.visible-height {
+                list.content-y = list.visible-height - (root.highlight-index * 30px + 30px);
             }
         }
     }

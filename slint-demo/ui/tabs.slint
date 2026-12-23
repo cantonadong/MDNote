@@ -82,9 +82,9 @@ export component TabBar inherits Rectangle {
     property <int> drag-over-index: -1;
     property <length> drag-start-x;
     property <bool> is-dragging: false;
-    property <length> max-scroll-x: max(0px, tabs-scroll.viewport-width - tabs-scroll.width);
+    property <length> max-scroll-x: max(0px, tabs-scroll.content-width - tabs-scroll.width);
     property <bool> can-scroll-right:
-        !root.foreground-mode && (-tabs-scroll.viewport-x) < root.max-scroll-x - 1px;
+        !root.foreground-mode && (-tabs-scroll.content-x) < root.max-scroll-x - 1px;
 
     height: 34px;
     background: Theme.sidebar-bg;
@@ -110,17 +110,17 @@ export component TabBar inherits Rectangle {
             horizontal-stretch: 1;
             height: 100%;
             interactive: false;
-            viewport-width: max(self.width, tabs-row.preferred-width);
-            viewport-height: self.height;
+            content-width: max(self.width, tabs-row.preferred-width);
+            content-height: self.height;
 
             TouchArea {
-                width: tabs-scroll.viewport-width;
+                width: tabs-scroll.content-width;
                 height: tabs-scroll.height;
                 visible: !root.foreground-mode;
                 scroll-event(event) => {
                     if root.max-scroll-x > 0px {
-                        tabs-scroll.viewport-x = clamp(
-                            tabs-scroll.viewport-x + event.delta-x + event.delta-y,
+                        tabs-scroll.content-x = clamp(
+                            tabs-scroll.content-x + event.delta-x + event.delta-y,
                             -root.max-scroll-x,
                             0px,
                         );
@@ -431,10 +431,13 @@ export component TabBar inherits Rectangle {
             }
         }
 
-        if root.can-scroll-right: VerticalLayout {
-            alignment: center;
-            padding-left: 2px;
+        // Keeps its place when hidden: how far there is to scroll depends on the room left.
+        Rectangle {
+            width: 4px;
             Rectangle {
+                visible: root.can-scroll-right;
+                x: 2px;
+                y: (parent.height - self.height) / 2;
                 width: 2px;
                 height: 22px;
                 border-radius: 1px;

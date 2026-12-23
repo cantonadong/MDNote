@@ -18,6 +18,7 @@ mod edit;
 mod highlight;
 mod image_net;
 mod markdown_out;
+#[allow(dead_code)] // The old entry's; goes away with it.
 mod storage;
 mod tables;
 #[cfg(test)]
@@ -847,11 +848,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(highlight::dump(&language, &input, &output)?);
     }
     if first.as_deref() == Some("--blitz") {
-        let path = args.next().map(std::path::PathBuf::from).unwrap_or_else(|| {
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../build/slint-workspace/format.md")
-        });
-        return blitz_app::run(path);
+        let path = args.next().map(std::path::PathBuf::from).filter(|p| p.is_file());
+        return blitz_app::run(path.map(|p| std::path::absolute(&p).unwrap_or(p)));
     }
     app::run()
 }

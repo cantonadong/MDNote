@@ -1,14 +1,17 @@
 //! `--blitz` entry: the native editor. Input goes to the block model (blocks.rs); Blitz shows the
-//! result. What the model cannot hold is read-only.
+//! result. What the model cannot hold is read-only. The rest of the window is in shell.rs.
+
+mod shell;
 
 use crate::{
     BlitzWindow,
-    blitz_view::{BarHit, BlitzView, Control, Hit, Place, ScrollbarPart},
+    blitz_view::{BarHit, BlitzView, Caret, Control, Hit, Place, ScrollbarPart},
     blocks::{self, BlockId, Document, Kind, Mark, Marks, Picture, Pos, ReadOnly, Revision, Selection, Underline},
     clipboard::{self, Paste, Slice},
-    markdown_out, storage,
+    markdown_out,
     typing::Typed,
 };
+use shell::{Shell, with_app};
 use blitz_dom::NodeId;
 use slint::{
     ComponentHandle,
@@ -46,9 +49,7 @@ struct Composition {
 struct State {
     document: Document,
     view: BlitzView,
-    path: PathBuf,
-    /// Development safety: only copies inside the test workspace may be written.
-    writable: bool,
+    shell: Shell,
     /// Set while the selection has an end in read-only content; the model's selection is then
     /// not what is shown.
     foreign: Option<(End, End)>,
@@ -126,7 +127,7 @@ fn bar_step(state: &mut State, hit: BarHit) -> bool {
 
 /// Pointer over a bar: arrow cursor and hover state.
 fn hover_bar(ui: &BlitzWindow, state: &mut State, hit: Option<BarHit>) -> bool {
-    ui.set_over_bar(hit.is_some());
+    ui.set_page_cursor(i32::from(hit.is_some()));
     state.view.set_bar_state(hit, None)
 }
 
@@ -193,7 +194,8 @@ impl State {
         if self.composition.take().is_none() {
             return false;
         }
-        self.view.show(&self.document.blocks, None);
+        let notes = self.notes();
+        self.view.show(&self.document.blocks, notes);
         self.show_selection();
         true
     }
@@ -209,6 +211,7 @@ impl State {
             }
         };
         self.document.commit(revision, merge);
+        self.changed();
         self.follow();
         if let Some(timing) = &mut self.timing {
             timing.edit = started.elapsed().as_secs_f64() * 1000.;
@@ -217,7 +220,8 @@ impl State {
     }
 
     fn follow(&mut self) {
-        self.view.show(&self.document.blocks, None);
+        let notes = self.notes();
+        self.view.show(&self.document.blocks, notes);
         self.notice = None;
         self.typing = None;
         self.literal = None;
@@ -321,7 +325,10 @@ impl State {
         };
         let caret = revision.after.focus;
         let start = caret.offset.saturating_sub(text.len());
-        self.view.show(&self.document.preview(&revision), Some((caret.block, start, caret.offset)));
+        // The search is behind while composing; only the pending text is marked in its block.
+        let mut notes = self.notes();
+        notes.insert(caret.block, vec![blocks::Note { from: start, to: caret.offset, class: "mdnote-composing" }]);
+        self.view.show(&self.document.preview(&revision), notes);
         let at = cursor.map_or(text.len(), |c| c.1).min(text.len());
         self.composition = Some(Composition { caret: Place { block: caret.block, offset: start + at, upstream: false } });
         self.show_selection();
@@ -486,43 +493,18 @@ impl State {
         self.edit(revision, false);
     }
 
-    /// Whether the note's own file now holds everything. Not so after a conflict: then the
-    /// window has to stay, or nobody would learn where the changes went.
-    fn save(&mut self) -> bool {
-        if !self.writable {
-            self.notice = Some("开发版只保存 build\\slint-workspace 内的副本，未写入".into());
-            return false;
-        }
-        if !self.document.dirty() {
-            return true;
-        }
-        let result = markdown_out::serialize(&self.document).and_then(|content| {
-            storage::save(&self.path, &content, &self.document.saved)
-                .map(|path| (content, path))
-                .map_err(|e| e.to_string())
-        });
-        match result {
-            Ok((content, path)) => {
-                self.document.mark_saved(content);
-                self.notice = Some(if path == self.path {
-                    "已保存".into()
-                } else {
-                    format!("文件已被其他程序修改，你的内容另存为 {}", path.display())
-                });
-                std::mem::replace(&mut self.path, path) == self.path
-            }
-            Err(error) => {
-                self.notice = Some(format!("保存失败，修改仍保留：{error}"));
-                false
-            }
+    fn undo(&mut self, redo: bool) {
+        self.cancel_composition();
+        if if redo { self.document.redo() } else { self.document.undo() } {
+            self.foreign = None;
+            self.changed();
+            self.follow();
         }
     }
 
-    fn undo(&mut self, redo: bool) {
-        if if redo { self.document.redo() } else { self.document.undo() } {
-            self.foreign = None;
-            self.follow();
-        }
+    /// How much larger the page is shown than its own coordinates.
+    fn zoom(&self) -> f32 {
+        self.shell.zoom as f32 / 100.
     }
 
     /// Tab and Shift+Tab.
@@ -571,10 +553,6 @@ fn key(state: &mut State, logical: &Key, text: Option<&str>) -> bool {
     if ctrl && !alt {
         if let Key::Character(letter) = logical {
             match (letter.to_lowercase().as_str(), shift) {
-                ("s", false) => {
-                    state.save();
-                }
-                ("s", true) => state.toggle(Mark::Strike),
                 ("z", redo) => state.undo(redo),
                 ("y", _) => state.undo(true),
                 ("b", _) => state.toggle(Mark::Bold),
@@ -661,11 +639,13 @@ fn flush(ui: &BlitzWindow, state: &mut State) {
         }
     }
     show_caret(ui, state, place);
+    if state.shell_behind() {
+        state.show_shell(ui);
+    }
     let dirty = state.document.dirty();
-    let name = state.path.file_stem().unwrap_or_default().to_string_lossy();
-    ui.set_window_title(format!("{}{name} · MDNote · 原生重写开发版", if dirty { "● " } else { "" }).into());
     let mut status = state.notice.clone().unwrap_or_else(|| {
-        format!("{} · {}", state.path.display(), if dirty { "未保存" } else { "已保存" })
+        let path = state.shell.path().unwrap_or(Path::new("")).display();
+        format!("{path} · {}", if dirty { "未保存" } else { "已保存" })
     });
     if let Some(t) = &state.timing {
         status.push_str(&format!(" · 编辑 {:.1} 排版 {:.1} 绘制 {:.1} ms", t.edit, t.layout, t.paint));
@@ -675,7 +655,8 @@ fn flush(ui: &BlitzWindow, state: &mut State) {
 
 fn show_caret(ui: &BlitzWindow, state: &mut State, place: Option<Place>) {
     let visible = state.composition.is_some() || state.document.selection.collapsed();
-    let caret = place.and_then(|p| state.view.caret(p));
+    let zoom = state.zoom();
+    let caret = place.and_then(|p| state.view.caret(p)).map(|c| Caret { x: c.x * zoom, y: c.y * zoom, height: c.height * zoom });
     ui.set_has_caret(caret.is_some() && visible);
     if let Some(caret) = &caret {
         ui.set_caret_x(caret.x);
@@ -690,7 +671,7 @@ fn show_caret(ui: &BlitzWindow, state: &mut State, place: Option<Place>) {
         }
         if let Some(caret) = &caret {
             window.set_ime_cursor_area(
-                winit::dpi::LogicalPosition::new(caret.x, caret.y + ui.get_area_y()),
+                winit::dpi::LogicalPosition::new(caret.x + ui.get_area_x(), caret.y + ui.get_area_y()),
                 winit::dpi::LogicalSize::new(2., caret.height),
             );
         }
@@ -717,7 +698,9 @@ fn debug_output(ui: &BlitzWindow, state: &mut State) {
 /// Steps (logical px): `move|down|drag|up X Y`, `leave`, `wheel X Y DX DY`, `wait MS`,
 /// `dump PATH` (last frame as raw RGBA), `quit`; `type TEXT` (one key per character),
 /// `key [ctrl+][shift+]NAME`, `preedit TEXT` / `commit TEXT` (input method), `text PATH` (the
-/// status line), `times PATH` (key-to-frame log). Steps are 100 ms apart unless `wait`ed.
+/// status line), `times PATH` (key-to-frame log), `do NAME` (a button), `open PATH`, `tree PATH`,
+/// `find TEXT`, `click|right|double X Y` (anywhere in the window), `keys TEXT` (to what has the
+/// focus), `shot PATH` (the window as raw RGBA). Steps are 100 ms apart unless `wait`ed.
 fn run_script(
     weak: slint::Weak<BlitzWindow>,
     state: Rc<RefCell<State>>,
@@ -738,7 +721,48 @@ fn run_script(
             "drag" => ui.invoke_pointer(num(1), num(2), 1, false),
             "up" => ui.invoke_pointer(num(1), num(2), 2, false),
             "leave" => ui.invoke_pointer(-1., -1., 4, false),
-            "wheel" => ui.invoke_scrolled(num(1), num(2), num(3), num(4)),
+            "wheel" => ui.invoke_scrolled(num(1), num(2), num(3), num(4), false),
+            "do" => ui.invoke_command(rest.into()),
+            "tab" => {
+                let id = ui.get_active_tab();
+                ui.invoke_tab_command(rest.into(), id);
+            }
+            "tree" => ui.invoke_tree_clicked(rest.into(), Path::new(rest).is_dir()),
+            "find" => {
+                ui.set_find_query(rest.into());
+                ui.invoke_find_changed(rest.into());
+            }
+            "click" | "right" | "double" => {
+                use slint::platform::{PointerEventButton::*, WindowEvent as Event};
+                let position = slint::LogicalPosition::new(num(1), num(2));
+                let button = if command == "right" { Right } else { Left };
+                let window = ui.window();
+                let _ = window.dispatch_event_with_result(Event::PointerMoved { position });
+                for _ in 0..if command == "double" { 2 } else { 1 } {
+                    let _ = window.dispatch_event_with_result(Event::PointerPressed { position, button });
+                    let _ = window.dispatch_event_with_result(Event::PointerReleased { position, button });
+                }
+            }
+            "over" => {
+                let position = slint::LogicalPosition::new(num(1), num(2));
+                let _ = ui.window().dispatch_event_with_result(slint::platform::WindowEvent::PointerMoved { position });
+            }
+            "keys" => {
+                for text in rest.split_inclusive(|_: char| true) {
+                    let text: slint::SharedString = match text {
+                        "⏎" => slint::platform::Key::Return.into(),
+                        "⎋" => slint::platform::Key::Escape.into(),
+                        text => text.into(),
+                    };
+                    let _ = ui.window().dispatch_event_with_result(slint::platform::WindowEvent::KeyPressed { text: text.clone() });
+                    let _ = ui.window().dispatch_event_with_result(slint::platform::WindowEvent::KeyReleased { text });
+                }
+            }
+            "shot" => {
+                if let Ok(shot) = ui.window().take_snapshot() {
+                    let _ = std::fs::write(format!("{rest}.{}x{}.rgba", shot.width(), shot.height()), shot.as_bytes());
+                }
+            }
             "wait" => next = num(1) as u64,
             "quit" => {
                 let _ = slint::quit_event_loop();
@@ -838,11 +862,29 @@ fn scripted(ui: &BlitzWindow, state: &mut State, command: &str, rest: &str) -> u
 fn is_test_copy(path: &Path) -> bool {
     let full = |p: &Path| std::fs::canonicalize(p).ok();
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../build/slint-workspace");
-    let Some(path) = full(path) else { return false };
+    // What does not exist yet is judged by its folder.
+    let Some(path) = full(path).or_else(|| full(path.parent()?)) else { return false };
     [full(&workspace), full(&std::env::temp_dir())].into_iter().flatten().any(|dir| path.starts_with(dir))
 }
 
-pub fn run(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+/// Takes over the window's size and the zoom.
+fn resize(ui: &BlitzWindow, state: &mut State) {
+    let (width, height) = (ui.get_area_width(), ui.get_area_height());
+    // Hidden behind the settings.
+    if width < 1. || height < 1. || ui.get_settings_active() {
+        return;
+    }
+    state.view.set_zoomed_viewport(width, height, ui.window().scale_factor(), state.zoom());
+    // `vh` base: the old WebView covered the window (MDNOTE_BLITZ_VH, logical px, overrides).
+    let vh = std::env::var("MDNOTE_BLITZ_VH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| ui.window().size().to_logical(ui.window().scale_factor()).height);
+    state.view.set_css_viewport_height(vh);
+    refresh(ui, state);
+}
+
+pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
     // The page is already rasterized on the CPU, so a GPU renderer only adds driver memory.
     let renderer = std::env::var("MDNOTE_RENDERER").unwrap_or_else(|_| "software".into());
     slint::BackendSelector::new()
@@ -850,18 +892,13 @@ pub fn run(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         .renderer_name(renderer)
         .select()?;
     let ui = BlitzWindow::new()?;
-    let document = Document::parse(storage::read(&path)?);
-    if let Ok(path) = std::env::var("MDNOTE_BLITZ_DOM") {
-        let body: String = document.blocks.iter().map(|b| b.html().0).collect();
-        let _ = std::fs::write(path, &body);
-    }
-    // Settings are not migrated yet; the managed Images folder can be given for checking.
-    let images_dir = std::env::var_os("MDNOTE_IMAGES_DIR").map(PathBuf::from);
+    let shell = Shell::new(shell::data_dir()?);
+    let maximized = shell.settings.window_maximized;
+    let document = Document::parse(String::new());
     let state = Rc::new(RefCell::new(State {
-        view: BlitzView::new(&document.blocks, images_dir),
+        view: BlitzView::new(&document.blocks, None),
         document,
-        writable: is_test_copy(&path),
-        path,
+        shell,
         foreign: None,
         upstream: false,
         goal_x: None,
@@ -884,38 +921,37 @@ pub fn run(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         pointer: (0., 0.),
         repeat: slint::Timer::default(),
     }));
+    shell::connect(&ui, &state);
+    with_app(|_, state| state.restore(path.clone()));
+    if let Ok(path) = std::env::var("MDNOTE_BLITZ_DOM") {
+        let body: String = state.borrow().document.blocks.iter().map(|b| b.html().0).collect();
+        let _ = std::fs::write(path, &body);
+    }
 
     let weak = ui.as_weak();
     let data = state.clone();
     ui.on_resized(move || {
-        let Some(ui) = weak.upgrade() else { return };
-        let Ok(mut state) = data.try_borrow_mut() else {
-            return;
-        };
-        let (width, height) = (ui.get_area_width(), ui.get_area_height());
-        if width < 1. || height < 1. {
-            return;
+        if let (Some(ui), Ok(mut state)) = (weak.upgrade(), data.try_borrow_mut()) {
+            resize(&ui, &mut state);
         }
-        state
-            .view
-            .set_viewport(width, height, ui.window().scale_factor());
-        // `vh` base: the old WebView height. This harness has no title bar or panels, so the
-        // window height stands in unless overridden (MDNOTE_BLITZ_VH, logical px).
-        let vh = std::env::var("MDNOTE_BLITZ_VH")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or_else(|| ui.window().size().to_logical(ui.window().scale_factor()).height);
-        state.view.set_css_viewport_height(vh);
-        refresh(&ui, &mut state);
     });
 
     let weak = ui.as_weak();
     let data = state.clone();
-    ui.on_scrolled(move |x, y, dx, dy| {
+    ui.on_scrolled(move |x, y, dx, dy, ctrl| {
         let Some(ui) = weak.upgrade() else { return };
         let mut state = data.borrow_mut();
+        if ctrl {
+            let step = if dy < 0. { 10 } else { -10 };
+            let zoom = state.shell.zoom + step;
+            state.set_zoom(&ui, zoom);
+            return;
+        }
+        state.stop_scrolling();
+        let zoom = state.zoom();
+        let (x, y) = (x / zoom, y / zoom);
         state.view.layout();
-        if state.view.wheel(x, y, dx, dy) {
+        if state.view.wheel(x, y, dx / zoom, dy / zoom) {
             // Content moved under the pointer: re-hit the bars.
             if state.bar_press.is_none() {
                 let hit = state.view.bar_at(x, y);
@@ -932,7 +968,11 @@ pub fn run(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         let Some(ui) = weak.upgrade() else { return };
         let mut state = data.borrow_mut();
         let state = &mut *state;
+        let (x, y) = if kind == 4 { (x, y) } else { (x / state.zoom(), y / state.zoom()) };
         state.pointer = (x, y);
+        if kind == 5 {
+            return;
+        }
         if let Ok(path) = std::env::var("MDNOTE_DEBUG_POINTER") {
             use std::io::Write;
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
@@ -1096,19 +1136,6 @@ pub fn run(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         refresh_caret(&ui, state);
     });
 
-    let weak = ui.as_weak();
-    let data = state.clone();
-    ui.on_confirm_action(move |action| {
-        let Some(ui) = weak.upgrade() else { return };
-        ui.set_confirm_visible(false);
-        ui.invoke_focus_editor();
-        let mut state = data.borrow_mut();
-        if action == 2 || (action == 1 && state.save()) {
-            let _ = ui.hide();
-        } else {
-            refresh_caret(&ui, &mut state);
-        }
-    });
 
     let weak = ui.as_weak();
     let data = state.clone();
@@ -1117,16 +1144,19 @@ pub fn run(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
             return EventResult::Propagate;
         };
         let state = &mut *state;
-        let active = ui.get_editor_focused() && !ui.get_confirm_visible();
+        let free = !ui.get_confirm_visible() && !ui.get_link_open();
+        let active = ui.get_editor_focused() && free && !ui.get_settings_active();
         match event {
             WindowEvent::RedrawRequested => flush(&ui, state),
             WindowEvent::ModifiersChanged(modifiers) => state.modifiers = modifiers.state(),
-            WindowEvent::CloseRequested if state.document.dirty() => {
+            WindowEvent::CloseRequested => {
                 state.cancel_composition();
-                ui.set_confirm_message("笔记有未保存修改。是否保存后关闭？".into());
-                ui.set_confirm_visible(true);
-                refresh(&ui, state);
-                return EventResult::PreventDefault;
+                if !state.quit() {
+                    state.show_shell(&ui);
+                    refresh(&ui, state);
+                    return EventResult::PreventDefault;
+                }
+                state.before_exit(ui.window().is_maximized());
             }
             WindowEvent::Focused(focused) => {
                 state.dragging = false;
@@ -1166,6 +1196,13 @@ pub fn run(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
                 refresh_caret(&ui, state);
                 return EventResult::PreventDefault;
             }
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state.is_pressed() && free && state.shortcut(&ui, &event.logical_key, event.physical_key) =>
+            {
+                state.show_shell(&ui);
+                refresh_caret(&ui, state);
+                return EventResult::PreventDefault;
+            }
             WindowEvent::KeyboardInput { event, .. } if active && event.state.is_pressed() => {
                 let started = Instant::now();
                 if key(state, &event.logical_key, event.text.as_deref()) {
@@ -1187,8 +1224,11 @@ pub fn run(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|v| v.split_once('x').map(|(w, h)| (w.parse::<f32>(), h.parse::<f32>())))
         .and_then(|(w, h)| Some((w.ok()?, h.ok()?)))
     {
-        ui.window()
-            .set_size(slint::LogicalSize::new(w, h + 33.));
+        // Tabs, toolbar and status bar; the side panels as they start.
+        ui.window().set_size(slint::LogicalSize::new(w, h));
+    }
+    if maximized {
+        ui.window().set_maximized(true);
     }
 
     // Loaded images (from the loader thread) repaint the page.

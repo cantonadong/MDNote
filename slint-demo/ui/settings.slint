@@ -35,8 +35,8 @@ export component SettingsPanel inherits Rectangle {
     scroll := Flickable {
         width: parent.width;
         height: parent.height;
-        viewport-width: self.width;
-        viewport-height: max(self.height, col.preferred-height);
+        content-width: self.width;
+        content-height: max(self.height, col.preferred-height);
 
         col-wrap := Rectangle {
             width: scroll.width;
@@ -370,8 +370,8 @@ export component SettingsPanel inherits Rectangle {
         x: parent.width - self.width;
         y: 0px;
         height: parent.height;
-        content-height: scroll.viewport-height;
+        content-height: scroll.content-height;
         view-height: scroll.height;
-        scroll-y <=> scroll.viewport-y;
+        scroll-y <=> scroll.content-y;
     }
 }

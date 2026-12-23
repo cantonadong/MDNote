@@ -611,7 +611,7 @@ fn undo_and_redo(source: &str, seeds: std::ops::Range<u64>) {
             assert!(document.dirty() || end == start);
             let saved = serialize(&document).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
             // Saving marks this state clean; going back and forth keeps track of it.
-            document.mark_saved(saved);
+            document.mark_saved(saved, document.state());
             assert!(!document.dirty());
             if document.undo() {
                 assert!(document.dirty());
@@ -659,7 +659,7 @@ fn typing_merges_into_one_step_but_not_across_a_save() {
     typed(&mut document, "b");
     typed(&mut document, "c");
     let saved = serialize(&document).unwrap();
-    document.mark_saved(saved);
+    document.mark_saved(saved, document.state());
     typed(&mut document, "d");
     assert!(document.dirty());
     document.undo();
@@ -784,7 +784,7 @@ fn incremental(source: &str, seed: u64) {
             }
             _ => edit(&mut document, &mut random),
         }
-        view.show(&document.blocks, None);
+        view.show(&document.blocks, Default::default());
         let mut result = view.compare(&document.blocks);
         // A rebuilt picture is loaded in the background.
         for _ in 0..20 {
@@ -912,7 +912,7 @@ fn typing_speed() {
             let revision = document.replace(document.selection, "字", &Marks::default()).unwrap();
             document.commit(revision, true);
             let start = std::time::Instant::now();
-            view.show(&document.blocks, None);
+            view.show(&document.blocks, Default::default());
             view.layout();
             layouts.push(start.elapsed().as_secs_f64() * 1000.);
             let start = std::time::Instant::now();

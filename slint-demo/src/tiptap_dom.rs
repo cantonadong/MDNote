@@ -416,23 +416,23 @@ fn code_block(out: &mut String, element: ElementRef<'_>) {
 
 /// Same token spans as the old lowlight decorations (one span per classed text leaf).
 /// `composing` underlines an input method's pending text.
-pub fn code_text(language: Option<&str>, text: &str, composing: Option<(usize, usize)>) -> String {
+pub fn code_text(language: Option<&str>, text: &str, notes: &[crate::blocks::Note]) -> String {
     let mut out = String::with_capacity(text.len() * 2);
-    let (from, to) = composing.unwrap_or((0, 0));
     let mut at = 0;
     for (token, classes) in crate::highlight::tokens(language.unwrap_or("plaintext"), text) {
         if !classes.is_empty() {
             open_tag(&mut out, "span", &[("class", classes.join(" "))]);
         }
-        let cut = |i: usize| i.clamp(at, at + token.len()) - at;
-        let (from, to) = (cut(from), cut(to));
-        escape_text(&token[..from], &mut out);
-        if from < to {
-            out.push_str("<span class=\"mdnote-composing\">");
-            escape_text(&token[from..to], &mut out);
-            out.push_str("</span>");
+        let end = at + token.len();
+        let mut cuts = vec![at, end];
+        cuts.extend(notes.iter().flat_map(|n| [n.from.clamp(at, end), n.to.clamp(at, end)]));
+        cuts.sort_unstable();
+        for cut in cuts.windows(2).filter(|c| c[0] < c[1]) {
+            let over: Vec<_> = notes.iter().filter(|n| n.from <= cut[0] && cut[1] <= n.to).collect();
+            over.iter().for_each(|n| open_tag(&mut out, "span", &[("class", n.class.into())]));
+            escape_text(&token[cut[0] - at..cut[1] - at], &mut out);
+            over.iter().for_each(|_| out.push_str("</span>"));
         }
-        escape_text(&token[to..], &mut out);
         if !classes.is_empty() {
             out.push_str("</span>");
         }
@@ -448,7 +448,7 @@ pub fn code(out: &mut String, language: Option<&str>, text: &str) {
     out.push_str("<div class=\"code-block-shell\"><pre>");
     let class: Vec<_> = language.map(|l| ("class", format!("language-{l}"))).into_iter().collect();
     open_tag(out, "code", &class);
-    out.push_str(&code_text(language, text, None));
+    out.push_str(&code_text(language, text, &[]));
     let language = language.unwrap_or("plaintext");    // Blitz does not paint <select>; a span with the same class shows the closed picker, and the
     // option list is a Slint popup. Like Chromium's menulist, every option is laid out so the
     // widest one sets the width; only the selected one is visible. An unknown language selects

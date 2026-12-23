@@ -29,7 +29,7 @@ pub struct BarHit {
     pub target: BarTarget,
     pub part: ScrollbarPart,
 }
-use crate::blocks::{CHIP, Block, BlockId, Kind, Nodes, at, find, leaves_of, visible};
+use crate::blocks::{Block, BlockId, CHIP, Kind, Nodes, Note, at, find, leaves_of, visible};
 use crate::image_net::{ImageLoader, RedrawShell};
 use crate::tiptap_dom;
 use blitz_dom::{DocumentConfig, LocalName, NodeId, Point, QualName, local_name, node::TextLayout, ns};
@@ -71,6 +71,46 @@ pub struct Caret {
     pub height: f32,
 }
 
+/// Colour pictures of `emojis`, `size` device pixels each: Slint's software renderer has no
+/// colour fonts. All of one call share a page, as building one takes longest.
+pub fn emoji_images(emojis: &[&str], size: u32) -> Vec<Image> {
+    const COLUMNS: u32 = 16;
+    if emojis.is_empty() {
+        return Vec::new();
+    }
+    let (w, h) = (COLUMNS * size, (emojis.len() as u32).div_ceil(COLUMNS) * size);
+    let mut cells = String::new();
+    for emoji in emojis {
+        cells.push_str("<span>");
+        tiptap_dom::escape_text(emoji, &mut cells);
+        cells.push_str("</span>");
+    }
+    let html = format!(
+        "<!doctype html><html><head><style>html,body{{margin:0}}div{{display:flex;flex-wrap:wrap;width:{w}px}}\
+         span{{display:block;width:{size}px;height:{size}px;overflow:hidden;text-align:center;\
+         font:{}px/{size}px 'Segoe UI Emoji'}}</style></head><body><div>{cells}</div></body></html>",
+        size * 3 / 4
+    );
+    let mut doc = HtmlDocument::from_html(&html, DocumentConfig::default());
+    doc.set_viewport(Viewport::new(w, h, 1., ColorScheme::Light));
+    doc.resolve(0.);
+    let mut pixels = Vec::new();
+    let doc = &mut *doc;
+    VelloCpuImageRenderer::new(w, h).render_to_vec(|scene| blitz_paint::paint_scene(scene, doc, 1., w, h, 0, 0), &mut pixels);
+    let line = size as usize * 4;
+    (0..emojis.len() as u32)
+        .map(|i| {
+            let start = ((i / COLUMNS * size * w + i % COLUMNS * size) * 4) as usize;
+            let mut cell = SharedPixelBuffer::<Rgba8Pixel>::new(size, size);
+            for (y, row) in cell.make_mut_bytes().chunks_exact_mut(line).enumerate() {
+                let from = start + y * w as usize * 4;
+                row.copy_from_slice(&pixels[from..from + line]);
+            }
+            Image::from_rgba8(cell)
+        })
+        .collect()
+}
+
 /// The DOM nodes standing for one top-level block of the note.
 struct Top {
     /// One for an editable block; a read-only one can have several, or none.
@@ -107,8 +147,8 @@ pub struct Place {
     pub upstream: bool,
 }
 
-/// The input method's pending text: block and range.
-pub type Composing = Option<(BlockId, usize, usize)>;
+/// What is marked in the text of which block.
+pub type Notes = HashMap<BlockId, Vec<Note>>;
 
 pub struct BlitzView {
     doc: HtmlDocument,
@@ -117,6 +157,7 @@ pub struct BlitzView {
     /// The blocks as shown, and their nodes.
     shown: Nodes,
     tops: Vec<Top>,
+    notes: Notes,
     /// The element of every editable block, at any depth.
     elements: HashMap<BlockId, NodeId>,
     /// The rule or picture shown as selected.
@@ -138,6 +179,8 @@ pub struct BlitzView {
     width: f32,
     height: f32,
     scale: f32,
+    /// The window's scale, which the pane's scrollbar keeps when the note is zoomed.
+    bar_scale: f32,
     css_height: f32,
     /// Whether the pane shows its vertical scrollbar (content taller than the pane).
     bar: bool,
@@ -182,6 +225,7 @@ impl BlitzView {
             root,
             shown: Vec::new(),
             tops: Vec::new(),
+            notes: Notes::new(),
             elements: HashMap::new(),
             marked: None,
             trailing: None,
@@ -195,6 +239,7 @@ impl BlitzView {
             width: 0.,
             height: 0.,
             scale: 1.,
+            bar_scale: 1.,
             css_height: 0.,
             bar: false,
             bar_hover: None,
@@ -219,7 +264,7 @@ impl BlitzView {
         } else {
             // The parser rearranged something: build block by block and see what each makes.
             view.doc.mutate().remove_and_drop_all_children(root);
-            view.show(blocks, None);
+            view.show(blocks, Notes::new());
         }
         view
     }
@@ -285,7 +330,7 @@ impl BlitzView {
     }
 
     /// Creates the nodes of `block` in `parent`, in front of `before`.
-    fn build(&mut self, parent: NodeId, block: &Block, before: Option<NodeId>, composing: Composing) -> Top {
+    fn build(&mut self, parent: NodeId, block: &Block, before: Option<NodeId>) -> Top {
         let (html, _) = block.html();
         let nodes = self.create(&html);
         let mut mutator = self.doc.mutate();
@@ -295,11 +340,9 @@ impl BlitzView {
         }
         drop(mutator);
         let top = self.adopt(block, &html, nodes);
-        if let Some((id, from, to)) = composing {
-            let inside = leaves_of(block).into_iter().find(|b| b.id == id && b.kind.is_text());
-            if let Some((leaf, node)) = inside.zip(self.elements.get(&id).copied()) {
-                let target = self.text_element(leaf, node);
-                self.doc.mutate().set_inner_html(target, &leaf.inner_html(Some((from, to))));
+        if !self.notes.is_empty() {
+            for leaf in leaves_of(block).into_iter().filter(|b| b.kind.is_text()) {
+                self.annotate(leaf);
             }
         }
         self.new_pictures |= html.contains("<figure");
@@ -307,6 +350,14 @@ impl BlitzView {
             self.marked = None;
         }
         top
+    }
+
+    /// Shows the notes of a text block that is shown without.
+    fn annotate(&mut self, leaf: &Block) {
+        if let Some((notes, node)) = self.notes.get(&leaf.id).zip(self.elements.get(&leaf.id)) {
+            let (target, html) = (self.text_element(leaf, *node), leaf.inner_html(notes));
+            self.doc.mutate().set_inner_html(target, &html);
+        }
     }
 
     fn discard(&mut self, block: &Block, top: Top) {
@@ -334,15 +385,35 @@ impl BlitzView {
 
     /// Shows `blocks`, changing only what differs from what is shown now. The selection has to
     /// be set again afterwards.
-    pub fn show(&mut self, blocks: &[Arc<Block>], composing: Composing) {
+    pub fn show(&mut self, blocks: &[Arc<Block>], notes: Notes) {
         let old = std::mem::replace(&mut self.shown, blocks.to_vec());
-        if old.len() == blocks.len() && old.iter().zip(blocks).all(|(a, b)| Arc::ptr_eq(a, b)) {
+        let same = old.len() == blocks.len() && old.iter().zip(blocks).all(|(a, b)| Arc::ptr_eq(a, b));
+        if same && self.notes == notes {
             return;
         }
         self.stale = true;
-        let tops = std::mem::take(&mut self.tops);
-        self.tops = self.sync(self.root, &old, tops, blocks, self.trailing, composing);
-        self.fit_trailing();
+        let before = std::mem::replace(&mut self.notes, notes);
+        if !same {
+            let tops = std::mem::take(&mut self.tops);
+            self.tops = self.sync(self.root, &old, tops, blocks, self.trailing);
+            self.fit_trailing();
+        }
+        // Blocks that did not change themselves.
+        let gone = before.keys().filter(|id| !self.notes.contains_key(id)).copied().collect::<Vec<_>>();
+        let new = self.notes.iter().filter(|(id, n)| before.get(id) != Some(n)).map(|(id, _)| *id).collect::<Vec<_>>();
+        for id in gone.into_iter().chain(new) {
+            let Some(leaf) = find(blocks, id).map(|path| at(blocks, &path).clone()) else { continue };
+            let Some(node) = self.elements.get(&id).copied().filter(|_| leaf.kind.is_text()) else { continue };
+            let html = leaf.inner_html(self.notes.get(&id).map_or(&[], Vec::as_slice));
+            let target = self.text_element(&leaf, node);
+            self.doc.mutate().set_inner_html(target, &html);
+        }
+    }
+
+    /// Shows `notes` on the blocks that are shown now.
+    pub fn show_notes(&mut self, notes: Notes) {
+        let blocks = self.shown.clone();
+        self.show(&blocks, notes);
     }
 
     /// Turns the nodes of `old` into those of `new`; `after` is the node that follows them all.
@@ -353,7 +424,6 @@ impl BlitzView {
         tops: Vec<Top>,
         new: &[Arc<Block>],
         after: Option<NodeId>,
-        composing: Composing,
     ) -> Vec<Top> {
         let start = old.iter().zip(new).take_while(|(a, b)| Arc::ptr_eq(a, b)).count();
         let end = old[start..].iter().rev().zip(new[start..].iter().rev()).take_while(|(a, b)| Arc::ptr_eq(a, b)).count();
@@ -368,10 +438,10 @@ impl BlitzView {
                     self.discard(block, top);
                 }
                 let (was, top) = middle.pop_front().unwrap();
-                result.push(self.update(parent, was, top, block, composing));
+                result.push(self.update(parent, was, top, block));
             } else {
                 let before = middle.iter().find_map(|(_, t)| t.nodes.first()).copied().or(after);
-                result.push(self.build(parent, block, before, composing));
+                result.push(self.build(parent, block, before));
             }
         }
         for (block, top) in middle {
@@ -382,7 +452,7 @@ impl BlitzView {
     }
 
     /// Turns the nodes of `old` into those of `new`, a later state of the same block.
-    fn update(&mut self, parent: NodeId, old: &Block, top: Top, new: &Block, composing: Composing) -> Top {
+    fn update(&mut self, parent: NodeId, old: &Block, top: Top, new: &Block) -> Top {
         let Some(node) = top.nodes.first().copied().filter(|_| new.editable() && old.editable()) else {
             return top;
         };
@@ -395,19 +465,19 @@ impl BlitzView {
         // The column widths of a table are written in front of its rows.
         let columns = matches!(new.kind, Kind::Table { .. }) && old.frame().0 != new.frame().0;
         if old.kind != new.kind || columns {
-            let built = self.build(parent, new, Some(node), composing);
+            let built = self.build(parent, new, Some(node));
             self.discard(old, top);
             return built;
         }
         self.elements.insert(new.id, node);
         if new.kind.is_text() {
-            let range = composing.filter(|c| c.0 == new.id).map(|c| (c.1, c.2));
             let target = self.text_element(new, node);
-            self.doc.mutate().set_inner_html(target, &new.inner_html(range));
+            let html = new.inner_html(self.notes.get(&new.id).map_or(&[], Vec::as_slice));
+            self.doc.mutate().set_inner_html(target, &html);
         } else if new.kind.container() {
             let holder = self.holder(old, node);
             let tops = self.children(holder).into_iter().map(|n| Top { nodes: vec![n], needs_trailing: false }).collect();
-            self.sync(holder, &old.children, tops, &new.children, None, composing);
+            self.sync(holder, &old.children, tops, &new.children, None);
         }
         top
     }
@@ -514,7 +584,7 @@ impl BlitzView {
     }
 
     fn bar_px(&self) -> u32 {
-        if self.bar { blitz_paint::scrollbar_thickness_px(self.scale as f64) } else { 0 }
+        if self.bar { blitz_paint::scrollbar_thickness_px(self.bar_scale as f64) } else { 0 }
     }
 
     /// The document viewport in device pixels: the pane minus the scrollbar, whose thickness
@@ -569,14 +639,34 @@ impl BlitzView {
         }
     }
 
+    #[cfg(test)]
     pub fn set_viewport(&mut self, width: f32, height: f32, scale: f32) {
-        if (self.width, self.height, self.scale) == (width, height, scale) {
+        self.set_zoomed_viewport(width, height, scale, 1.);
+    }
+
+    /// A pane of `width` x `height` logical px. All other coordinates of this view are those
+    /// divided by `zoom`.
+    pub fn set_zoomed_viewport(&mut self, width: f32, height: f32, scale: f32, zoom: f32) {
+        let (width, height, bar_scale, scale) = (width / zoom, height / zoom, scale, scale * zoom);
+        if (self.width, self.height, self.scale, self.bar_scale) == (width, height, scale, bar_scale) {
             return;
         }
-        (self.width, self.height, self.scale) = (width, height, scale);
+        (self.width, self.height, self.scale, self.bar_scale) = (width, height, scale, bar_scale);
         self.apply_viewport();
         self.fit_scrollbar();
         self.scroll_by(0.);
+    }
+
+    /// Takes over the size and scroll position of the view this one replaces.
+    pub fn replaces(&mut self, old: &BlitzView) {
+        self.set_zoomed_viewport(old.width * old.scale / old.bar_scale, old.height * old.scale / old.bar_scale, old.bar_scale, old.scale / old.bar_scale);
+        self.set_css_viewport_height(old.css_height);
+        self.scroll_by(old.scroll_y);
+    }
+
+    /// Whether some pictures could not be shown.
+    pub fn misses_images(&self) -> bool {
+        !self.bad_images.is_empty()
     }
 
     /// Debug aid: document-space boxes of the elements matching `selector`, one per line, for
@@ -637,6 +727,7 @@ impl BlitzView {
                 let (_, h) = self.physical();
                 let visible = self.height as f64;
                 let extent = (self.content_height() - self.height).max(0.) as f64;
+                let scale = self.bar_scale as f64;
                 let g = blitz_paint::axis_geometry(scale, 0., h as f64, visible, extent, self.scroll_y as f64);
                 Some((g, (visible, extent), h as f64))
             }
@@ -847,6 +938,7 @@ impl BlitzView {
             )
         });
         let pane_state = self.bar_state(BarTarget::Pane);
+        let bar_scale = self.bar_scale as f64;
         let renderer = match &mut self.renderer {
             Some((renderer, rw, rh)) if (*rw, *rh) == (w, h) => renderer,
             slot => &mut slot.insert((VelloCpuImageRenderer::new(w, h), w, h)).0,
@@ -861,7 +953,7 @@ impl BlitzView {
                 blitz_paint::paint_scene(scene, doc, scale, doc_w, h, 0, 0);
                 if let Some((rect, visible, extent, offset)) = bar {
                     blitz_paint::paint_vertical_scrollbar(
-                        scene, scale, rect, visible, extent, offset, pane_state,
+                        scene, bar_scale, rect, visible, extent, offset, pane_state,
                     );
                 }
             },
@@ -1196,7 +1288,7 @@ impl BlitzView {
     /// Debug aid: compares every block's box with that on a page built from `blocks` anew.
     pub fn compare(&mut self, blocks: &[Arc<Block>]) -> Option<String> {
         let mut fresh = Self::new(blocks, None);
-        fresh.set_viewport(self.width, self.height, self.scale);
+        fresh.set_zoomed_viewport(self.width, self.height, self.scale, 1.);
         fresh.set_css_viewport_height(self.css_height);
         let (mine, wanted) = (self.boxes(), fresh.boxes());
         if mine.len() != wanted.len() {

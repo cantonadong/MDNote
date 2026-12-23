@@ -202,6 +202,11 @@ export component Sidebar inherits Rectangle {
     callback row-drag-end(string, length, length);
     callback row-drag-cancel();
 
+    // Where the rows are: from `rows-y` down to `rows-bottom`, 28px each, moved by `rows-scroll`.
+    out property <length> rows-y: 66px;
+    out property <length> rows-bottom: root.height - 44px;
+    out property <length> rows-scroll;
+
     property <length> resize-start-x;
     property <length> resize-start-width;
     property <bool> drag-armed: false;
@@ -424,6 +429,8 @@ export component Sidebar inherits Rectangle {
 
             if !root.root-loading && root.rows.length > 0: ListView {
                 vertical-stretch: 1;
+                init => { root.rows-scroll = 0px; }
+                scrolled => { root.rows-scroll = self.content-y; }
 
                 for row in root.rows: Rectangle {
                     property <length> indent: 8px + row.depth * 16px;
@@ -625,7 +632,8 @@ export component Sidebar inherits Rectangle {
                         }
 
                         if row.is-renaming || row.is-new-entry: VerticalLayout {
-                            horizontal-stretch: 1;
+                            // Beside the arrow and the icon.
+                            width: max(40px, parent.width - indent - 48px);
                             alignment: center;
 
                             Rectangle {
