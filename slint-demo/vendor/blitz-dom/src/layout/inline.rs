@@ -500,7 +500,9 @@ impl LayoutPassState<'_> {
         let pbw = container_pb.horizontal_components().sum() * scale;
         let width = known_dimensions
             .width
-            .map(|w| (w * scale) - pbw)
+            // MDNote: in Chromium's units of 1/64 px, or an error in the last digit breaks a line that
+            // just fits.
+            .map(|w| (((w * scale) - pbw) * 64.0).round() / 64.0)
             .unwrap_or_else(|| {
                 // TODO: Cache content widths.
                 //

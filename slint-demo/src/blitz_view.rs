@@ -29,9 +29,10 @@ pub struct BarHit {
     pub target: BarTarget,
     pub part: ScrollbarPart,
 }
-use crate::blocks::{Block, BlockId, CHIP, Kind, Nodes, Note, at, find, leaves_of, visible};
+use crate::blocks::{Block, BlockId, CHIP, Kind, Nodes, Note, at, find, leaves, leaves_of, visible};
 use crate::image_net::{ImageLoader, RedrawShell};
 use crate::tiptap_dom;
+use mdnote_core::table::Map;
 use blitz_dom::{DocumentConfig, LocalName, NodeId, Point, QualName, local_name, node::TextLayout, ns};
 use blitz_html::HtmlDocument;
 use blitz_traits::shell::{ColorScheme, Viewport};
@@ -83,6 +84,23 @@ pub struct Area {
     pub width: f32,
     pub height: f32,
 }
+
+/// A table's grid in view coordinates.
+#[derive(Clone, Debug)]
+pub struct TableShape {
+    /// The lines between columns, the generated one included, and between rows.
+    pub xs: Vec<f32>,
+    pub ys: Vec<f32>,
+    /// Between these it is seen; the rest is scrolled away.
+    pub left: f32,
+    pub right: f32,
+    pub outer: Area,
+    pub scroll: f32,
+    pub max_scroll: f32,
+}
+
+/// The least width of a cell.
+const CELL: f32 = 50.;
 
 /// What a link in the text leads to.
 #[derive(Clone, Debug, PartialEq)]
@@ -182,6 +200,10 @@ pub struct BlitzView {
     elements: HashMap<BlockId, NodeId>,
     /// The rule or picture shown as selected.
     marked: Option<BlockId>,
+    /// How wide the cells of tables have to be and would like to be.
+    natural: HashMap<BlockId, (Arc<Block>, Option<(f32, f32)>)>,
+    /// Other widths for the columns of a table, while one is dragged.
+    sized: Option<(BlockId, Vec<u32>)>,
 
     /// The element under the pointer that looks different there.
     hovered: Option<NodeId>,
@@ -252,6 +274,8 @@ impl BlitzView {
             notes: Notes::new(),
             elements: HashMap::new(),
             marked: None,
+            sized: None,
+            natural: HashMap::new(),
 
             hovered: None,
             trailing: None,
@@ -491,9 +515,26 @@ impl BlitzView {
             }
         }
         // The column widths of a table are written in front of its rows.
-        let columns = matches!(new.kind, Kind::Table { .. }) && old.frame().0 != new.frame().0;
-        if old.kind != new.kind || columns {
+        let table = matches!(new.kind, Kind::Table { .. });
+        let columns = table && old.frame().0 != new.frame().0;
+        // Blitz puts a table's cells on their grid when it first sees the table.
+        fn same_grid(a: &Block, b: &Block) -> bool {
+            let mut both = a.children.iter().zip(&b.children);
+            a.children.len() == b.children.len()
+                && both.all(|(a, b)| Arc::ptr_eq(a, b) || (a.id == b.id && (a.kind == b.kind) && same_cells(a, b)))
+        }
+        fn same_cells(a: &Block, b: &Block) -> bool {
+            let mut both = a.children.iter().zip(&b.children);
+            a.children.len() == b.children.len() && both.all(|(a, b)| a.id == b.id && a.kind == b.kind)
+        }
+        if old.kind != new.kind || columns || (table && !same_grid(old, new)) {
             let built = self.build(parent, new, Some(node));
+            let scroll = self.doc.get_node(node).map(|n| *n.scroll_offset());
+            if let Some((scroll, new)) = scroll.zip(built.nodes.first()).filter(|_| table)
+                && let Some(new) = self.doc.get_node_mut(*new)
+            {
+                *new.scroll_offset_mut() = scroll;
+            }
             self.discard(old, top);
             return built;
         }
@@ -604,13 +645,129 @@ impl BlitzView {
             return;
         }
         self.doc.resolve(self.started.elapsed().as_secs_f64());
-        if self.mark_invalid_images() {
+        // Both, not only the first that applies.
+        if self.mark_invalid_images() | self.widen_tables() {
             self.doc.resolve(self.started.elapsed().as_secs_f64());
         }
-        self.fit_scrollbar();
+        if self.fit_scrollbar() && self.widen_tables() {
+            self.doc.resolve(self.started.elapsed().as_secs_f64());
+        }
         self.scroll_by(0.);
     }
 
+    /// How wide a cell with its padding and one line has to be and would like to be; `None` if
+    /// there is more in it than text.
+    fn cell_width(&self, cell: &Block) -> Option<(f32, f32)> {
+        let node = *self.elements.get(&cell.id)?;
+        let padding = self.doc.get_node(node)?.final_layout().padding.right;
+        let left = self.extent(node, false).0;
+        let mut widest = (0f32, 0f32);
+        for leaf in leaves(&cell.children).into_iter().filter(|l| l.kind != Kind::Rule) {
+            let (text, x, _) = self.text_of(leaf).filter(|_| !matches!(leaf.kind, Kind::Code(_)))?;
+            let (wanted, scale) = (text.layout.calculate_content_widths(), text.layout.scale());
+            widest.0 = widest.0.max(x - left + wanted.min.ceil() / scale);
+            widest.1 = widest.1.max(x - left + wanted.max.ceil() / scale);
+        }
+        let whole = |width: f32| ((width + padding + 1.) * self.scale).ceil() / self.scale;
+        Some((whole(widest.0).max(CELL), whole(widest.1).max(CELL)))
+    }
+
+    /// The columns of a table as wide as set, or else as what is in them.
+    fn natural_columns(&mut self, table: &Block, set: &[Option<u32>]) -> Option<Vec<f32>> {
+        let map = Map::new(&crate::tables::grid(table));
+        let index = matches!(table.kind, Kind::Table { index: true, .. });
+        let mut widths: Vec<f32> = set.iter().map(|w| w.map_or(0., |w| w as f32)).collect();
+        let mut spans = Vec::new();
+        for (y, row) in table.children.iter().enumerate() {
+            for (i, cell) in row.children.iter().enumerate() {
+                let known = self.natural.get(&cell.id).filter(|(of, _)| Arc::ptr_eq(of, cell)).map(|k| k.1);
+                let width = known.unwrap_or_else(|| {
+                    let width = self.cell_width(cell);
+                    self.natural.insert(cell.id, (cell.clone(), width));
+                    width
+                })?;
+                let rect = map.find_cell((y, i))?;
+                let (at, span) = (rect.left, rect.right - rect.left);
+                match span {
+                    // The generated one has its own rule.
+                    1 if index && at == 0 => widths[0] = widths[0].max(40.),
+                    1 if set.get(at)?.is_none() => widths[at] = widths[at].max(width.1),
+                    1 => widths[at] = widths[at].max(width.0),
+                    _ => spans.push((at..rect.right, width.1)),
+                }
+            }
+        }
+        // What a cell over several columns still lacks, they share.
+        for (span, width) in spans {
+            let free: Vec<usize> = span.clone().filter(|x| set.get(*x) == Some(&None)).collect();
+            let lacks = width - widths.get(span)?.iter().sum::<f32>();
+            for x in free.iter().filter(|_| lacks > 0.) {
+                widths[*x] += (lacks / free.len() as f32 * self.scale).ceil() / self.scale;
+            }
+        }
+        Some(widths)
+    }
+
+    /// Tables wider than the text column use the whole pane, ones with set columns at least that
+    /// column, and others what is in them; returns whether one changed. The old rules
+    /// (.wide-table-wrapper and the tables' min-width) mix percentages with the width of the
+    /// pane, which Blitz keeps dangling pointers for, and it would squeeze the others into the
+    /// text column, so the numbers are put in here.
+    fn widen_tables(&mut self) -> bool {
+        fn collect(blocks: &[Arc<Block>], out: &mut Vec<Arc<Block>>) {
+            for block in blocks {
+                match block.kind {
+                    Kind::Table { .. } => out.push(block.clone()),
+                    _ => collect(&block.children, out),
+                }
+            }
+        }
+        let mut tables = Vec::new();
+        collect(&self.shown, &mut tables);
+        let pane = self.width();
+        let mut styles: Vec<(NodeId, String)> = Vec::new();
+        for block in tables {
+            let id = block.id;
+            let Some(wrapper) = self.elements.get(&id).copied() else { continue };
+            let Some(table) = self.children(wrapper).first().copied() else { continue };
+            let Some(holder) = self.doc.get_node(wrapper).and_then(|n| self.doc.get_node(n.parent?)) else { continue };
+            let (layout, (from, to)) = (holder.final_layout(), self.extent(holder.id, false));
+            let from = from + layout.padding.left + layout.border.left;
+            let room = to - layout.padding.right - layout.border.right - from;
+            let live = self.sized.as_ref().filter(|s| s.0 == id).map(|s| s.1.iter().map(|w| Some(*w)).collect());
+            let set: Vec<Option<u32>> = live.unwrap_or_else(|| crate::tables::columns(&block));
+            let mut width = self.extent(table, false);
+            let known: Option<Vec<f32>> = set.iter().map(|w| w.map(|w| w as f32)).collect();
+            let full = known.is_some();
+            let columns = self.natural_columns(&block, &set).or(known);
+            if let Some(mut widths) = columns.filter(|w| !w.is_empty()) {
+                let stretch = (room - 1.) / widths.iter().sum::<f32>();
+                if full && stretch > 1. {
+                    widths.iter_mut().for_each(|w| *w *= stretch);
+                }
+                width = (0., widths.iter().sum::<f32>() + 1.);
+                styles.push((table, format!("width: {}px;", width.1)));
+                let columns = self.children(table).first().map(|group| self.children(*group)).unwrap_or_default();
+                // The lines are counted apart from the columns, as in `table_open`.
+                styles.extend(columns.into_iter().zip(widths.iter().map(|w| format!("width: {}px;", w - 1.))));
+            }
+            let wide = width.1 - width.0 > 1000.;
+            let style = format!(
+                "width: {pane}px; max-width: {pane}px; margin-left: {}px; margin-right: 0px; \
+                 padding-left: {from}px; padding-right: 36px; box-sizing: border-box;",
+                -from
+            );
+            styles.push((wrapper, if wide { style } else { String::new() }));
+        }
+        let now = |node| self.doc.get_node(node).and_then(|n| n.attr(local_name!("style"))).unwrap_or("");
+        styles.retain(|(node, style)| now(*node) != style);
+        let name = QualName::new(None, ns!(), LocalName::from("style"));
+        let mut mutator = self.doc.mutate();
+        for (node, style) in &styles {
+            mutator.set_attribute(*node, name.clone(), style);
+        }
+        !styles.is_empty()
+    }
 
     /// Something was loaded for the page.
     pub fn invalidate(&mut self) {
@@ -713,8 +870,9 @@ impl BlitzView {
         }
         (self.width, self.height, self.scale, self.bar_scale) = (width, height, scale, bar_scale);
         self.apply_viewport();
-        self.fit_scrollbar();
-        self.scroll_by(0.);
+        // Tables may be as wide as the pane.
+        self.stale = true;
+        self.layout();
     }
 
     /// Takes over the size and scroll position of the view this one replaces.
@@ -1183,13 +1341,97 @@ impl BlitzView {
         })
     }
 
+    #[cfg(test)]
+    /// The lines of every text block.
+    pub fn lines(&mut self) -> Vec<(String, usize)> {
+        self.layout();
+        let lines = |b: &&Block| Some((b.text.text(), self.text_of(b)?.0.layout.len()));
+        self.shown.iter().flat_map(|b| leaves_of(b)).filter_map(|b| lines(&b)).collect()
+    }
+
     /// The table itself, without what is around it.
     pub fn table_area(&mut self, id: BlockId) -> Option<Area> {
         self.layout();
         let table = self.children(*self.elements.get(&id)?).first().copied()?;
-        let mut area = self.element_area(table);
-        area.x -= self.table_scroll(id);
-        Some(area)
+        Some(self.element_area(table))
+    }
+
+    /// Where the lines of a table are.
+    pub fn table_shape(&mut self, id: BlockId) -> Option<TableShape> {
+        self.layout();
+        let table = self.block(id).filter(|b| matches!(b.kind, Kind::Table { .. }))?;
+        let map = Map::new(&crate::tables::grid(table));
+        let (mut xs, mut ys) = (vec![f32::NAN; map.width + 1], vec![f32::NAN; map.height + 1]);
+        for (y, row) in table.children.iter().enumerate() {
+            for (i, cell) in row.children.iter().enumerate() {
+                let (Some(rect), Some(node)) = (map.find_cell((y, i)), self.elements.get(&cell.id)) else { continue };
+                let area = self.element_area(*node);
+                // The line before a cell is not part of it here.
+                xs[rect.left] = area.x - 1.;
+                ys[rect.top] = area.y - 1.;
+                for (edges, at, end) in [(&mut xs, rect.right, area.x + area.width), (&mut ys, rect.bottom, area.y + area.height)] {
+                    if edges[at].is_nan() {
+                        edges[at] = end;
+                    }
+                }
+            }
+        }
+        // Lines that are inside merged cells everywhere.
+        for edges in [&mut xs, &mut ys] {
+            if edges.len() < 2 || edges[0].is_nan() || edges[edges.len() - 1].is_nan() {
+                return None;
+            }
+            for i in 1..edges.len() {
+                if edges[i].is_nan() {
+                    let next = (i + 1..edges.len()).find(|n| !edges[*n].is_nan())?;
+                    edges[i] = edges[i - 1] + (edges[next] - edges[i - 1]) / (next - i + 1) as f32;
+                }
+            }
+        }
+        let node = self.doc.get_node(*self.elements.get(&id)?)?;
+        let (outer, layout) = (self.element_area(node.id), node.final_layout());
+        Some(TableShape {
+            xs,
+            ys,
+            left: outer.x,
+            right: outer.x + outer.width - layout.padding.right,
+            outer,
+            scroll: self.table_scroll(id),
+            max_scroll: layout.scroll_width().max(0.),
+        })
+    }
+
+    /// How wide every cell of a table would like to be, by its place on the grid.
+    pub fn cell_widths(&mut self, id: BlockId) -> HashMap<(usize, usize), f64> {
+        self.layout();
+        let Some(table) = self.block(id) else { return HashMap::new() };
+        let map = Map::new(&crate::tables::grid(table));
+        let mut widths = HashMap::new();
+        for (y, row) in table.children.iter().enumerate() {
+            for (i, cell) in row.children.iter().enumerate() {
+                let (Some(rect), Some(node)) = (map.find_cell((y, i)), self.elements.get(&cell.id)) else { continue };
+                // Pictures and the like stay as they are.
+                let width = self.cell_width(cell).map_or_else(|| self.element_area(*node).width, |w| w.1);
+                widths.insert((rect.top, rect.left), width.ceil() as f64);
+            }
+        }
+        widths
+    }
+
+    /// Shows other widths for the columns of a table, or those it has.
+    pub fn size_columns(&mut self, sized: Option<(BlockId, Vec<u32>)>) {
+        self.sized = sized;
+        self.stale = true;
+    }
+
+    pub fn scroll_table(&mut self, id: BlockId, offset: f32) {
+        if let Some(node) = self.elements.get(&id).copied() {
+            self.scroll_bar_by(BarTarget::Node(node, false), offset - self.table_scroll(id));
+        }
+    }
+
+    pub fn width(&self) -> f32 {
+        self.doc_physical().0 as f32 / self.scale
     }
 
     /// How far a table is scrolled sideways.

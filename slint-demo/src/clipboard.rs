@@ -12,7 +12,10 @@ use crate::{
     tiptap_dom::{self, is_space},
 };
 use ego_tree::NodeRef;
-use mdnote_core::linkify::{address, find_links};
+use mdnote_core::{
+    linkify::{address, find_links},
+    table::Rect,
+};
 use pulldown_cmark::{Event, html};
 use scraper::{ElementRef, Html, Node};
 use std::{collections::HashMap, sync::Arc};
@@ -186,6 +189,16 @@ impl Document {
         Some(self.clip(&self.blocks, &spans, (false, false)))
     }
 
+    /// A rectangle of a table's cells.
+    pub fn copy_cells(&self, table: BlockId, rect: Rect) -> Option<Clip> {
+        let old = self.find(table)?;
+        let part = self.from_grid(old, tables::grid(old).copy_table(rect)?);
+        let slice = Slice { blocks: vec![self.numbered(&part)], open: (false, false) };
+        let pictures = leaves_of(&part).iter().any(|l| l.kind.atom());
+        let html = if pictures { slice.html() } else { String::new() };
+        Some(Clip { text: tables::tsv(&part, |cell| plain(cell, 0)), html, slice })
+    }
+
     fn clip(&self, holder: &[Arc<Block>], spans: &HashMap<BlockId, (usize, usize)>, open: (bool, bool)) -> Clip {
         // Parts of a toggle or of columns are ordinary blocks elsewhere.
         let free = |blocks: Nodes| -> Nodes {
@@ -204,8 +217,8 @@ impl Document {
         Clip { text: plain(&free(cut(holder, spans, true)), 0), html, slice }
     }
 
-    /// Replaces the selection with `slice`.
-    pub fn paste(&self, selection: Selection, slice: &Slice) -> Result<Revision, ReadOnly> {
+    /// The blocks of `slice`, for this document.
+    fn fresh(&self, slice: &Slice) -> Nodes {
         let mut nodes: Nodes = Vec::new();
         for block in &slice.blocks {
             if block.kind == Kind::Opaque {
@@ -214,15 +227,35 @@ impl Document {
                 nodes.push(self.numbered(block));
             }
         }
+        nodes
+    }
+
+    fn cells_of(&self, slice: &Slice) -> Option<tables::Grid> {
+        let mut source = tables::grid(&self.numbered(slice.table()?));
+        self.with_content(|content| source.fix_tables(content));
+        Some(source)
+    }
+
+    /// Fills a rectangle of cells with cells, or each of them with something else.
+    pub fn paste_cells(&self, table: BlockId, rect: Rect, slice: &Slice) -> Result<Option<Revision>, ReadOnly> {
+        let source = self.cells_of(slice).unwrap_or_else(|| {
+            let cell = mdnote_core::table::Cell { content: self.fresh(slice), ..Default::default() };
+            tables::Grid { rows: vec![vec![cell]], ..Default::default() }
+        });
+        let at = (rect.top, rect.left);
+        self.change_table(table, |grid, content| (grid.paste_selection(rect, &source, content), Some(at)))
+    }
+
+    /// Replaces the selection with `slice`.
+    pub fn paste(&self, selection: Selection, slice: &Slice) -> Result<Revision, ReadOnly> {
+        let mut nodes = self.fresh(slice);
         if nodes.is_empty() {
             return Ok(self.unchanged(selection));
         }
         // Cells go into cells.
-        if let Some(source) = slice.table()
-            && let Some((table, rect)) = self.cell_rect(selection.focus.block)
+        if let Some((table, rect)) = self.cell_rect(selection.focus.block)
+            && let Some(source) = self.cells_of(slice)
         {
-            let mut source = tables::grid(&self.numbered(source));
-            self.with_content(|content| source.fix_tables(content));
             let at = (rect.top, rect.left);
             let done = self.change_table(table, |grid, content| (grid.paste(at, &source, content), Some(at)))?;
             return done.ok_or(ReadOnly);
@@ -950,6 +983,28 @@ mod tests {
         let all = document.copy_rows(document.blocks[0].id, document.blocks[0].id).unwrap();
         assert_eq!((all.text.as_str(), all.html.as_str()), ("a\tb\t\r\n1\tx\ty\r\n\tz\tw", ""));
         assert_eq!(copied("| a | b⟦b |\n| --- | --- |\n| 1 | 2 |\n\n后⟧文").text, "b\r\n1\t2\n后");
+    }
+
+    #[test]
+    fn rectangles_of_cells() {
+        let mut document = Document::parse("| a | b | c |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n| 4 | 5 | 6 |\n".into());
+        let table = document.blocks[0].id;
+        let rect = |top, left, bottom, right| Rect { top, left, bottom, right };
+        let clip = document.copy_cells(table, rect(1, 0, 3, 2)).unwrap();
+        assert_eq!((clip.text.as_str(), clip.html.as_str()), ("1\t2\r\n4\t5", ""));
+        let revision = document.paste_cells(table, rect(0, 1, 2, 3), &clip.slice).unwrap().unwrap();
+        document.commit(revision, false);
+        let saved = crate::markdown_out::serialize(&document).unwrap();
+        assert_eq!(saved, "| a | 1 | 2 |\n| --- | --- | --- |\n| 1 | 4 | 5 |\n| 4 | 5 | 6 |\n");
+        // Something else fills every cell, with blocks of their own.
+        let revision = document.paste_cells(table, rect(1, 0, 3, 2), &parse_text("x **y**")).unwrap().unwrap();
+        document.commit(revision, false);
+        let saved = crate::markdown_out::serialize(&document).unwrap();
+        assert_eq!(saved.matches("x **y** | x **y**").count(), 2, "{saved}");
+        let mut ids: Vec<BlockId> = leaves(&document.blocks).iter().map(|l| l.id).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 9);
     }
 
     #[test]

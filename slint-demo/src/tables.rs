@@ -7,7 +7,10 @@ use crate::{
     tiptap_dom::escape_attr,
 };
 use mdnote_core::table::{Cell, Content, Coord, Map, Rect, Table};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 /// The heading of the generated column.
 const INDEX_LABEL: &str = "序号";
@@ -71,6 +74,7 @@ impl Document {
             }
         }
         let mut used = vec![false; old.children.len()];
+        let mut seen = HashSet::new();
         let kind = Kind::Table {
             header_row: grid.show_header_row,
             header_column: grid.show_header_column,
@@ -91,6 +95,10 @@ impl Document {
                         align: cell.align,
                     };
                     let mut content = cell.content;
+                    // Pasted into several cells.
+                    if content.first().is_some_and(|first| !seen.insert(first.id)) {
+                        content = content.iter().map(|b| self.numbered(b)).collect();
+                    }
                     if content.is_empty() {
                         content.push(self.block(Kind::Paragraph, Rich::default(), Vec::new()));
                     }
@@ -206,7 +214,7 @@ pub(crate) fn fixed(document: &Document, table: &Block) -> Option<Grid> {
 }
 
 /// The width of every column, as far as they are set.
-fn columns(table: &Block) -> Vec<Option<u32>> {
+pub fn columns(table: &Block) -> Vec<Option<u32>> {
     let cells = table.children.first().map_or(&[][..], |row| &row.children);
     let mut out = Vec::new();
     for cell in cells {

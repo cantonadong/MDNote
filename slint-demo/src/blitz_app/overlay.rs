@@ -109,6 +109,7 @@ pub struct Overlay {
     pub origin: Option<Selection>,
     /// The selection and text the slash menu has seen.
     seen: Option<(Selection, u64)>,
+    pub table: Tabling,
 }
 
 impl Default for Overlay {
@@ -126,6 +127,7 @@ impl Default for Overlay {
             unit: Unit::Character,
             origin: None,
             seen: None,
+            table: Tabling::default(),
         }
     }
 }
@@ -258,6 +260,9 @@ impl State {
     /// The keys an open slash menu takes, and Escape; returns whether it was one.
     pub fn overlay_key(&mut self, logical: &Key) -> bool {
         self.track();
+        if self.cell_key(logical) {
+            return true;
+        }
         if let Some(slash) = &mut self.over.slash {
             let count = slash.items.len().max(1);
             match logical {
@@ -341,7 +346,7 @@ impl State {
 
     /// Notes what row the pointer is over; `None`: it left the page.
     pub fn hover_row(&mut self, at: Option<(f32, f32)>) {
-        if self.over.press.is_some() || self.over.menu.is_some() {
+        if self.over.press.is_some() || self.over.menu.is_some() || self.table_held() {
             return;
         }
         let column = self.column();
@@ -494,6 +499,7 @@ impl State {
         self.over.menu = None;
         self.over.hover = None;
         self.over.colors = None;
+        self.table_menu_closed();
         self.moved = true;
     }
 
@@ -525,6 +531,7 @@ impl State {
                 Some(chosen) => self.delete_rows(chosen.first, chosen.last),
                 None => self.delete_rows(row, row),
             },
+            "index" | "fit" | "distribute" => self.table_block_command(row, command),
             _ => {}
         }
     }
@@ -917,7 +924,7 @@ impl State {
             if bottom <= top {
                 return None;
             }
-            let x = table.x + self.view.table_scroll(row) - 2. * 28. - 12.;
+            let x = table.x - 2. * 28. - 12.;
             return Some((Area { x, y: (top + bottom - 28.) / 2., width: 0., height: 28. }, 28.));
         }
         let (top, height) = if row == BELOW {
@@ -987,7 +994,8 @@ impl State {
 
         // The toolbar.
         let selection = self.document.selection;
-        let busy = self.dragging || self.composition.is_some() || self.over.press.is_some() || self.over.menu.is_some();
+        self.place_table(ui);
+        let busy = self.dragging || self.table_held() || self.composition.is_some() || self.over.press.is_some() || self.over.menu.is_some();
         let mut toolbar = None;
         if focused && !busy && !selection.collapsed() && self.foreign.is_none() && ui.get_popup().is_empty() {
             let span: Vec<_> = self.document.span(selection).iter().map(|(b, from, to)| (b.id, *from, *to)).collect();
@@ -1052,6 +1060,11 @@ impl State {
         ui.set_faded_box(faded.map(rect).unwrap_or_default());
         ui.set_drop_box(line.map(rect).unwrap_or_default());
         ui.set_marquee_box(marquee.map(rect).unwrap_or_default());
+        if let Some((text, (x, y))) = self.table_ghost() {
+            label = Some(text);
+            ui.set_block_ghost_x(ui.get_area_x() + x * zoom);
+            ui.set_block_ghost_y(ui.get_area_y() + y * zoom);
+        }
         ui.set_block_ghost(label.unwrap_or_default().into());
     }
 

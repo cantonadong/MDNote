@@ -3,6 +3,7 @@
 
 mod overlay;
 mod shell;
+mod tabling;
 
 use crate::{
     BlitzWindow,
@@ -14,6 +15,7 @@ use crate::{
 };
 use overlay::{Overlay, Unit};
 use shell::{Shell, with_app};
+use tabling::Tabling;
 use blitz_dom::NodeId;
 use slint::{
     ComponentHandle,
@@ -252,6 +254,7 @@ impl State {
 
     /// Text from the keyboard or an input method, with what typing it sets off.
     fn enter_text(&mut self, text: &str, merge: bool) {
+        self.replace_cells();
         match self.document.typed(self.document.selection, text, &self.marks()) {
             Some(typed) => self.typed(typed),
             None => self.insert(text, merge),
@@ -303,6 +306,7 @@ impl State {
     }
 
     fn enter(&mut self) {
+        self.replace_cells();
         if let Some(typed) = self.document.entered(self.document.selection) {
             return self.typed(typed);
         }
@@ -318,6 +322,11 @@ impl State {
 
     fn toggle(&mut self, mark: Mark) {
         let selection = self.document.selection;
+        if let Some(spans) = self.cell_spans() {
+            let revision = self.document.toggle_parts(selection, &spans, mark);
+            self.edit(revision, false);
+            return;
+        }
         if selection.collapsed() && self.foreign.is_none() {
             let mut marks = self.marks();
             if !marks.code {
@@ -338,6 +347,7 @@ impl State {
             }
             return;
         }
+        self.replace_cells();
         let revision = if self.foreign.is_some() {
             Err(ReadOnly)
         } else {
@@ -469,6 +479,10 @@ impl State {
     }
 
     fn copy(&mut self) -> bool {
+        if let Some((table, rect)) = self.cells() {
+            let clip = self.document.copy_cells(table, rect);
+            return clip.is_some() && self.put(clip);
+        }
         let clip = match self.chosen_rows() {
             Some((first, last)) => self.document.copy_rows(first, last),
             None if self.foreign.is_none() => self.document.copy(self.document.selection),
@@ -526,7 +540,7 @@ impl State {
             }
             Paste::Pictures => return,
         };
-        if slice.blocks.is_empty() {
+        if slice.blocks.is_empty() || self.paste_into_cells(&slice) {
             return;
         }
         let revision = self.document.paste(self.document.selection, &slice);
@@ -608,10 +622,13 @@ fn key(state: &mut State, logical: &Key, text: Option<&str>) -> bool {
                 ("u", _) => state.toggle(Mark::Underline(Underline::Solid)),
                 ("a", _) => state.select_all(),
                 ("c", _) => {
-                    state.copy();
+                    if state.copy() {
+                        let message = state.shell.lang.text("block.copied");
+                        state.shell.say(message);
+                    }
                 }
                 ("x", _) => {
-                    if state.copy() {
+                    if state.copy() && !state.cell_key(&Key::Named(NamedKey::Delete)) {
                         match state.chosen_rows() {
                             Some((first, last)) => state.delete_rows(first, last),
                             None => {
@@ -714,7 +731,7 @@ fn flush(ui: &BlitzWindow, state: &mut State) {
 }
 
 fn show_caret(ui: &BlitzWindow, state: &mut State, place: Option<Place>) {
-    let visible = state.composition.is_some() || state.document.selection.collapsed();
+    let visible = state.composition.is_some() || (state.document.selection.collapsed() && state.cells().is_none());
     let zoom = state.zoom();
     let caret = place.and_then(|p| state.view.caret(p)).map(|c| Caret { x: c.x * zoom, y: c.y * zoom, height: c.height * zoom });
     ui.set_has_caret(caret.is_some() && visible);
@@ -1120,13 +1137,37 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
             if ui.get_popup().is_empty() {
                 state.hover_row(on_page);
                 state.place_handle(&ui);
+                if let Some(cursor) = state.hover_table(on_page) {
+                    ui.set_page_cursor(cursor);
+                }
+                if let Some((x, y)) = on_page {
+                    state.hover_cells(x, y);
+                }
+                state.place_table(&ui);
             }
             if changed {
                 refresh(&ui, state);
             }
             return;
         }
+        if (kind == 1 || kind == 2) && state.drag_table(&ui, x, y, kind == 2) {
+            ui.window().request_redraw();
+            return;
+        }
         if hit.is_some() && !state.dragging {
+            return;
+        }
+        if kind == 0 && state.press_table(&ui, x, y) {
+            ui.window().request_redraw();
+            return;
+        }
+        if kind == 2 && state.release_cell() {
+            state.dragging = false;
+            refresh_caret(&ui, state);
+            return;
+        }
+        if kind == 1 && state.drag_cell(x, y) {
+            ui.window().request_redraw();
             return;
         }
         if kind == 1 && state.margin_drag(x, y, false) {
@@ -1175,6 +1216,10 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
         if kind == 0 {
             state.count_click(x, y);
             state.margin_press(x, y);
+            if !shift && state.press_cell(x, y) {
+                refresh(&ui, state);
+                return;
+            }
         }
         if kind == 1 {
             // Selecting past the edge scrolls.

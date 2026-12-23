@@ -18,11 +18,51 @@ import { BlockHandle } from "block-handle.slint";
 import { BlockMenu, SlashMenu, BlockMenuItem } from "block-menu.slint";
 import { SelectionToolbar, HighlightColorPicker } from "selection-toolbar.slint";
 import { DragGhost as BlockGhost, CodeLanguageSelect } from "overlays.slint";
+import { TableCellSelectionToolbar, TableRowMenu, TableColMenu, TableFloatingScrollbar, TableDimensionLabel } from "table-ui.slint";
+import { Icon } from "icon.slint";
 
 export { Texts, TreeRow, TabItem, OutlineItem, EmojiItem, EmojiCategory, BlockMenuItem }
 
 // Logical pixels of the page's area.
 export struct Spot { x: float, y: float, width: float, height: float }
+
+// Something drawn around a table: 0 row grip, 1 column grip, 2 strip to add rows, 3 strip to add
+// columns, 4 blue line, 5 chosen cells, 6 their outline, 7 what comes, 8 what goes, 9 and 10 lines
+// in those, 11 size (at its middle), 12 the strip to add columns, close by.
+export struct TableBit { kind: int, x: float, y: float, width: float, height: float, lit: bool, text: string }
+
+component TableMark inherits Rectangle {
+    in property <TableBit> bit;
+    in property <float> scale: 1;
+    property <int> kind: root.bit.kind;
+    property <bool> grip: root.kind <= 1;
+    property <bool> strip: root.kind == 2 || root.kind == 3 || root.kind == 12;
+
+    x: root.bit.x * 1px;
+    y: root.bit.y * 1px;
+    width: root.bit.width * 1px;
+    height: root.bit.height * 1px;
+    opacity: root.kind == 3 ? 0.45 : 1;
+    border-radius: root.grip ? 5px * root.scale : root.kind == 4 ? 2px : root.kind == 2 ? 4px : 0px;
+    border-width: root.kind == 6 ? 2px : root.kind == 7 || root.kind == 8 ? 1px : 0px;
+    border-color: root.kind == 8 ? #e03e3e : Theme.accent;
+    background: root.grip ? (root.bit.lit ? Theme.hover-bg-strong : Theme.hover-bg)
+        : root.strip ? (root.bit.lit ? Theme.hover-bg-strong : Theme.sidebar-bg)
+        : root.kind == 4 ? Theme.accent
+        : root.kind == 5 || root.kind == 7 ? rgba(35, 131, 226, 0.12)
+        : root.kind == 8 ? rgba(224, 62, 62, 0.16)
+        : root.kind == 9 ? rgba(35, 131, 226, 0.36)
+        : root.kind == 10 ? rgba(224, 62, 62, 0.42)
+        : transparent;
+    if root.grip || root.strip: Icon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        name: root.grip ? "grip4" : "plus";
+        size: (root.grip ? 16px : 13px) * root.scale;
+        color: root.grip || root.bit.lit ? Theme.text-primary : Theme.text-secondary;
+    }
+    if root.kind == 11: TableDimensionLabel { text: root.bit.text; }
+}
 
 component ResizeEdge inherits TouchArea {
     in property <int> edge;
@@ -54,7 +94,25 @@ export component BlitzWindow inherits Window {
     in property <float> caret-y;
     in property <float> caret-height;
     in property <bool> has-caret;
-    // 0 text, 1 arrow, 2 hand, 3 column edge, 4 grab.
+    in property <[TableBit]> table-bits;
+    // (above | below | delete-row | left | right | delete-column | copy | merge | ...)
+    callback table-command(string);
+    // Rows or columns, for the menu of one.
+    in property <int> table-lines: 1;
+    in property <bool> cell-menu;
+    in property <float> cell-menu-x;
+    in property <float> cell-menu-y;
+    in property <bool> cells-merge;
+    in property <bool> cells-split;
+    callback cell-menu-hovered(bool);
+    in property <bool> table-bar;
+    in property <float> table-bar-x;
+    in property <float> table-bar-y;
+    in property <float> table-bar-width;
+    in property <float> table-bar-content;
+    in property <float> table-bar-offset;
+    callback table-scrolled(float);
+    // 0 text, 1 arrow, 2 hand, 3 column edge, 4 grab, 5 grabbing, 6 up and down, 7 left and right.
     in property <int> page-cursor;
     property <bool> blink: true;
     out property <bool> editor-focused: editor-focus.has-focus;
@@ -401,7 +459,9 @@ export component BlitzWindow inherits Window {
                         }
                         touch := TouchArea {
                             mouse-cursor: root.page-cursor == 0 ? MouseCursor.text : root.page-cursor == 1 ? MouseCursor.default
-                                : root.page-cursor == 2 ? MouseCursor.pointer : root.page-cursor == 3 ? MouseCursor.col-resize : MouseCursor.grab;
+                                : root.page-cursor == 2 ? MouseCursor.pointer : root.page-cursor == 3 ? MouseCursor.col-resize
+                                : root.page-cursor == 4 ? MouseCursor.grab : root.page-cursor == 5 ? MouseCursor.grabbing
+                                : root.page-cursor == 6 ? MouseCursor.ns-resize : MouseCursor.ew-resize;
                             changed mouse-x => { if !self.pressed && self.has-hover { root.pointer(self.mouse-x / 1px, self.mouse-y / 1px, 3, false); } }
                             changed mouse-y => { if !self.pressed && self.has-hover { root.pointer(self.mouse-x / 1px, self.mouse-y / 1px, 3, false); } }
                             changed has-hover => { if !self.has-hover { root.pointer(-1, -1, 4, false); } }
@@ -471,6 +531,18 @@ export component BlitzWindow inherits Window {
                                 border-radius: 2px;
                                 background: Theme.accent;
                             }
+                            for bit in root.table-bits: TableMark {
+                                bit: bit;
+                                scale: root.zoom / 100;
+                            }
+                            if root.table-bar: TableFloatingScrollbar {
+                                x: root.table-bar-x * 1px;
+                                y: root.table-bar-y * 1px;
+                                width: root.table-bar-width * 1px;
+                                content-width: root.table-bar-content * 1px;
+                                scroll-offset: root.table-bar-offset * 1px;
+                                scrolled(offset) => { root.table-scrolled(offset / 1px); }
+                            }
                             handle := BlockHandle {
                                 visible: root.handle-visible;
                                 x: root.handle-x * 1px;
@@ -478,6 +550,21 @@ export component BlitzWindow inherits Window {
                                 scale: root.zoom / 100;
                                 row-height: root.handle-height * 1px;
                                 event(step, x, y) => { root.handle-event(step, x / 1px, y / 1px); }
+                            }
+                            if root.cell-menu: TableCellSelectionToolbar {
+                                anchor-x: root.cell-menu-x * 1px;
+                                anchor-y: root.cell-menu-y * 1px;
+                                y: max(4px, self.anchor-y - self.height - 8px);
+                                can-merge: root.cells-merge;
+                                can-split: root.cells-split;
+                                hovered(over) => { root.cell-menu-hovered(over); }
+                                copy-clicked => { root.table-command("copy"); }
+                                merge-clicked => { root.table-command("merge"); }
+                                split-clicked => { root.table-command("split"); }
+                                clear-clicked => { root.table-command("clear"); }
+                                delete-rows-clicked => { root.table-command("delete-rows"); }
+                                delete-cols-clicked => { root.table-command("delete-columns"); }
+                                delete-rows-and-cols-clicked => { root.table-command("delete-both"); }
                             }
                             if root.toolbar-visible: SelectionToolbar {
                                 x: max(4px, min(area.width - self.width - 4px, self.anchor-x - self.width / 2));
@@ -659,6 +746,22 @@ export component BlitzWindow inherits Window {
         toggle-table-index-column => { root.block-command("index", ""); }
         fit-table-columns => { root.block-command("fit", ""); }
         distribute-table-columns => { root.block-command("distribute", ""); }
+    }
+    if root.popup == "table-row": TableRowMenu {
+        x: root.on-screen(root.popup-x, self.width, root.width);
+        y: root.on-screen(root.popup-y, self.height, root.height);
+        row-count: root.table-lines;
+        insert-above => { root.table-command("above"); }
+        insert-below => { root.table-command("below"); }
+        delete-row => { root.table-command("delete-row"); }
+    }
+    if root.popup == "table-column": TableColMenu {
+        x: root.on-screen(root.popup-x, self.width, root.width);
+        y: root.on-screen(root.popup-y, self.height, root.height);
+        col-count: root.table-lines;
+        insert-left => { root.table-command("left"); }
+        insert-right => { root.table-command("right"); }
+        delete-col => { root.table-command("delete-column"); }
     }
     if root.popup == "colors": HighlightColorPicker {
         x: root.on-screen(root.popup-x, self.width, root.width);

@@ -102,7 +102,8 @@ pub struct Map {
     pub height: usize,
     slots: Vec<Option<Coord>>,
     rects: Vec<Vec<Rect>>,
-    widths: Vec<u32>,
+    /// What the columns are set to; 0 for those that are not.
+    pub widths: Vec<u32>,
     complete: bool,
     consistent: bool,
 }

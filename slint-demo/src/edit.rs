@@ -913,8 +913,12 @@ impl Document {
 
     /// Changes the formatting of the selected text.
     pub fn format(&self, selection: Selection, change: &dyn Fn(&mut Marks)) -> Edit {
+        self.format_parts(selection, &self.selected(selection)?, change)
+    }
+
+    fn format_parts(&self, selection: Selection, parts: &[(BlockId, usize, usize)], change: &dyn Fn(&mut Marks)) -> Edit {
         let mut draft = Draft::new(self);
-        for (id, from, to) in self.selected(selection)? {
+        for (id, from, to) in parts.iter().copied() {
             let path = draft.path(id)?;
             let block = draft.edit(&path);
             let mut text = block.text.slice(0, from);
@@ -949,14 +953,18 @@ impl Document {
 
     /// Switches `mark` for the selected text: off if all of it has the mark, on otherwise.
     pub fn toggle_mark(&self, selection: Selection, mark: Mark) -> Edit {
-        let on = !self
-            .selected(selection)?
-            .into_iter()
-            .filter_map(|(id, from, to)| Some(self.find(id)?.text.slice(from, to)))
+        self.toggle_parts(selection, &self.selected(selection)?, mark)
+    }
+
+    /// The same for these parts of the text; the selection stays.
+    pub fn toggle_parts(&self, selection: Selection, parts: &[(BlockId, usize, usize)], mark: Mark) -> Edit {
+        let on = !parts
+            .iter()
+            .filter_map(|(id, from, to)| Some(self.find(*id)?.text.slice(*from, *to)))
             .flat_map(|text| text.0)
             .filter(|(text, marks)| !marks.code && text != "\n")
             .all(|(_, marks)| marks.has(mark));
-        self.format(selection, &|marks| {
+        self.format_parts(selection, parts, &|marks| {
             if on || marks.has(mark) {
                 marks.set(mark, on);
             }

@@ -148,6 +148,7 @@ pub(super) struct Shell {
     shown_rows: Rc<VecModel<TreeRow>>,
     shown_outline: Rc<VecModel<OutlineItem>>,
     pub shown_marks: Rc<VecModel<crate::Spot>>,
+    pub shown_bits: Rc<VecModel<crate::TableBit>>,
     shown: Option<(u64, bool, bool, bool, usize)>,
     emoji_target: Option<PathBuf>,
     emoji_images: HashMap<String, slint::Image>,
@@ -265,6 +266,7 @@ impl Shell {
             shown_rows: Rc::default(),
             shown_outline: Rc::default(),
             shown_marks: Rc::default(),
+            shown_bits: Rc::default(),
             shown: None,
             emoji_target: None,
             emoji_images: HashMap::new(),
@@ -1973,6 +1975,7 @@ pub(super) fn connect(ui: &BlitzWindow, state: &Rc<RefCell<State>>) {
         ui.set_rows(shell.shown_rows.clone().into());
         ui.set_outline_items(shell.shown_outline.clone().into());
         ui.set_marks(shell.shown_marks.clone().into());
+        ui.set_table_bits(shell.shown_bits.clone().into());
     }
     ui.on_handle_event(|step, x, y| {
         with_app(|ui, state| {
@@ -1982,6 +1985,9 @@ pub(super) fn connect(ui: &BlitzWindow, state: &Rc<RefCell<State>>) {
             state.handle_event(ui, step, (x - ui.get_area_x()) / zoom, (y - ui.get_area_y()) / zoom);
         });
     });
+    ui.on_table_command(|command| with_app(|ui, state| state.table_command(ui, &command)));
+    ui.on_cell_menu_hovered(|over| with_app(|_, state| state.hover_cell_menu(over)));
+    ui.on_table_scrolled(|offset| with_app(|_, state| state.scroll_table(offset)));
     ui.on_block_command(|command, key| with_app(|ui, state| state.block_command(ui, &command, &key)));
     ui.on_slash_picked(|key| {
         with_app(|ui, state| {

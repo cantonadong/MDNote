@@ -818,6 +818,68 @@ fn incremental_layout_of_nested_blocks() {
 fn incremental_layout_of_nested_blocks_2() {
     incremental(NESTED, 102);
 }
+
+/// Text in cells is not broken where the column is as wide as the text.
+#[test]
+fn cells_without_set_widths_do_not_wrap() {
+    let mut document = Document::parse("第一行文字\n\n| 名称 | 数量 | 说明 |\n| --- | --- | --- |\n| 苹果 | 3 | 红色 |\n| 梨 | 12 | 黄色的梨，说明长一些 |\n| 香蕉 | 7 | |\n\n中间\n".into());
+    let table = document.blocks[1].id;
+    let mut view = BlitzView::new(&document.blocks, None);
+    view.set_viewport(800., 600., 1.5);
+    view.set_viewport(800., 300., 1.5);
+    for (from, to) in [(0, 2), (1, 0), (2, 1), (0, 1)] {
+        view.render();
+        assert!(view.lines().iter().all(|l| l.0.is_empty() || l.1 == 1), "{:?}", view.lines());
+        let revision = document.change_table(table, |grid, content| (grid.move_column(from, to, content), None));
+        document.commit(revision.unwrap().unwrap(), false);
+        view.show(&document.blocks, Default::default());
+    }
+}
+
+/// The same for what is done to tables as a whole, with set column widths and without.
+#[test]
+fn incremental_layout_of_tables() {
+    let plain = "| a | b | c |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n| 4 | 5 | 6 |\n";
+    for wide in [false, true] {
+        let mut random = Random(7);
+        let mut document = Document::parse(format!("x\n\n{plain}\ny\n"));
+        let table = document.blocks[1].id;
+        let mut view = BlitzView::new(&document.blocks, None);
+        view.set_viewport(800., 600., 1.5);
+        for round in 0..80 {
+            let (row, column) = (random.below(6), random.below(6));
+            let revision = document.change_table(table, |grid, content| {
+                let (rows, columns) = (grid.row_count(), grid.col_count());
+                let changed = match random.below(10) {
+                    0 => grid.add_row(row.min(rows), content),
+                    1 => grid.add_column(column.min(columns), content),
+                    2 => rows > 2 && grid.delete_row(row % rows, content),
+                    3 => columns > 2 && grid.delete_column(column % columns, content),
+                    4 | 5 => grid.move_row(row % rows, column % rows, content),
+                    6 => grid.move_column(row % columns, column % columns, content),
+                    7 => grid.set_show_index_column(!grid.show_index_column, content),
+                    8 => grid.merge_cells(
+                        mdnote_core::table::Rect::new(0, 1, 1 + row % rows, 2 + column % (columns - 1)),
+                        crate::tables::is_empty,
+                        |into, from| into.extend(from.iter().cloned()),
+                    ),
+                    _ => (0..rows).any(|y| (0..columns).any(|x| grid.split_cell((y, x)))),
+                };
+                if wide {
+                    let widths = vec![90 * (1 + random.below(3)) as u32; grid.col_count()];
+                    return (grid.set_column_widths(&widths) || changed, None);
+                }
+                (changed, None)
+            });
+            if let Ok(Some(revision)) = revision {
+                document.commit(revision, false);
+            }
+            view.show(&document.blocks, Default::default());
+            assert_eq!(view.compare(&document.blocks), None, "round {round}\n{}", outline(&document.blocks));
+        }
+    }
+}
+
 /// Offsets mean the same in the model and in the laid-out text, and a click on a caret finds
 /// the same place again.
 #[test]
