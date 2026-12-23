@@ -9,6 +9,20 @@ export struct BlockMenuItem {
     icon: string,
 }
 
+// As wide as the longest name needs. Like in Chromium, a scrollbar is not reckoned with.
+component Widest inherits VerticalLayout {
+    in property <[BlockMenuItem]> items;
+    visible: false;
+    height: 0px;
+    width: self.preferred-width;
+    padding-left: 4px + 10px + 14px + 10px + Theme.line;
+    padding-right: 10px + 4px + Theme.line;
+    for item in root.items: Text {
+        text: item.label;
+        font-size: 13px;
+    }
+}
+
 // The kinds of blocks one below the other, scrolled together with the space around them.
 component Kinds inherits ScrollArea {
     in property <[BlockMenuItem]> items;
@@ -60,7 +74,8 @@ export component BlockMenu {
     property <bool> format-entry-hovered: false;
     property <int> format-sub-hover-count: 0;
     property <bool> format-menu-open: root.format-entry-hovered || root.format-sub-hover-count > 0;
-    property <length> menu-width: 176px;
+    property <length> menu-width: probe.width;
+    probe := Widest { items: root.items; }
     property <length> list-height: min(320px, root.items.length * (Theme.text-height(13px) + 14px) + 8px + 2 * Theme.line);
 
     width: root.mode == "actions"
@@ -194,7 +209,8 @@ export component BlockMenu {
 export component SlashMenu {
     in property <[BlockMenuItem]> items;
     in property <int> highlight-index: 0;
-    in property <length> menu-width: 176px;
+    property <length> menu-width: probe.width;
+    probe := Widest { items: root.items; }
 
     callback item-clicked(string);
     callback highlight-changed(int);

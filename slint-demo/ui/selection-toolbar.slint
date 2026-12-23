@@ -32,7 +32,8 @@ component FormatButton inherits Rectangle {
 export component SelectionToolbar {
     in property <length> anchor-x: 0px;
     in property <length> anchor-y: 0px;
-    in property <length> gap: 8px;
+    // 8px from the letters, which start lower than what marks them as selected.
+    in property <length> gap: 6px;
 
 
     callback toggle-format(string);
