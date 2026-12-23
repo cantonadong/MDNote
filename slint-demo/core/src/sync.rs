@@ -676,6 +676,21 @@ impl Pass<'_> {
         } else {
             None
         };
+        // A picture that one side no longer needed may be in a note that came from the other.
+        // The notes are done by now, so it can be told; if some are not, later.
+        if picture(rel) && base.is_some() && local.is_some() != cloud.is_some() {
+            if !self.errors.is_empty() {
+                return Ok(false);
+            }
+            if crate::images::in_use(&self.h.root, rel) {
+                match (&local, &cloud) {
+                    (Some(a), _) => self.cloud(rel, None, Some(a))?,
+                    (_, Some((b, info))) => self.local(rel, None, Some((b, info)))?,
+                    _ => (),
+                }
+                return Ok(true);
+            }
+        }
         match (local.as_deref(), cloud.as_ref()) {
             (Some(a), Some((b, info))) => {
                 if a == b {
@@ -813,7 +828,7 @@ impl Pass<'_> {
             ));
         }
         paths.retain(|rel| !rel.split('/').any(notes::is_temporary));
-        paths.sort_by_key(|p| std::cmp::Reverse(p.matches(".conflict-").count()));
+        paths.sort_by_key(|p| (picture(p), std::cmp::Reverse(p.matches(".conflict-").count())));
         for rel in paths {
             self.dav.check()?;
             match self.reconcile(&rel, local.contains(&rel), remote.get(&rel)) {
@@ -845,6 +860,11 @@ impl Pass<'_> {
         }
         Ok(())
     }
+}
+
+/// Whether it is one of the pictures the program manages, which it also deletes by itself.
+fn picture(rel: &str) -> bool {
+    rel.split_once('/').is_some_and(|(dir, _)| dir.eq_ignore_ascii_case("Images"))
 }
 
 /// The protection callback runs under the note lock and must not call note I/O.
@@ -1249,6 +1269,29 @@ pub(crate) mod tests {
         fs::remove_file(s.dav.join("e.md")).unwrap();
         s.sync();
         assert!(!s.h.root.join("e.md").exists());
+    }
+    #[test]
+    fn a_picture_that_is_in_a_note_stays() {
+        // Not needed here any more, but the note was changed in the cloud meanwhile.
+        let s = Site::new();
+        s.local("Images/p.png", "picture");
+        s.seed("a.md", "![](Images/p.png)");
+        fs::remove_file(s.h.root.join("Images/p.png")).unwrap();
+        s.local("a.md", "none");
+        s.cloud("a.md", "changed ![](Images/p.png)");
+        s.sync();
+        assert_eq!(s.local_text("Images/p.png"), "picture");
+        assert_eq!(s.cloud_text("Images/p.png"), "picture");
+        // The same the other way round.
+        fs::remove_file(s.dav.join("Images/p.png")).unwrap();
+        s.sync();
+        assert_eq!(s.cloud_text("Images/p.png"), "picture");
+        // Used nowhere, it goes.
+        s.local("a.md", "none");
+        s.sync();
+        fs::remove_file(s.h.root.join("Images/p.png")).unwrap();
+        s.sync();
+        assert!(!s.dav.join("Images/p.png").exists());
     }
     #[test]
     fn sync_deletion_mirrored_local_to_remote() {

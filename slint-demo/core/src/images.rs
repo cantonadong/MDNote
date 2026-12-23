@@ -278,6 +278,19 @@ fn normalized(s: &str) -> io::Result<String> {
     Ok(text)
 }
 
+/// Whether a note below `root` has the picture; what cannot be read may have it.
+pub(crate) fn in_use(root: &Path, picture: &str) -> bool {
+    let name = picture.rsplit('/').next().unwrap_or_default().to_lowercase();
+    let mut found = false;
+    let read = walk(root, &mut |p| {
+        if !found && markdown(p) {
+            found = normalized(&fs::read_to_string(p)?)?.contains(&name);
+        }
+        Ok(())
+    });
+    found || read.is_err()
+}
+
 pub fn cleanup_unused_images(
     config: &Path,
     root: &Path,
