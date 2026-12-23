@@ -64,6 +64,8 @@ html, body { height: auto; overflow: visible; }
    the editor pane that is this document's viewport; the host sets the variable. */
 .editor-content-col-wrapper { padding-bottom: var(--mdnote-30vh, 30vh); }
 .tiptap .mdnote-composing { text-decoration: underline; }
+/* Blitz hands decorations on to inline elements only, not to the blocks inside. */
+.editor-content-col .tiptap ul[data-type=taskList] li[data-checked=true] > div :is(p, h1, h2, h3, h4, h5, h6) { text-decoration: line-through; }
 
 /* A mark stands around a chip here, not on it. */
 .tiptap .link-chip-invalid a.link-chip { background: rgba(224, 62, 62, 0.12); border-color: rgba(224, 62, 62, 0.35); }
@@ -230,6 +232,8 @@ pub struct BlitzView {
     css_height: f32,
     /// Whether the pane shows its vertical scrollbar (content taller than the pane).
     bar: bool,
+    /// Whether there is no pane at all.
+    paper: bool,
     /// The scrollbar part under the pointer and the one being pressed (painted active).
     bar_hover: Option<BarHit>,
     bar_pressed: Option<BarHit>,
@@ -237,11 +241,16 @@ pub struct BlitzView {
     started: Instant,
 }
 
+/// What notes look like.
+pub fn styles() -> String {
+    format!("{EDITOR_CSS}\n{HOST_CSS}")
+}
+
 /// `body` must already be in Tiptap DOM shape (see tiptap_dom.rs): no whitespace text between
 /// blocks, since `.tiptap` is `white-space: pre-wrap` like ProseMirror.
-fn page(body: &str) -> String {
+fn page(body: &str, css: &str) -> String {
     format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><style>{EDITOR_CSS}\n{HOST_CSS}</style></head>\
+        "<!doctype html><html><head><meta charset=\"utf-8\"><style>{EDITOR_CSS}\n{HOST_CSS}\n{css}</style></head>\
          <body><div class=\"editor-scroll\"><div class=\"editor-content-col-wrapper\">\
          <div class=\"editor-content-col\" role=\"presentation\"><div role=\"textbox\" class=\"tiptap ProseMirror\" contenteditable=\"true\">{body}</div>\
          </div></div></div></body></html>"
@@ -251,6 +260,46 @@ fn page(body: &str) -> String {
 impl BlitzView {
     /// `images_dir` is the workspace's managed Images folder (`<RootDir>\MDNote\Images`).
     pub fn new(blocks: &[Arc<Block>], images_dir: Option<std::path::PathBuf>) -> Self {
+        Self::with(blocks, images_dir, None)
+    }
+
+    /// A view that is as long as the note and never scrolls, with further rules for its looks.
+    pub fn for_paper(blocks: &[Arc<Block>], images_dir: Option<std::path::PathBuf>, css: &str) -> Self {
+        Self::with(blocks, images_dir, Some(css))
+    }
+
+    pub fn document(&mut self) -> &mut blitz_dom::BaseDocument {
+        &mut self.doc
+    }
+
+    /// Waits until the pictures are there, or known not to be.
+    pub fn await_pictures(&mut self, limit: std::time::Duration) {
+        let end = Instant::now() + limit;
+        loop {
+            self.stale = true;
+            self.layout();
+            let waiting = self.doc.query_selector_all("img").unwrap_or_default().into_iter().any(|id| {
+                let Some(node) = self.doc.get_node(id) else { return false };
+                let url = node.attr(LocalName::from("src")).and_then(|src| url::Url::parse(src).ok());
+                url.is_some_and(|url| !self.bad_images.contains(url.as_str()))
+                    && node
+                        .element_data()
+                        .is_some_and(|e| matches!(e.image_data(), None | Some(blitz_dom::node::ImageData::None)))
+            });
+            if !waiting || Instant::now() > end {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// How far to the right the tables reach.
+    pub fn widest_table(&self) -> f32 {
+        let tables = self.doc.query_selector_all("table").unwrap_or_default();
+        tables.into_iter().map(|id| self.extent(id, false).1).fold(0., f32::max)
+    }
+
+    fn with(blocks: &[Arc<Block>], images_dir: Option<std::path::PathBuf>, paper: Option<&str>) -> Self {
         let parts: Vec<(String, usize)> = blocks.iter().map(|b| b.html()).collect();
         let body: String = parts.iter().map(|p| p.0.as_str()).collect();
         let shell = Arc::new(RedrawShell::default());
@@ -262,9 +311,10 @@ impl BlitzView {
             shell_provider: Some(shell),
             // Without it `set_inner_html` silently empties the element.
             html_parser_provider: Some(Arc::new(blitz_html::HtmlProvider)),
+            media_type: paper.map(|_| blitz_dom::MediaType::print()),
             ..DocumentConfig::default()
         };
-        let doc = HtmlDocument::from_html(&page(&body), config);
+        let doc = HtmlDocument::from_html(&page(&body, paper.unwrap_or_default()), config);
         let root = doc.query_selector(".tiptap").ok().flatten().expect("the page has .tiptap");
         let mut view = Self {
             doc,
@@ -291,6 +341,7 @@ impl BlitzView {
             height: 0.,
             scale: 1.,
             bar_scale: 1.,
+            paper: paper.is_some(),
             css_height: 0.,
             bar: false,
             bar_hover: None,
@@ -851,7 +902,7 @@ impl BlitzView {
     /// Shows the scrollbar when the content overflows the pane (Chromium's `overflow-y: auto`:
     /// lay out without it, and again narrower once it is needed).
     fn fit_scrollbar(&mut self) -> bool {
-        let wanted = self.content_height() > self.height + 0.01;
+        let wanted = !self.paper && self.content_height() > self.height + 0.01;
         if wanted == self.bar {
             return false;
         }

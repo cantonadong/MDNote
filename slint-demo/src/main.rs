@@ -6,6 +6,7 @@ mod blocks;
 mod clipboard;
 mod convert;
 mod edit;
+mod export;
 mod highlight;
 mod image_net;
 mod markdown_out;
@@ -24,6 +25,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.get(1).is_some_and(|a| a == "--hl-dump") {
         let arg = |i: usize| args.get(i).map(|a| a.to_string_lossy().into_owned()).unwrap_or_default();
         return Ok(highlight::dump(&arg(2), &arg(3), &arg(4))?);
+    }
+    // Debug aid: puts out a note without the window, `--export <in.md> <out.pdf|out.html>` or
+    // `--print <in.md> <out> <printer that writes files>`.
+    if args.get(1).is_some_and(|a| a == "--export" || a == "--print") && args.len() > 3 {
+        let (input, output) = (std::path::Path::new(&args[2]), std::path::PathBuf::from(&args[3]));
+        let note = export::Note {
+            blocks: blocks::Document::parse(std::fs::read_to_string(input)?).blocks,
+            title: input.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+            images: input.parent().map(|p| p.join("Images")),
+            lang: mdnote_core::i18n::Lang::resolve("zh", ""),
+        };
+        if args[1] == "--print" {
+            let name = args.get(4).map(|a| a.to_string_lossy()).unwrap_or_default();
+            return export::Printer::named(&name, output).ok_or("no such printer")?.print(&note);
+        }
+        let bytes = match output.extension().is_some_and(|e| e == "html") {
+            true => export::html(&note).into_bytes(),
+            false => export::pdf(&note, export::LETTER, &Default::default())?.unwrap_or_default(),
+        };
+        return Ok(std::fs::write(output, bytes)?);
     }
     if blitz_app::prepare_update(&args) {
         return Ok(());

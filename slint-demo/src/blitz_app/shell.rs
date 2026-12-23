@@ -3,6 +3,7 @@
 
 use super::*;
 use super::overlay::Placing;
+use crate::export;
 use crate::{EmojiCategory, EmojiItem, OutlineItem, TabItem, TreeRow, blocks::leaves};
 use mdnote_core::{
     config::{self, Settings},
@@ -144,6 +145,8 @@ pub(super) struct Shell {
     feedback: slint::Timer,
     pub spelling: Spelling,
     pub update: Option<mdnote_core::update::ReadyUpdate>,
+    /// Set to stop the export that is under way.
+    unwanted: Arc<std::sync::atomic::AtomicBool>,
     /// Where the pointer is on the page, if it is.
     pub pointed: Option<(f32, f32)>,
     /// What the window shows, so that only changes are set.
@@ -266,6 +269,7 @@ impl Shell {
             feedback: slint::Timer::default(),
             spelling: Spelling::default(),
             update: None,
+            unwanted: Arc::default(),
             pointed: None,
             shown_tabs: Rc::default(),
             shown_rows: Rc::default(),
@@ -1467,8 +1471,110 @@ impl State {
             "foreground" => self.toggle_foreground(ui),
             "update" => self.apply_update(ui),
             "update-later" => ui.set_update_ready(false),
+            "pdf" | "html" => self.export(ui, command == "html"),
+            "print" => self.print(),
+            "reveal-export" => {
+                if let Err(error) = workspace::reveal_in_explorer(Path::new(ui.get_exported_path().as_str())) {
+                    self.shell.fail("toast.openFailed", error);
+                }
+            }
+            "open-export" => match workspace::open_with_default_app(Path::new(ui.get_exported_path().as_str())) {
+                Ok(()) => ui.set_export_visible(false),
+                Err(error) => self.shell.fail("toast.openFailed", error),
+            },
+            "close-export" => {
+                // Closed too soon, it is not wanted any more.
+                self.shell.unwanted.store(true, std::sync::atomic::Ordering::Relaxed);
+                ui.set_export_visible(false);
+            }
             _ => {}
         }
+    }
+
+    /// The note in front as it is now, for a file or a printer.
+    fn note(&self) -> Option<export::Note> {
+        Some(export::Note {
+            blocks: self.document.blocks.clone(),
+            title: strip_md(&self.shell.tab()?.title).to_owned(),
+            images: self.shell.images_dir(),
+            lang: self.shell.lang,
+        })
+    }
+
+    fn export(&mut self, ui: &BlitzWindow, html: bool) {
+        self.cancel_composition();
+        let Some(note) = self.note().filter(|_| !ui.get_exporting()) else { return };
+        let (dir, lang) = (self.shell.target_dir(), self.shell.lang);
+        let name = format!("{}.{}", note.title, if html { "html" } else { "pdf" });
+        let failed = if html { "toast.exportHtmlFailed" } else { "toast.exportPdfFailed" };
+        dialog(
+            move || {
+                // Debug aid: the answer of the dialog.
+                if let Some(path) = std::env::var_os("MDNOTE_PICK") {
+                    return Ok(Some(path.into()));
+                }
+                let kind = if html { workspace::Dialog::Html(&name) } else { workspace::Dialog::Pdf(&name) };
+                workspace::file_dialog(kind, dir.as_deref(), lang)
+            },
+            move |ui, app, picked: std::io::Result<Option<PathBuf>>| {
+                let path = match picked {
+                    Ok(Some(path)) => path,
+                    Ok(None) => return,
+                    Err(error) => return app.shell.fail(failed, error),
+                };
+                ui.set_export_html(html);
+                ui.set_exporting(true);
+                ui.set_export_visible(true);
+                let unwanted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                app.shell.unwanted = unwanted.clone();
+                aside(
+                    move || {
+                        let bytes = if html {
+                            Some(export::html(&note).into_bytes())
+                        } else {
+                            export::pdf(&note, export::LETTER, &unwanted).map_err(|e| e.to_string())?
+                        };
+                        let Some(bytes) = bytes.filter(|_| !unwanted.load(std::sync::atomic::Ordering::Relaxed)) else {
+                            return Ok(None);
+                        };
+                        std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+                        Ok(Some(path))
+                    },
+                    move |ui, app, result: Result<Option<PathBuf>, String>| {
+                        ui.set_exporting(false);
+                        match result {
+                            Ok(Some(path)) => ui.set_exported_path(path.to_string_lossy().as_ref().into()),
+                            Ok(None) => (),
+                            Err(error) => {
+                                ui.set_export_visible(false);
+                                app.shell.fail(failed, error);
+                            }
+                        }
+                    },
+                );
+            },
+        );
+    }
+
+    fn print(&mut self) {
+        self.cancel_composition();
+        let Some(note) = self.note() else { return };
+        let failed = |app: &mut State, error: String| {
+            let message = app.shell.lang.pick("打印失败", "Printing failed");
+            app.shell.say(format!("{message}: {error}"));
+        };
+        dialog(export::Printer::choose, move |_, app, printer| match printer {
+            Ok(Some(printer)) => aside(
+                move || printer.print(&note).map_err(|e| e.to_string()),
+                move |_, app, result| {
+                    if let Err(error) = result {
+                        failed(app, error);
+                    }
+                },
+            ),
+            Ok(None) => (),
+            Err(error) => failed(app, error),
+        });
     }
 
     pub fn set_zoom(&mut self, ui: &BlitzWindow, zoom: i32) {

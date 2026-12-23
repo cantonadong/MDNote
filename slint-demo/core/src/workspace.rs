@@ -464,6 +464,8 @@ pub enum Dialog<'a> {
     Root,
     Migration,
     Image(&'a str),
+    Pdf(&'a str),
+    Html(&'a str),
 }
 pub fn file_dialog(
     kind: Dialog<'_>,
@@ -478,13 +480,15 @@ pub fn file_dialog(
         Root => lang.pick("选择笔记根目录", "Select notes root folder"),
         Migration => lang.pick("选择迁移到的位置", "Select migration destination"),
         Image(_) => lang.pick("图片另存为", "Save image as"),
+        Pdf(_) => lang.pick("另存为 PDF", "Save as PDF"),
+        Html(_) => lang.pick("另存为 HTML", "Save as HTML"),
     };
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED)
             .ok()
             .map_err(io::Error::other)?;
         let show = || -> windows::core::Result<Option<PathBuf>> {
-            let cls = if matches!(kind, Save(_) | Image(_)) {
+            let cls = if matches!(kind, Save(_) | Image(_) | Pdf(_) | Html(_)) {
                 &FileSaveDialog
             } else {
                 &FileOpenDialog
@@ -495,7 +499,7 @@ pub fn file_dialog(
                 let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(dir), None)?;
                 dialog.SetFolder(&item)?;
             }
-            if let Save(name) | Image(name) = kind {
+            if let Save(name) | Image(name) | Pdf(name) | Html(name) = kind {
                 let name = if name.is_empty() {
                     lang.pick("未命名", "Untitled")
                 } else {
@@ -515,6 +519,20 @@ pub fn file_dialog(
                         pszSpec: w!("*.md"),
                     }])?;
                     dialog.SetDefaultExtension(w!("md"))?;
+                }
+                Pdf(_) => {
+                    dialog.SetFileTypes(&[Filter {
+                        pszName: w!("PDF (*.pdf)"),
+                        pszSpec: w!("*.pdf"),
+                    }])?;
+                    dialog.SetDefaultExtension(w!("pdf"))?;
+                }
+                Html(_) => {
+                    dialog.SetFileTypes(&[Filter {
+                        pszName: w!("HTML (*.html)"),
+                        pszSpec: w!("*.html"),
+                    }])?;
+                    dialog.SetDefaultExtension(w!("html"))?;
                 }
                 Image(_) => dialog.SetFileTypes(&[
                     Filter {
