@@ -546,6 +546,34 @@ fn hit_test(r: RECT, x: i32, y: i32, dpi: u32) -> u32 {
     }
 }
 
+/// How many lines a notch of the wheel is (`u32::MAX` for a page), as set in Windows.
+pub fn wheel_lines() -> u32 {
+    let mut lines = 3u32;
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_GETWHEELSCROLLLINES,
+            0,
+            Some((&mut lines as *mut u32).cast()),
+            Default::default(),
+        );
+    }
+    lines
+}
+
+/// Whether Windows shows animations inside of windows; Chromium scrolls at once without them.
+pub fn animations() -> bool {
+    let mut on = windows::core::BOOL(1);
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&mut on as *mut windows::core::BOOL).cast()),
+            Default::default(),
+        );
+    }
+    on.as_bool()
+}
+
 /// The size of an ordinary window around `client`.
 fn framed(hwnd: HWND, mut client: RECT) -> (i32, i32) {
     unsafe {

@@ -142,6 +142,8 @@ pub(super) struct Shell {
     save_sync: slint::Timer,
     sync_timer: slint::Timer,
     scroll_timer: slint::Timer,
+    /// Where it scrolls to while the timer runs.
+    scroll_target: f32,
     feedback: slint::Timer,
     pub spelling: Spelling,
     pub update: Option<mdnote_core::update::ReadyUpdate>,
@@ -266,6 +268,7 @@ impl Shell {
             save_sync: slint::Timer::default(),
             sync_timer: slint::Timer::default(),
             scroll_timer: slint::Timer::default(),
+            scroll_target: 0.,
             feedback: slint::Timer::default(),
             spelling: Spelling::default(),
             update: None,
@@ -589,6 +592,13 @@ impl State {
         self.follow();
         self.reveal = false;
         self.derive();
+    }
+
+    /// A turn of the wheel by whole notches, if Windows shows animations.
+    pub fn slide_by(&mut self, delta: f32) {
+        let limit = (self.view.content_height() - self.view.height()).max(0.);
+        let from = if self.shell.scroll_timer.running() { self.shell.scroll_target } else { self.view.scroll_y() };
+        self.slide((from + delta).clamp(0., limit), 0.15);
     }
 
     pub fn stop_scrolling(&mut self) {
@@ -1403,11 +1413,18 @@ impl State {
         let distance = target - start;
         let start = if distance.abs() > half { (target - distance.signum() * half).clamp(0., limit) } else { start };
         self.view.scroll_by(start - self.view.scroll_y());
+        self.slide(target, 0.32);
+    }
+
+    /// Scrolls to `target` in so many seconds, slower towards the end.
+    fn slide(&mut self, target: f32, seconds: f32) {
+        let start = self.view.scroll_y();
+        self.shell.scroll_target = target;
         self.repaint = true;
         let began = Instant::now();
         self.shell.scroll_timer.start(slint::TimerMode::Repeated, Duration::from_millis(16), move || {
             with_app(|_, state| {
-                let t = (began.elapsed().as_secs_f32() / 0.32).min(1.);
+                let t = (began.elapsed().as_secs_f32() / seconds).min(1.);
                 let y = start + (target - start) * (1. - (1. - t).powi(3));
                 state.view.scroll_by(y - state.view.scroll_y());
                 state.repaint = true;

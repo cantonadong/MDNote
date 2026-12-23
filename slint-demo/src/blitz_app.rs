@@ -43,6 +43,9 @@ use std::{
 
 const READ_ONLY: &str = "选区包含暂不支持编辑的内容（只读），未作修改";
 
+/// What a notch of the wheel scrolls by, at the three lines Windows comes with.
+const NOTCH: f32 = 100.;
+
 /// One end of a mouse selection.
 #[derive(Clone, Copy, PartialEq)]
 enum End {
@@ -1056,10 +1059,14 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
             state.set_zoom(&ui, zoom);
             return;
         }
-        state.stop_scrolling();
         let zoom = state.zoom();
         let (x, y) = (x / zoom, y / zoom);
         state.view.layout();
+        if dx == 0. && dy.abs() >= NOTCH / 3. && mdnote_core::platform::animations() {
+            state.slide_by(dy / zoom);
+            return;
+        }
+        state.stop_scrolling();
         if state.view.wheel(x, y, dx / zoom, dy / zoom) {
             // Content moved under the pointer: re-hit the bars.
             if state.bar_press.is_none() {
@@ -1331,7 +1338,23 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
     let weak = ui.as_weak();
     let data = state.clone();
     let mut maximize = maximized;
-    ui.window().on_winit_window_event(move |_, event| {
+    let mut mouse = slint::LogicalPosition::default();
+    ui.window().on_winit_window_event(move |window, event| {
+        match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                let position = position.to_logical(window.scale_factor() as f64);
+                mouse = slint::LogicalPosition::new(position.x, position.y);
+            }
+            // Slint scrolls less than two thirds as far as Chromium does.
+            WindowEvent::MouseWheel { delta: winit::event::MouseScrollDelta::LineDelta(x, y), .. } => {
+                let lines = mdnote_core::platform::wheel_lines();
+                let notch = if lines == u32::MAX { window.size().height as f32 / window.scale_factor() * 0.875 } else { lines as f32 * NOTCH / 3. };
+                let event = slint::platform::WindowEvent::PointerScrolled { position: mouse, delta_x: x * NOTCH, delta_y: y * notch };
+                let _ = window.dispatch_event_with_result(event);
+                return EventResult::PreventDefault;
+            }
+            _ => {}
+        }
         // Not before the first frame, with which the window gets its ordinary size.
         if matches!(event, WindowEvent::RedrawRequested) && std::mem::take(&mut maximize) {
             slint::Timer::single_shot(std::time::Duration::ZERO, || shell::with_window(|ui| ui.window().set_maximized(true)));
