@@ -158,7 +158,7 @@ impl Document {
         let mut linked = link_last_word(&leaf.slice(0, caret.offset))?;
         linked.append(&leaf.slice(caret.offset, leaf.len()));
         *leaf = linked;
-        let caret = draft.enter(caret).ok()?;
+        let caret = draft.enter(caret, true).ok()?;
         Some(Typed { revision: draft.caret(caret), literal: None, marks: None })
     }
 
@@ -167,7 +167,7 @@ impl Document {
     fn over(&self, selection: Selection) -> Option<(Draft<'_>, Pos)> {
         let mut draft = Draft::new(self);
         let (a, b) = draft.ordered(selection).ok()?;
-        let caret = if a == b { a } else { draft.delete(a, b).ok()? };
+        let caret = if a == b { a } else { draft.make_room(selection).ok()? };
         let path = draft.path(caret.block).ok()?;
         let leaf = draft.get(&path);
         let code = matches!(leaf.kind, Kind::Code(_)) || leaf.text.marks_at(caret.offset).code;

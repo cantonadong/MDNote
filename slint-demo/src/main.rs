@@ -1,5 +1,7 @@
 #![windows_subsystem = "windows"]
 
+#[cfg(test)]
+mod against_old;
 mod blitz_app;
 mod blitz_view;
 mod blocks;
@@ -8,7 +10,9 @@ mod convert;
 mod edit;
 mod export;
 mod highlight;
+mod fitting;
 mod image_net;
+mod joining;
 mod markdown_out;
 mod tables;
 #[cfg(test)]

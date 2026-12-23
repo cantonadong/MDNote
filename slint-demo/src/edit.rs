@@ -5,9 +5,9 @@
 
 use crate::blocks::{
     Block, BlockId, Chip, Document, Kind, Mark, Marks, Nodes, Pos, ReadOnly, Revision, Rich, Selection, Splice, at, find,
-    leaves, next_grapheme, previous_grapheme,
+    leaves, leaves_of, next_grapheme, previous_grapheme,
 };
-use crate::tables;
+use crate::{fitting::Point, tables};
 use std::sync::Arc;
 
 type Edit = Result<Revision, ReadOnly>;
@@ -15,6 +15,8 @@ type Edit = Result<Revision, ReadOnly>;
 pub(crate) struct Draft<'a> {
     document: &'a Document,
     pub(crate) blocks: Nodes,
+    /// The block that a key selected as a whole instead of changing anything.
+    pub(crate) whole: Option<BlockId>,
 }
 
 fn joinable(a: &Block, b: &Block) -> bool {
@@ -42,7 +44,7 @@ pub fn sound(block: &Block) -> bool {
 
 impl<'a> Draft<'a> {
     pub(crate) fn new(document: &'a Document) -> Self {
-        Self { document, blocks: document.blocks.clone() }
+        Self { document, blocks: document.blocks.clone(), whole: None }
     }
 
     pub(crate) fn block(&self, kind: Kind, text: Rich, children: Nodes) -> Arc<Block> {
@@ -93,6 +95,16 @@ impl<'a> Draft<'a> {
     /// Both ends in document order, offsets kept inside the text.
     pub(crate) fn ordered(&self, selection: Selection) -> Result<(Pos, Pos), ReadOnly> {
         let leaves = leaves(&self.blocks);
+        let mut selection = selection;
+        if selection.collapsed()
+            && let Some(block) = find(&self.blocks, selection.focus.block).map(|p| at(&self.blocks, &p)).filter(|b| b.kind.container())
+        {
+            // A block that is selected as a whole.
+            let inside = leaves_of(block);
+            let (Some(first), Some(last)) = (inside.first(), inside.last()) else { return Err(ReadOnly) };
+            selection.anchor = Pos { block: first.id, offset: 0 };
+            selection.focus = Pos { block: last.id, offset: last.text.len() };
+        }
         let resolve = |pos: Pos| {
             let index = leaves.iter().position(|b| b.id == pos.block).ok_or(ReadOnly)?;
             Ok((index, pos.offset.min(leaves[index].text.len())))
@@ -180,8 +192,9 @@ impl<'a> Draft<'a> {
             self.blocks = vec![block];
             return Ok(caret);
         }
-        let cells = (self.cell(&self.path(a.block)?), self.cell(&self.path(b.block)?));
-        if cells.0 != cells.1 {
+        let (a_path, b_path) = (self.path(a.block)?, self.path(b.block)?);
+        let cells = (self.cell(&a_path), self.cell(&b_path));
+        if cells.0 != cells.1 && self.table(&a_path) == self.table(&b_path) {
             // What is left stays where it is.
             for (pos, text, from, to) in [(a, a_text, 0, a.offset), (b, b_text, b.offset, order[last].2)] {
                 if text {
@@ -201,60 +214,13 @@ impl<'a> Draft<'a> {
             let before = first.checked_sub(1).map(|i| order[i].0);
             return Ok(self.near(before, order.get(to).map(|l| l.0)).unwrap_or(a));
         }
-        let rest = if b_text {
-            let path = self.path(b.block)?;
-            self.get(&path).text.slice(b.offset, order[last].2)
-        } else {
-            Rich::default()
-        };
-        // Deleting from the very start of a block into another one leaves the other block.
-        let (keep, gone) = if b_text && (!a_text || (a.offset == 0 && !rest.is_empty())) {
-            let path = self.path(b.block)?;
-            self.edit(&path).text = rest;
-            (Some(Pos { block: b.block, offset: 0 }), first..last)
-        } else if a_text {
-            let path = self.path(a.block)?;
-            let block = self.edit(&path);
-            block.text = block.text.slice(0, a.offset);
-            block.append(&rest);
-            (Some(a), first + 1..last + 1)
-        } else {
-            (None, first..last + 1)
-        };
-        let gone: Vec<BlockId> = order[gone].iter().map(|l| l.0).collect();
-        self.prune_tables(&gone);
-        gone.iter().for_each(|id| self.prune(*id));
-        if let Some(caret) = keep {
-            return Ok(caret);
-        }
-        let before = first.checked_sub(1).map(|i| order[i].0);
-        let after = order.get(last + 1).map(|l| l.0);
-        Ok(self.near(before, after).unwrap_or(a))
+        let (from, to) = (self.point(a, false)?, self.point(b, true)?);
+        Ok(self.delete_range(from, to))
     }
 
-    /// Takes the child at `path` out of its container (out of the list, for a list item), which
-    /// splits around it.
-    fn lift(&mut self, path: &[usize]) {
-        let (i, parent) = path.split_last().unwrap();
-        let node = self.remove(path);
-        let container = self.get(parent).clone();
-        self.edit(parent).children.truncate(*i);
-        let mut tail = Vec::new();
-        if container.children.len() > *i {
-            tail.push(self.block(container.kind.clone(), Rich::default(), container.children[*i..].to_vec()));
-        }
-        let mut up = parent.to_vec();
-        if container.kind.is_item() {
-            let item = up.pop().unwrap();
-            let list = self.get(&up).clone();
-            tail.extend_from_slice(&list.children[item + 1..]);
-            self.edit(&up).children.truncate(item + 1);
-            if !tail.is_empty() {
-                tail = vec![self.block(list.kind, Rich::default(), tail)];
-            }
-        }
-        *up.last_mut().unwrap() += 1;
-        self.insert(&up, std::iter::once(node).chain(tail));
+    fn table(&self, path: &[usize]) -> Option<BlockId> {
+        let blocks = (1..path.len()).rev().map(|d| self.get(&path[..d]));
+        blocks.into_iter().find(|b| matches!(b.kind, Kind::Table { .. })).map(|b| b.id)
     }
 
     /// The list items a selection covers: the list's path and the first and last item.
@@ -268,7 +234,7 @@ impl<'a> Draft<'a> {
     }
 
     /// Shift+Tab, and Backspace at the start of an item.
-    fn lift_items(&mut self, list: &[usize], first: usize, last: usize) {
+    pub(crate) fn lift_items(&mut self, list: &[usize], first: usize, last: usize) {
         let kind = self.get(list).kind.clone();
         let task = kind == Kind::Tasks;
         let mut items = self.get(list).children.clone();
@@ -313,247 +279,96 @@ impl<'a> Draft<'a> {
         if inside.iter().any(|l| !l.text.is_empty() || l.kind == Kind::Opaque) {
             return None;
         }
-        let ids: Vec<BlockId> = leaves(&self.blocks).iter().map(|l| l.id).collect();
-        let first = ids.iter().position(|id| *id == inside[0].id)?;
-        let before = first.checked_sub(1).map(|i| ids[i]);
-        let after = ids.get(first + inside.len()).copied();
-        self.remove(&path[..depth]);
-        let list = &path[..depth - 1];
-        if self.get(list).children.is_empty() {
-            self.remove(list);
-        }
-        Some(self.near(before, after).unwrap_or_default())
+        let list = self.get(&path[..depth - 1]);
+        let id = if list.children.len() == 1 { list.id } else { item.id };
+        self.drop_block(id).ok()
     }
 
-    /// Appends the text of the leaf `from` to the leaf `into` and removes the former.
-    fn join(&mut self, into: BlockId, from: BlockId) -> Result<Pos, ReadOnly> {
-        let text = {
-            let path = self.path(from)?;
-            self.get(&path).text.clone()
-        };
-        let path = self.path(into)?;
-        let block = self.edit(&path);
-        let offset = block.text.len();
-        block.append(&text);
-        self.prune(from);
-        Ok(Pos { block: into, offset })
-    }
-
-    /// Backspace at the start of a leaf.
-    fn join_backward(&mut self, path: &[usize]) -> Result<Option<Pos>, ReadOnly> {
-        let leaf = self.get(path);
-        let (id, empty) = (leaf.id, leaf.text.is_empty());
-        let here = Pos { block: id, offset: 0 };
-        let top = path.iter().all(|i| *i == 0);
-        let clear = match leaf.kind {
-            Kind::Code(_) => empty || top,
-            Kind::Heading(_) => empty && top,
-            _ => false,
-        };
-        if clear {
-            self.edit(path).kind = Kind::Paragraph;
-            return Ok(Some(here));
-        }
-        if let Some((list, first, last)) = self.items(here, here) {
-            self.lift_items(&list, first, last);
-            return Ok(Some(here));
-        }
-        // The level at which something precedes the leaf.
-        let mut level = path.len() - 1;
-        while path[level] == 0 {
-            if level == 0 || matches!(self.container(&path[..level]), Some(Kind::Columns(_) | Kind::Cell(_))) {
-                let quoted = matches!(self.container(&path[..path.len() - 1]), Some(Kind::Quote | Kind::Callout));
-                if quoted {
-                    self.lift(path);
-                }
-                return Ok(quoted.then_some(here));
-            }
-            level -= 1;
-        }
-        let mut before = path[..=level].to_vec();
-        *before.last_mut().unwrap() -= 1;
-        if level + 1 < path.len() {
-            return Ok(match self.get(&path[..=level]).kind {
-                Kind::Column => {
-                    let column = self.remove(&path[..=level]);
-                    self.edit(&before).children.extend(column.children.iter().cloned());
-                    Some(here)
-                }
-                Kind::Quote | Kind::Callout => {
-                    self.lift(path);
-                    Some(here)
-                }
-                _ => None,
-            });
-        }
-        let previous = self.get(&before);
-        let previous_id = previous.id;
-        Ok(match previous.kind {
-            Kind::Rule | Kind::Image(_) if empty => {
-                self.prune(id);
-                Some(Pos { block: previous_id, offset: 0 })
-            }
-            Kind::Rule | Kind::Image(_) => {
-                self.remove(&before);
-                Some(here)
-            }
-            // A toggle needs its title and a body.
-            Kind::Summary if self.get(&path[..level]).children.len() == 2 => None,
-            Kind::Summary => Some(self.join(previous_id, id)?),
-            _ if previous.kind.is_text() && previous.text.is_empty() => {
-                self.remove(&before);
-                Some(here)
-            }
-            _ if previous.kind.is_text() => Some(self.join(previous_id, id)?),
-            _ if previous.kind.is_list() => match leaves(&previous.children).last() {
-                Some(last) if last.kind.is_text() => {
-                    let last = last.id;
-                    Some(self.join(last, id)?)
-                }
-                _ => None,
-            },
-            Kind::Quote | Kind::Callout | Kind::Toggle(true) => {
-                let leaf = self.remove(path);
-                self.edit(&before).children.push(leaf);
-                Some(here)
-            }
-            _ => None,
-        })
-    }
-
-    /// Delete at the end of a leaf.
-    fn join_forward(&mut self, path: &[usize]) -> Result<Option<Pos>, ReadOnly> {
-        let leaf = self.get(path);
-        let (id, empty, end) = (leaf.id, leaf.text.is_empty(), leaf.text.len());
-        let here = Pos { block: id, offset: end };
-        let summary = leaf.kind == Kind::Summary;
-        let order = leaves(&self.blocks);
-        let index = order.iter().position(|l| l.id == id).ok_or(ReadOnly)?;
-        let Some(next) = order.get(index + 1).map(|l| Block::clone(l)) else { return Ok(None) };
-        let next_path = self.path(next.id)?;
-        let common = path.iter().zip(&next_path).take_while(|(a, b)| a == b).count();
-        // Columns and toggle titles keep to themselves.
-        let crosses = |path: &[usize]| {
-            (common + 1..path.len())
-                .any(|d| matches!(self.get(&path[..d]).kind, Kind::Columns(_) | Kind::Column | Kind::Toggle(_) | Kind::Table { .. } | Kind::Cell(_)))
-        };
-        if crosses(path) || crosses(&next_path) || next.kind == Kind::Opaque {
-            return Ok(None);
-        }
-        if next.kind.atom() {
-            self.prune(next.id);
-            return Ok(Some(here));
-        }
-        if summary && self.get(&path[..path.len() - 1]).children.len() == 2 {
-            return Ok(None);
-        }
-        let quoted = next_path.len() > path.len()
-            && matches!(self.container(&next_path[..next_path.len() - 1]), Some(Kind::Quote | Kind::Callout));
-        if empty && !summary && path.len() == next_path.len() && common + 1 == path.len() {
-            self.remove(path);
-            return Ok(Some(Pos { block: next.id, offset: 0 }));
-        }
-        if quoted {
-            self.lift(&next_path);
-            return Ok(Some(here));
-        }
-        self.join(id, next.id).map(Some)
-    }
-
-    /// Enter with a collapsed caret.
-    pub(crate) fn enter(&mut self, caret: Pos) -> Result<Pos, ReadOnly> {
+    /// Enter with a collapsed caret; `empty` lines leave the block they are in.
+    pub(crate) fn enter(&mut self, caret: Pos, leaves_empty: bool) -> Result<Pos, ReadOnly> {
         let path = self.path(caret.block)?;
         let (index, parent) = (path[path.len() - 1], &path[..path.len() - 1]);
         let leaf = self.get(&path).clone();
-        let empty = leaf.text.is_empty();
+        let count = self.kids(parent).len();
         match leaf.kind {
             Kind::Code(_) => {
                 let text = leaf.text.text();
+                if leaves_empty && caret.offset == text.len() && text.ends_with("\n\n") {
+                    // The third Enter goes on below.
+                    self.edit(&path).text = leaf.text.slice(0, text.len() - 2);
+                    return self.leave(leaf.id);
+                }
                 let line = &text[text[..caret.offset].rfind('\n').map_or(0, |i| i + 1)..caret.offset];
                 let indent: String = line.chars().take_while(|c| matches!(c, ' ' | '\t')).collect();
                 let added = format!("\n{indent}");
                 self.type_text(caret, &Rich::new(&added, Marks::default()))?;
                 return Ok(Pos { offset: caret.offset + added.len(), ..caret });
             }
-            Kind::Summary => {
+            Kind::Summary if leaves_empty => {
                 let toggle = self.edit(parent);
                 toggle.kind = Kind::Toggle(true);
                 let first = leaves(&toggle.children[1..]).first().map(|l| l.id).ok_or(ReadOnly)?;
                 return Ok(Pos { block: first, offset: 0 });
             }
-            Kind::Rule | Kind::Image(_) => {
-                let block = self.paragraph(Rich::default());
-                let caret = Pos { block: block.id, offset: 0 };
-                let mut to = path.clone();
-                *to.last_mut().unwrap() += 1;
-                self.insert(&to, [block]);
-                return Ok(caret);
+            _ if !leaf.kind.is_text() => {
+                // Above a rule or picture that begins the note, below any other.
+                if index == 0 && (parent.is_empty() || count > 1) {
+                    let block = self.paragraph(Rich::default());
+                    let caret = Pos { block: block.id, offset: 0 };
+                    self.insert(&path, [block]);
+                    return Ok(caret);
+                }
+                return self.leave(leaf.id);
             }
             _ => {}
         }
         let holder = self.container(parent).cloned();
-        let count = if parent.is_empty() { self.blocks.len() } else { self.get(parent).children.len() };
         let last = index + 1 == count;
-        if empty && leaf.kind == Kind::Paragraph {
-            match &holder {
-                Some(Kind::Toggle(_)) if count == 2 => {
-                    // The body's only line stays; writing goes on below the toggle.
-                    let block = self.paragraph(Rich::default());
-                    let caret = Pos { block: block.id, offset: 0 };
-                    let mut to = parent.to_vec();
-                    *to.last_mut().unwrap() += 1;
-                    self.insert(&to, [block]);
-                    return Ok(caret);
-                }
-                Some(Kind::Toggle(_)) if last => {
-                    self.lift(&path);
-                    return Ok(caret);
-                }
-                Some(Kind::Quote | Kind::Callout) => {
-                    if !last && index > 0 {
-                        // Splits in two, the empty line starting the second.
-                        let rest = self.edit(parent).children.split_off(index);
-                        let second = self.block(holder.unwrap(), Rich::default(), rest);
-                        let mut to = parent.to_vec();
-                        *to.last_mut().unwrap() += 1;
-                        self.insert(&to, [second]);
-                    } else {
-                        self.lift(&path);
-                    }
-                    return Ok(caret);
-                }
-                Some(kind) if kind.is_item() && last => {
-                    let list = &parent[..parent.len() - 1];
-                    let item = parent[parent.len() - 1];
-                    let outer = &list[..list.len() - 1];
-                    let same = self.container(outer).is_some_and(|k| {
-                        std::mem::discriminant(k) == std::mem::discriminant(kind)
-                    });
-                    if same && item + 1 == self.get(list).children.len() {
-                        // The last line of a sublist goes on in the outer list.
-                        let kind = kind.split();
-                        let leaf = self.remove(&path);
-                        if self.get(parent).children.is_empty() {
-                            self.remove(parent);
-                            if self.get(list).children.is_empty() {
-                                self.remove(list);
-                            }
+        let item = holder.as_ref().is_some_and(Kind::is_item);
+        if leaves_empty && leaf.text.is_empty() && (!item || last) {
+            if matches!(holder, Some(Kind::Toggle(_))) && count == 2 && leaf.kind == Kind::Paragraph {
+                // The body's only line stays; writing goes on below the toggle.
+                return self.leave(self.get(parent).id);
+            }
+            if let Some(kind) = holder.as_ref().filter(|_| item) {
+                let list = &parent[..parent.len() - 1];
+                let outer = &list[..list.len() - 1];
+                let same = self.container(outer).is_some_and(|k| std::mem::discriminant(k) == std::mem::discriminant(kind));
+                if same && parent[parent.len() - 1] + 1 == self.get(list).children.len() {
+                    // The last line of a sublist goes on in the outer list.
+                    let leaf = self.remove(&path);
+                    if self.get(parent).children.is_empty() {
+                        self.remove(parent);
+                        if self.get(list).children.is_empty() {
+                            self.remove(list);
                         }
-                        let item = self.block(kind, Rich::default(), vec![leaf]);
-                        let mut to = outer.to_vec();
-                        *to.last_mut().unwrap() += 1;
-                        self.insert(&to, [item]);
-                    } else {
-                        self.lift(&path);
                     }
+                    let item = self.block(kind.split(), Rich::default(), vec![leaf]);
+                    let mut to = outer.to_vec();
+                    *to.last_mut().unwrap() += 1;
+                    self.insert(&to, [item]);
                     return Ok(caret);
                 }
-                _ => {}
+            }
+            // An empty line in the middle splits what it is in. (The old editor even made a new
+            // column of it, in a block of as many columns as before.)
+            let splits = |kind: &Kind| matches!(kind, Kind::Quote | Kind::Callout);
+            if !last && index > 0 && holder.as_ref().is_some_and(splits) {
+                let rest = self.edit(parent).children.split_off(index);
+                let second = self.block(holder.unwrap(), Rich::default(), rest);
+                let mut to = parent.to_vec();
+                *to.last_mut().unwrap() += 1;
+                self.insert(&to, [second]);
+                return Ok(caret);
+            }
+            if self.lift_leaf(&path) {
+                return Ok(caret);
             }
         }
         // What a heading is split into goes on as a paragraph; so does an empty line before it.
         let left = leaf.text.slice(0, caret.offset);
         let right = leaf.text.slice(caret.offset, leaf.text.len());
+        let whole = leaf.kind == Kind::Paragraph;
         let (new, old_is_right) = if left.is_empty() && !right.is_empty() {
             (self.paragraph(left), true)
         } else {
@@ -564,7 +379,8 @@ impl<'a> Draft<'a> {
         let mut second = path.clone();
         *second.last_mut().unwrap() += 1;
         self.insert(if old_is_right { &path } else { &second }, [new]);
-        if let Some(kind) = holder.filter(Kind::is_item) {
+        // An item cannot begin with a heading.
+        if let Some(kind) = holder.filter(|_| item && whole) {
             let rest = self.edit(parent).children.split_off(index + 1);
             let item = self.block(kind.split(), Rich::default(), rest);
             let mut to = parent.to_vec();
@@ -574,18 +390,49 @@ impl<'a> Draft<'a> {
         Ok(after)
     }
 
+    /// Enter over a selection of several blocks: what is left is split where they were.
+    fn split_range(&mut self, a: Pos, b: Pos) -> Result<Pos, ReadOnly> {
+        let (first, last) = (self.path(a.block)?, self.path(b.block)?);
+        let kind = self.get(&first).kind.clone();
+        let at_end = b.offset == self.get(&last).text.len();
+        let caret = self.delete(a, b)?;
+        let path = self.path(caret.block)?;
+        let leaf = self.get(&path).clone();
+        if !leaf.kind.is_text() {
+            return Ok(caret);
+        }
+        let next = if at_end || kind == Kind::Summary || leaf.kind == Kind::Summary { Kind::Paragraph } else { leaf.kind.clone() };
+        let block = self.block(next, leaf.text.slice(caret.offset, leaf.text.len()), Vec::new());
+        let after = Pos { block: block.id, offset: 0 };
+        let edited = self.edit(&path);
+        edited.text = leaf.text.slice(0, caret.offset);
+        if !at_end && a.offset == 0 && kind != Kind::Paragraph && kind != Kind::Summary && leaf.kind != Kind::Summary {
+            edited.kind = Kind::Paragraph;
+        }
+        let mut to = path.clone();
+        *to.last_mut().unwrap() += 1;
+        self.insert(&to, [block]);
+        Ok(after)
+    }
+
     /// Deletes the selection to put something in its place; a selected picture or rule makes way for
     /// a paragraph.
     pub(crate) fn make_room(&mut self, selection: Selection) -> Result<Pos, ReadOnly> {
         let (a, b) = self.ordered(selection)?;
         let path = self.path(a.block)?;
+        let (first, last) = (path.clone(), self.path(b.block)?);
+        let apart = self.cell(&first) != self.cell(&last) && self.table(&first) == self.table(&last);
+        let order = leaves(&self.blocks);
+        let all = order[0].id == a.block && order.last().is_some_and(|l| l.id == b.block && l.text.len() == b.offset) && a.offset == 0;
         let caret = if a.block == b.block && self.get(&path).kind.atom() {
             self.remove(&path);
             None
         } else if a == b {
             return Ok(a);
-        } else {
+        } else if all || a.block == b.block || apart {
             Some(self.delete(a, b)?)
+        } else {
+            return self.clear_for_text(a, b);
         };
         let path = match caret {
             Some(caret) => self.path(caret.block)?,
@@ -800,9 +647,56 @@ impl Document {
     pub fn split(&self, selection: Selection) -> Edit {
         let mut draft = Draft::new(self);
         let (a, b) = draft.ordered(selection)?;
-        let caret = if a.block == b.block && a == b { a } else { draft.delete(a, b)? };
-        let caret = draft.enter(caret)?;
+        if let Some(block) = self.taken(selection) {
+            // Above what begins its container, below any other.
+            let path = draft.path(block)?;
+            let caret = if path[path.len() - 1] == 0 && (path.len() == 1 || draft.kids(&path[..path.len() - 1]).len() > 1) {
+                let block = draft.paragraph(Rich::default());
+                let caret = Pos { block: block.id, offset: 0 };
+                draft.insert(&path, [block]);
+                caret
+            } else {
+                draft.leave(block)?
+            };
+            return Ok(draft.caret(caret));
+        }
+        let path = draft.path(a.block)?;
+        let kind = &draft.get(&path).kind;
+        let code = matches!(kind, Kind::Code(_));
+        // The rest of a heading stays one, and a toggle keeps its title.
+        let item = draft.container(&path[..path.len() - 1]).is_some_and(Kind::is_item);
+        let title = matches!(kind, Kind::Heading(_) | Kind::Summary) && !item;
+        let caret = if a == b {
+            draft.enter(a, true)?
+        } else if (a.block == b.block && !title) || code {
+            let caret = draft.make_room(selection)?;
+            draft.enter(caret, false)?
+        } else {
+            draft.split_range(a, b)?
+        };
         Ok(draft.caret(caret))
+    }
+
+    /// The block that is selected as a whole, other than a rule or picture.
+    pub fn taken(&self, selection: Selection) -> Option<BlockId> {
+        let block = self.find(selection.focus.block)?;
+        (selection.collapsed() && block.kind.container()).then_some(block.id)
+    }
+
+    /// Text is not selected across the edge of a cell when it would end at the start of a line;
+    /// then it is the first block that is.
+    pub fn settled(&self, selection: Selection) -> Selection {
+        let draft = Draft::new(self);
+        let Ok((a, b)) = draft.ordered(selection) else { return selection };
+        if selection.collapsed() || b.offset > 0 {
+            return selection;
+        }
+        let (Ok(first), Ok(last)) = (draft.path(a.block), draft.path(b.block)) else { return selection };
+        let leaf = draft.get(&first);
+        if draft.cell(&first) == draft.cell(&last) || !leaf.kind.is_text() || !draft.get(&last).kind.is_text() {
+            return selection;
+        }
+        Selection { anchor: Pos { offset: 0, ..a }, focus: Pos { offset: leaf.text.len(), ..a } }
     }
 
     pub fn delete_backward(&self, selection: Selection) -> Edit {
@@ -816,6 +710,11 @@ impl Document {
     fn delete_at(&self, selection: Selection, back: bool) -> Edit {
         let mut draft = Draft::new(self);
         let (a, b) = draft.ordered(selection)?;
+        if let Some(block) = self.taken(selection) {
+            let path = draft.path(block)?;
+            let caret = draft.delete_range(Point::before(&path), Point::after(&path));
+            return Ok(draft.caret(caret));
+        }
         let path = draft.path(a.block)?;
         if a != b || draft.get(&path).kind.atom() {
             let caret = draft.delete(a, b)?;
@@ -831,8 +730,14 @@ impl Document {
             let caret = draft.delete(Pos { offset: from, ..a }, Pos { offset: to, ..a })?;
             return Ok(draft.caret(caret));
         }
-        let caret = if back { draft.join_backward(&path)? } else { draft.join_forward(&path)? };
+        let caret = if back { draft.join_backward(a.block)? } else { draft.join_forward(a.block)? };
         Ok(match caret {
+            // A line that is selected as a whole.
+            Some(caret) if draft.whole.is_some_and(|id| self.find(id).is_some_and(|b| b.kind.is_text())) => {
+                let path = draft.path(caret.block)?;
+                let end = Pos { offset: draft.get(&path).text.len(), ..caret };
+                draft.finish(Selection { anchor: Pos { offset: 0, ..caret }, focus: end })
+            }
             Some(caret) => draft.caret(caret),
             None => self.unchanged(selection),
         })
@@ -843,7 +748,7 @@ impl Document {
         let mut draft = Draft::new(self);
         let (a, b) = draft.ordered(selection)?;
         let path = draft.path(a.block)?;
-        if a.block == b.block && matches!(draft.get(&path).kind, Kind::Code(_)) {
+        if a.block == b.block && matches!(draft.get(&path).kind, Kind::Code(_)) && !(out && draft.items(a, b).is_some()) {
             return self.indent_code(draft, selection, a, b, out).map(Some);
         }
         let Some((list, first, last)) = draft.items(a, b) else { return Ok(None) };
@@ -873,7 +778,7 @@ impl Document {
         let path = draft.path(a.block)?;
         let text = draft.get(&path).text.text();
         let start = text[..a.offset].rfind('\n').map_or(0, |i| i + 1);
-        if !out && !text[a.offset..b.offset].contains('\n') {
+        if !out && a == b {
             return self.replace(selection, "\t", &Marks::default());
         }
         let mut result = text[..start].to_owned();
@@ -896,7 +801,7 @@ impl Document {
                     result.push_str(&line[cut..]);
                 } else {
                     for (end, old) in ends.iter_mut().zip(old) {
-                        *end += usize::from(old > position || (old == position && old == b.offset));
+                        *end += usize::from(old >= position);
                     }
                     result.push('\t');
                     result.push_str(line);

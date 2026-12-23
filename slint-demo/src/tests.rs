@@ -222,7 +222,8 @@ fn edit(document: &mut Document, random: &mut Random) {
     };
     let start = random.below(3) == 0;
     let anchor = if start && focus.offset == 0 && focus.block == anchor.block { focus } else { anchor };
-    let selection = Selection { anchor, focus };
+    let taken = document.taken(document.selection).is_some() && random.below(3) > 0;
+    let selection = if taken { document.selection } else { Selection { anchor, focus } };
     document.selection = selection;
     let revision = match random.below(16) {
         0 | 1 => document.split(selection),
@@ -270,13 +271,17 @@ fn edit(document: &mut Document, random: &mut Random) {
         _ => document.replace(selection, random.pick(TEXTS), &marks(random)),
     };
     let Ok(revision) = revision else { return };
+    let before = document.blocks.clone();
     document.commit(revision, random.below(2) == 0);
     for block in document.blocks.iter().filter(|b| b.source.is_none()) {
-        assert!(crate::edit::sound(block), "{selection:?} made {block:?}");
+        let fits = !matches!(block.kind, Kind::Summary | Kind::Item | Kind::Task(_) | Kind::Column | Kind::Row | Kind::Cell(_));
+        assert!(fits && crate::edit::sound(block), "{selection:?} of\n{}\nmade {block:?}", outline(&before));
     }
     for pos in [document.selection.anchor, document.selection.focus] {
         let block = document.find(pos.block).expect("the caret is in the note");
-        assert!(!block.kind.container() && block.text.text().is_char_boundary(pos.offset), "{pos:?} in {block:?}");
+        // A block that is selected as a whole has the caret itself.
+        let whole = document.taken(document.selection) == Some(block.id) && pos.offset == 0;
+        assert!(whole || !block.kind.container() && block.text.text().is_char_boundary(pos.offset), "{pos:?} in {block:?}");
     }
     let mut ids = Vec::new();
     fn collect(blocks: &Nodes, ids: &mut Vec<u64>) {
