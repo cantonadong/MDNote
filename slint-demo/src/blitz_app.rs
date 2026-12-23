@@ -792,7 +792,7 @@ fn debug_output(ui: &BlitzWindow, state: &mut State) {
 /// `key [ctrl+][shift+]NAME`, `preedit TEXT` / `commit TEXT` (input method), `text PATH` (the
 /// status line), `times PATH` (key-to-frame log), `do NAME` (a button), `open PATH`, `tree PATH`,
 /// `find TEXT`, `click|right|double|press|over|release X Y` (anywhere in the window), `keys TEXT` (to what has the
-/// focus), `shot PATH` (the window as raw RGBA). Steps are 100 ms apart unless `wait`ed.
+/// focus), `drop PATH` (a file, where the pointer is), `zoom PERCENT`, `shot PATH` (the window as raw RGBA). Steps are 100 ms apart unless `wait`ed.
 fn run_script(
     weak: slint::Weak<BlitzWindow>,
     state: Rc<RefCell<State>>,
@@ -835,6 +835,7 @@ fn run_script(
                     let _ = window.dispatch_event_with_result(Event::PointerReleased { position, button });
                 }
             }
+            "drop" => pictures::dropped(&ui, rest.into()),
             "press" | "release" => {
                 use slint::platform::{PointerEventButton::Left as button, WindowEvent as Event};
                 let position = slint::LogicalPosition::new(num(1), num(2));
@@ -925,6 +926,7 @@ fn scripted(ui: &BlitzWindow, state: &mut State, command: &str, rest: &str) -> u
             state.moved = true;
             flush(ui, state);
         }
+        "zoom" => state.set_zoom(ui, rest.parse().unwrap_or(100)),
         "preedit" => {
             state.compose(rest, None);
             flush(ui, state);

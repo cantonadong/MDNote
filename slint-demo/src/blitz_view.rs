@@ -695,9 +695,11 @@ impl BlitzView {
         if !std::mem::take(&mut self.stale) || self.width == 0. {
             return;
         }
+        // Only what has come by now is certain to be in the page afterwards.
+        let delivered = std::mem::take(&mut *self.delivered_images.lock().unwrap());
         self.doc.resolve(self.started.elapsed().as_secs_f64());
         // Both, not only the first that applies.
-        if self.mark_invalid_images() | self.widen_tables() {
+        if self.mark_invalid_images(delivered) | self.widen_tables() {
             self.doc.resolve(self.started.elapsed().as_secs_f64());
         }
         if self.fit_scrollbar() && self.widen_tables() {
@@ -1154,10 +1156,9 @@ impl BlitzView {
 
     /// Marks figures whose image could not be read or decoded, like the old node view's `error`
     /// handler, so the CSS shows the "图片已失效" caption. Returns whether anything changed.
-    fn mark_invalid_images(&mut self) -> bool {
+    fn mark_invalid_images(&mut self, delivered: Vec<String>) -> bool {
         let failed = std::mem::take(&mut *self.failed_images.lock().unwrap());
         // Delivered bodies have been processed by the preceding resolve; no image = decode error.
-        let delivered = std::mem::take(&mut *self.delivered_images.lock().unwrap());
         if failed.is_empty() && delivered.is_empty() && !std::mem::take(&mut self.new_pictures) {
             return false;
         }
