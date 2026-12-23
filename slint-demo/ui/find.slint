@@ -1,0 +1,254 @@
+import { Theme } from "theme.slint";
+import { Texts } from "texts.slint";
+import { Icon } from "icon.slint";
+import { IconButton } from "overlay-controls.slint";
+
+component FindPrimaryButton inherits Rectangle {
+    in property <string> label;
+    callback clicked();
+
+    height: 26px;
+    width: txt.preferred-width + 20px;
+    border-radius: 5px;
+    border-width: 1px;
+    border-color: Theme.accent;
+    background: ta.has-hover ? #3491eb : Theme.accent;
+
+    txt := Text {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text: root.label;
+        color: #ffffff;
+        font-size: 12.5px;
+        font-weight: 500;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    ta := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Find and replace bar mirrored from frontend/src/lib/components/FindReplace.svelte.
+export component FindReplace inherits Rectangle {
+    in-out property <string> query: "";
+    in-out property <string> replacement: "";
+    in property <int> match-count: 0;
+    in property <int> active-index: -1;
+
+    callback query-changed(string);
+    callback next();
+    callback prev();
+    callback replace-one();
+    callback replace-all();
+    callback close();
+
+    public function focus-query() {
+        query-input.focus();
+        query-input.select-all();
+    }
+
+    public function focus-replacement() {
+        replace-input.focus();
+        replace-input.select-all();
+    }
+
+    height: rows.preferred-height;
+    background: Theme.sidebar-bg;
+
+    Rectangle {
+        y: parent.height - 1px;
+        width: parent.width;
+        height: 1px;
+        background: Theme.border;
+    }
+
+    rows := VerticalLayout {
+        padding-top: 8px;
+        padding-bottom: 8px;
+        padding-left: 14px;
+        padding-right: 44px;
+        spacing: 4px;
+
+        HorizontalLayout {
+            spacing: 8px;
+
+            Rectangle {
+                width: 14px;
+                Icon {
+                    y: (parent.height - self.height) / 2;
+                    name: "search";
+                    size: 14px;
+                    color: Theme.text-secondary;
+                }
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+                max-width: 320px;
+                height: 26px;
+                border-radius: 5px;
+                border-width: 1px;
+                border-color: query-input.has-focus ? Theme.accent : Theme.border;
+                background: Theme.content-bg;
+
+                if root.query == "": Text {
+                    x: 8px;
+                    width: max(0px, parent.width - 16px);
+                    height: parent.height;
+                    text: Texts.get("findreplace.findPlaceholder", Texts.language);
+                    color: Theme.text-secondary;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                query-input := TextInput {
+                    x: 8px;
+                    width: max(0px, parent.width - 16px);
+                    height: parent.height;
+                    text <=> root.query;
+                    font-size: 13px;
+                    color: Theme.text-primary;
+                    single-line: true;
+                    vertical-alignment: center;
+                    edited => { root.query-changed(self.text); }
+                    key-pressed(event) => {
+                        if event.text == Key.Return {
+                            if event.modifiers.shift { root.prev(); }
+                            else { root.next(); }
+                            return accept;
+                        }
+                        if event.text == Key.Escape {
+                            root.close();
+                            return accept;
+                        }
+                        return reject;
+                    }
+                }
+            }
+
+            Rectangle {
+                width: max(42px, count-txt.preferred-width + 4px);
+                count-txt := Text {
+                    width: parent.width;
+                    height: parent.height;
+                    text: root.match-count > 0
+                        ? "\{root.active-index + 1}/\{root.match-count}"
+                        : "0/0";
+                    color: Theme.text-secondary;
+                    font-size: 12px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 4px;
+                IconButton {
+                    icon-name: "chevron-up";
+                    icon-size: 14px;
+                    btn-size: 26px;
+                    icon-color: Theme.text-primary;
+                    hover-icon-color: Theme.accent;
+                    hover-bg: Theme.hover-bg;
+                    clicked => { root.prev(); }
+                }
+                IconButton {
+                    icon-name: "chevron-down";
+                    icon-size: 14px;
+                    btn-size: 26px;
+                    icon-color: Theme.text-primary;
+                    hover-icon-color: Theme.accent;
+                    hover-bg: Theme.hover-bg;
+                    clicked => { root.next(); }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+
+            Rectangle {
+                width: 14px;
+                Icon {
+                    y: (parent.height - self.height) / 2;
+                    name: "replace";
+                    size: 14px;
+                    color: Theme.text-secondary;
+                }
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+                max-width: 320px;
+                height: 26px;
+                border-radius: 5px;
+                border-width: 1px;
+                border-color: replace-input.has-focus ? Theme.accent : Theme.border;
+                background: Theme.content-bg;
+
+                if root.replacement == "": Text {
+                    x: 8px;
+                    width: max(0px, parent.width - 16px);
+                    height: parent.height;
+                    text: Texts.get("findreplace.replacePlaceholder", Texts.language);
+                    color: Theme.text-secondary;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                replace-input := TextInput {
+                    x: 8px;
+                    width: max(0px, parent.width - 16px);
+                    height: parent.height;
+                    text <=> root.replacement;
+                    font-size: 13px;
+                    color: Theme.text-primary;
+                    single-line: true;
+                    vertical-alignment: center;
+                    key-pressed(event) => {
+                        if event.text == Key.Return {
+                            root.replace-one();
+                            return accept;
+                        }
+                        if event.text == Key.Escape {
+                            root.close();
+                            return accept;
+                        }
+                        return reject;
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 4px;
+                FindPrimaryButton {
+                    label: Texts.get("findreplace.replace", Texts.language);
+                    clicked => { root.replace-one(); }
+                }
+                FindPrimaryButton {
+                    label: Texts.get("findreplace.replaceAll", Texts.language);
+                    clicked => { root.replace-all(); }
+                }
+            }
+        }
+    }
+
+    IconButton {
+        x: parent.width - 38px;
+        y: 8px;
+        icon-name: "close";
+        icon-size: 16px;
+        btn-size: 28px;
+        radius: 6px;
+        icon-color: Theme.text-secondary;
+        hover-icon-color: Theme.text-primary;
+        hover-bg: Theme.hover-bg;
+        clicked => { root.close(); }
+    }
+}

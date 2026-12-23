@@ -1,0 +1,199 @@
+import { Theme } from "theme.slint";
+import { Icon } from "icon.slint";
+
+// Floating drag label (.block-drag-ghost), offset (+12, +12) from the pointer.
+export component DragGhost inherits Rectangle {
+    in property <length> pointer-x: 0px;
+    in property <length> pointer-y: 0px;
+    in property <string> text;
+
+    x: root.pointer-x + 12px;
+    y: root.pointer-y + 12px;
+    width: min(320px, label.preferred-width + 20px);
+    height: label.preferred-height + 10px;
+    opacity: 0.85;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Theme.border;
+    background: Theme.content-bg;
+    drop-shadow-blur: 14px;
+    drop-shadow-offset-x: 0px;
+    drop-shadow-offset-y: 4px;
+    drop-shadow-color: rgba(0, 0, 0, 0.18);
+    clip: true;
+
+    label := Text {
+        x: 10px;
+        y: 5px;
+        width: max(0px, parent.width - 20px);
+        text: root.text;
+        color: Theme.text-primary;
+        font-size: 13px;
+        overflow: elide;
+    }
+}
+
+// Horizontal drop line between blocks (.block-drop-indicator).
+export component DropIndicator inherits Rectangle {
+    height: 4px;
+    border-radius: 2px;
+    background: Theme.accent;
+}
+
+// Full-row multi-select / drop-target highlight (.row-highlight).
+export component RowHighlight inherits Rectangle {
+    in property <bool> dragging: false;
+    border-radius: 4px;
+    background: rgba(35, 131, 226, 0.13);
+    opacity: root.dragging ? 0.55 : 1.0;
+}
+
+// Translucent marquee shown during margin drag-select (.multi-select-marquee).
+export component MultiSelectMarquee inherits Rectangle {
+    background: rgba(35, 131, 226, 0.1);
+}
+
+// Active block frame shown when the drag handle menu opens (.selected-block-highlight).
+export component SelectedBlockHighlight inherits Rectangle {
+    border-radius: 4px;
+    background: rgba(35, 131, 226, 0.13);
+}
+
+export struct CodeLanguageOption {
+    value: string,
+    label: string,
+}
+
+// Windows 11 Chromium-style <select> popup for code blocks (default: 纯文本 / SQL / Java).
+export component CodeLanguageSelect {
+    in property <[CodeLanguageOption]> options: [
+        { value: "plaintext", label: "纯文本" },
+        { value: "sql", label: "SQL" },
+        { value: "java", label: "Java" },
+    ];
+    in property <string> selected-value: "plaintext";
+    in property <int> highlight-index: 0;
+    in property <length> popup-width: 112px;
+
+    callback option-selected(string);
+    callback highlight-changed(int);
+    callback close-requested();
+
+    width: max(96px, root.popup-width);
+    height: list-layout.preferred-height + 2px;
+
+    FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.DownArrow {
+                if root.options.length > 0 {
+                    root.highlight-changed(root.highlight-index + 1 >= root.options.length ? 0 : root.highlight-index + 1);
+                }
+                return accept;
+            }
+            if event.text == Key.UpArrow {
+                if root.options.length > 0 {
+                    root.highlight-changed(root.highlight-index - 1 < 0 ? root.options.length - 1 : root.highlight-index - 1);
+                }
+                return accept;
+            }
+            if event.text == Key.Return {
+                if root.options.length > 0 && root.highlight-index >= 0 && root.highlight-index < root.options.length {
+                    root.option-selected(root.options[root.highlight-index].value);
+                }
+                return accept;
+            }
+            if event.text == Key.Escape {
+                root.close-requested();
+                return accept;
+            }
+            return reject;
+        }
+
+        Rectangle {
+            width: parent.width;
+            height: parent.height;
+            background: #ffffff;
+            border-width: 1px;
+            border-color: rgba(0, 0, 0, 0.16);
+            border-radius: 6px;
+            drop-shadow-blur: 12px;
+            drop-shadow-offset-x: 0px;
+            drop-shadow-offset-y: 4px;
+            drop-shadow-color: rgba(0, 0, 0, 0.16);
+            clip: true;
+
+            TouchArea {}
+
+            list-layout := VerticalLayout {
+                padding: 4px;
+                spacing: 1px;
+
+                for opt[i] in root.options: Rectangle {
+                    height: 28px;
+                    border-radius: 4px;
+                    background: opt-ta.has-hover || i == root.highlight-index
+                        ? #0078d4
+                        : (opt.value == root.selected-value ? rgba(0, 120, 212, 0.12) : transparent);
+
+                    Text {
+                        x: 10px;
+                        width: max(0px, parent.width - 20px);
+                        height: parent.height;
+                        text: opt.label;
+                        color: (opt-ta.has-hover || i == root.highlight-index)
+                            ? #ffffff
+                            : #1a1a1a;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    opt-ta := TouchArea {
+                        mouse-cursor: MouseCursor.pointer;
+                        changed has-hover => {
+                            if self.has-hover { root.highlight-changed(i); }
+                        }
+                        clicked => { root.option-selected(opt.value); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Inline trigger matching .code-language-select inside code blocks.
+export component CodeLanguageButton inherits Rectangle {
+    in property <string> label: "纯文本";
+    callback clicked();
+
+    height: 26px;
+    width: min(130px, max(64px, btn-txt.preferred-width + 32px));
+    border-radius: 5px;
+    border-width: 1px;
+    border-color: Theme.border;
+    background: #ffffff;
+
+    btn-txt := Text {
+        x: 8px;
+        width: max(0px, parent.width - 32px);
+        height: parent.height;
+        text: root.label;
+        color: Theme.text-secondary;
+        font-size: 12px;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    Icon {
+        x: parent.width - 18px;
+        y: (parent.height - self.height) / 2;
+        name: "chevron-down";
+        size: 12px;
+        color: Theme.text-secondary;
+    }
+
+    TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+}

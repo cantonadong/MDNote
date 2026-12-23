@@ -1,0 +1,857 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Texts } from "texts.slint";
+import { Icon } from "icon.slint";
+import { AppButton, ContextMenuPanel, IconButton, MenuItem, MenuSeparator } from "controls.slint";
+
+export struct TreeRow {
+    path: string,
+    name: string,
+    depth: int,
+    is-dir: bool,
+    is-expanded: bool,
+    is-selected: bool,
+    is-loading: bool,
+    is-empty-hint: bool,
+    is-new-entry: bool,
+    is-renaming: bool,
+    emoji: string,
+    emoji-image: image,
+    has-emoji-image: bool,
+    is-dragging: bool,
+    // 0=none, 1=before, 2=after, 3=inside
+    drop-position: int,
+}
+
+export component TreeContextMenu inherits ContextMenuPanel {
+    in property <bool> is-dir: false;
+    callback new-file();
+    callback new-folder();
+    callback reveal-in-explorer();
+    callback rename();
+    callback delete();
+
+    min-menu-width: 150px;
+
+    if root.is-dir: MenuItem {
+        icon-name: "file-plus";
+        text: Texts.get("tree.newFile", Texts.language);
+        clicked => { root.new-file(); }
+    }
+    if root.is-dir: MenuItem {
+        icon-name: "folder-plus";
+        text: Texts.get("tree.newFolder", Texts.language);
+        clicked => { root.new-folder(); }
+    }
+    if root.is-dir: MenuSeparator {}
+    MenuItem {
+        icon-name: "open";
+        text: Texts.get("tabs.revealInExplorer", Texts.language);
+        clicked => { root.reveal-in-explorer(); }
+    }
+    MenuSeparator {}
+    MenuItem {
+        icon-name: "rename";
+        text: Texts.get("tree.rename", Texts.language);
+        clicked => { root.rename(); }
+    }
+    MenuItem {
+        icon-name: "trash";
+        text: Texts.get("tree.delete", Texts.language);
+        danger: true;
+        clicked => { root.delete(); }
+    }
+}
+
+export component DragGhost inherits Rectangle {
+    in property <string> label;
+    in property <bool> is-dir: false;
+
+    height: 28px;
+    max-width: 240px;
+    width: min(240px, content.preferred-width);
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Theme.border;
+    background: Theme.content-bg;
+    opacity: 0.85;
+    drop-shadow-blur: 14px;
+    drop-shadow-offset-y: 4px;
+    drop-shadow-color: rgba(0, 0, 0, 0.18);
+
+    content := HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 6px;
+        alignment: start;
+
+        VerticalLayout {
+            alignment: center;
+            Icon {
+                name: root.is-dir ? "folder" : "file";
+                size: 13px;
+                color: Theme.text-secondary;
+            }
+        }
+        Text {
+            text: root.label;
+            font-size: 13px;
+            color: Theme.text-primary;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+component RowIconBox inherits Rectangle {
+    in property <bool> is-dir: false;
+    in property <bool> has-image: false;
+    in property <image> icon-image;
+    in property <string> emoji: "";
+    in property <bool> has-emoji-image: false;
+    in property <image> emoji-image;
+
+    width: 18px;
+    height: 18px;
+    border-radius: 4px;
+    background: root.is-dir ? rgba(217, 155, 40, 0.14) : rgba(57, 116, 185, 0.11);
+
+    if !root.is-dir && root.has-emoji-image: Image {
+        x: 1px;
+        y: 1px;
+        width: 16px;
+        height: 16px;
+        source: root.emoji-image;
+        image-fit: contain;
+    }
+    if !root.is-dir && !root.has-emoji-image && root.emoji != "": Text {
+        width: 100%;
+        height: 100%;
+        text: root.emoji;
+        font-size: 14px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    if (root.is-dir || (!root.has-emoji-image && root.emoji == "")) && root.has-image: Image {
+        x: 1.5px;
+        y: 1.5px;
+        width: 15px;
+        height: 15px;
+        source: root.icon-image;
+        image-fit: contain;
+    }
+    if (root.is-dir || (!root.has-emoji-image && root.emoji == "")) && !root.has-image: Icon {
+        x: 1.5px;
+        y: 1.5px;
+        name: root.is-dir ? "folder" : "file";
+        size: 15px;
+        color: root.is-dir ? #b7791f : #3974b9;
+    }
+}
+
+export component Sidebar inherits Rectangle {
+    in-out property <length> sidebar-width: 240px;
+    in property <length> min-sidebar-width: 160px;
+    in property <length> max-sidebar-width: 480px;
+    in-out property <bool> collapsed: false;
+    in property <bool> foreground-mode: false;
+    in property <bool> has-root: false;
+    in property <string> root-name: "";
+    in property <bool> root-selected: false;
+    in property <bool> root-loading: false;
+    in property <bool> root-empty: false;
+    in property <bool> root-drop-active: false;
+    in property <[TreeRow]> rows;
+    in-out property <string> rename-text: "";
+    in-out property <string> new-entry-text: "";
+    in property <bool> settings-active: false;
+    in property <bool> sync-enabled: false;
+
+    in property <bool> has-raster-icons: false;
+    in property <image> expand-icon;
+    in property <image> collapse-icon;
+    in property <image> new-file-icon;
+    in property <image> new-folder-icon;
+    in property <image> migrate-icon;
+    in property <image> refresh-icon;
+    in property <image> folder-icon;
+    in property <image> file-icon;
+    in property <image> settings-icon;
+    in property <image> sync-icon;
+
+    callback width-changed(length);
+    callback select-root();
+    callback choose-root();
+    callback new-file();
+    callback new-folder();
+    callback migrate-root();
+    callback refresh-tree();
+    callback open-settings();
+    callback sync-now();
+    callback click-row(string, bool);
+    callback toggle-folder(string);
+    callback double-click-row(string);
+    callback open-context-menu(string, bool, length, length);
+    callback open-emoji-picker(string, length, length);
+    callback commit-rename(string, string);
+    callback cancel-rename();
+    callback commit-new-entry(string);
+    callback cancel-new-entry();
+    callback row-drag-start(string, string, bool, length, length);
+    callback row-drag-move(string, length, length);
+    callback row-drag-end(string, length, length);
+    callback row-drag-cancel();
+
+    property <length> resize-start-x;
+    property <length> resize-start-width;
+    property <bool> drag-armed: false;
+    property <bool> dragging-row: false;
+    property <string> dragging-path: "";
+    property <length> drag-start-mx;
+    property <length> drag-start-my;
+
+    visible: !root.foreground-mode;
+    width: root.foreground-mode ? 0px : (root.collapsed ? 32px : root.sidebar-width);
+    background: Theme.sidebar-bg;
+    clip: true;
+
+    // Collapsed vertical rail
+    if root.collapsed: Rectangle {
+        width: parent.width - 1px;
+        height: 100%;
+        background: rail-ta.has-hover ? Theme.hover-bg : transparent;
+
+        if root.has-raster-icons: Image {
+            x: (parent.width - 16px) / 2;
+            y: (parent.height - 16px) / 2;
+            width: 16px;
+            height: 16px;
+            source: root.expand-icon;
+            image-fit: contain;
+        }
+        if !root.has-raster-icons: Icon {
+            x: (parent.width - 16px) / 2;
+            y: (parent.height - 16px) / 2;
+            name: "chevron-right";
+            size: 16px;
+            color: rail-ta.has-hover ? Theme.text-primary : Theme.text-secondary;
+        }
+
+        rail-ta := TouchArea {
+            mouse-cursor: MouseCursor.pointer;
+            clicked => { root.collapsed = false; }
+        }
+    }
+
+    // Expanded sidebar content
+    if !root.collapsed: VerticalLayout {
+        width: parent.width - 1px;
+        height: 100%;
+        padding: 0px;
+        spacing: 0px;
+
+        // Header (34px)
+        Rectangle {
+            height: 34px;
+
+            IconButton {
+                x: 3px;
+                y: 4px;
+                icon-name: "chevron-left";
+                icon-image: root.collapse-icon;
+                has-image: root.has-raster-icons;
+                radius: 4px;
+                clicked => { root.collapsed = true; }
+            }
+
+            Text {
+                x: 42px;
+                height: 100%;
+                text: "MDNote";
+                font-size: 13.5px;
+                font-weight: 600;
+                letter-spacing: 0.2px;
+                color: Theme.text-primary;
+                vertical-alignment: center;
+            }
+
+            if root.has-root: HorizontalLayout {
+                x: parent.width - self.preferred-width - 8px;
+                y: 4px;
+                spacing: 2px;
+
+                IconButton {
+                    icon-name: "file-plus";
+                    icon-image: root.new-file-icon;
+                    has-image: root.has-raster-icons;
+                    clicked => { root.new-file(); }
+                }
+                IconButton {
+                    icon-name: "folder-plus";
+                    icon-image: root.new-folder-icon;
+                    has-image: root.has-raster-icons;
+                    clicked => { root.new-folder(); }
+                }
+                IconButton {
+                    icon-name: "move";
+                    icon-image: root.migrate-icon;
+                    has-image: root.has-raster-icons;
+                    clicked => { root.migrate-root(); }
+                }
+                IconButton {
+                    icon-name: "refresh";
+                    icon-image: root.refresh-icon;
+                    has-image: root.has-raster-icons;
+                    clicked => { root.refresh-tree(); }
+                }
+            }
+        }
+
+        // Empty state when no root folder is selected
+        if !root.has-root: VerticalLayout {
+            vertical-stretch: 1;
+            padding-left: 16px;
+            padding-right: 16px;
+            padding-top: 24px;
+            spacing: 10px;
+            alignment: start;
+
+            Text {
+                text: Texts.get("sidebar.emptyRoot", Texts.language);
+                color: Theme.text-secondary;
+                font-size: 13px;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                alignment: start;
+                AppButton {
+                    text: Texts.get("sidebar.selectRoot", Texts.language);
+                    variant: 1;
+                    radius: 5px;
+                    clicked => { root.choose-root(); }
+                }
+            }
+        }
+
+        // File tree area
+        if root.has-root: VerticalLayout {
+            vertical-stretch: 1;
+            padding-left: 8px;
+            padding-right: 8px;
+            padding-top: 2px;
+            padding-bottom: 8px;
+            spacing: 0px;
+
+            // Root row
+            Rectangle {
+                height: 28px;
+                border-radius: 4px;
+                background:
+                    root.root-selected ? Theme.active-bg
+                    : (root-ta.has-hover ? Theme.hover-bg : transparent);
+                drop-shadow-blur: root.root-selected ? 3px : 0px;
+                drop-shadow-offset-y: root.root-selected ? 1px : 0px;
+                drop-shadow-color: rgba(0, 0, 0, 0.12);
+
+                if root.root-selected: Rectangle {
+                    x: 0px;
+                    width: 3px;
+                    height: 100%;
+                    border-radius: 1px;
+                    background: Theme.accent;
+                }
+
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    spacing: 4px;
+                    alignment: start;
+
+                    VerticalLayout {
+                        alignment: center;
+                        RowIconBox {
+                            is-dir: true;
+                            has-image: root.has-raster-icons;
+                            icon-image: root.folder-icon;
+                        }
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.root-name;
+                        color: Theme.text-primary;
+                        font-size: 13.5px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+
+                root-ta := TouchArea {
+                    mouse-cursor: MouseCursor.pointer;
+                    clicked => { root.select-root(); }
+                }
+            }
+
+            Rectangle { height: 2px; }
+
+            if root.root-loading: Rectangle {
+                height: 26px;
+                Text {
+                    x: 20px;
+                    width: parent.width - 24px;
+                    height: 100%;
+                    text: Texts.get("sidebar.loading", Texts.language);
+                    color: Theme.text-secondary;
+                    font-size: 12.5px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+
+            if !root.root-loading && root.root-empty && root.rows.length == 0: Rectangle {
+                height: 36px;
+                Text {
+                    x: 20px;
+                    width: parent.width - 24px;
+                    height: 100%;
+                    text: Texts.get("sidebar.emptyFolder", Texts.language);
+                    color: Theme.text-secondary;
+                    font-size: 12.5px;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                }
+            }
+
+            if !root.root-loading && root.rows.length > 0: ListView {
+                vertical-stretch: 1;
+
+                for row in root.rows: Rectangle {
+                    property <length> indent: 8px + row.depth * 16px;
+                    property <bool> row-hovered: false;
+                    height: 28px;
+                    border-radius: 4px;
+                    opacity: row.is-dragging ? 0.5 : 1.0;
+                    border-width: row.drop-position == 3 ? 2px : 0px;
+                    border-color: Theme.accent;
+                    background:
+                        row.is-new-entry || row.is-loading || row.is-empty-hint ? transparent
+                        : (row.drop-position == 3 || row.is-selected ? Theme.active-bg
+                        : (self.row-hovered ? Theme.hover-bg : transparent));
+                    drop-shadow-blur: row.is-selected ? 3px : 0px;
+                    drop-shadow-offset-y: row.is-selected ? 1px : 0px;
+                    drop-shadow-color: rgba(0, 0, 0, 0.12);
+
+                    if row.is-selected && row.drop-position != 3: Rectangle {
+                        x: 0px;
+                        width: 3px;
+                        height: 100%;
+                        border-radius: 1px;
+                        background: Theme.accent;
+                    }
+
+                    // Before / after sibling drop lines start at the row's indent.
+                    if row.drop-position == 1: Rectangle {
+                        x: indent;
+                        y: 0px;
+                        width: max(0px, parent.width - indent - 4px);
+                        height: 2px;
+                        border-radius: 1px;
+                        background: Theme.accent;
+                    }
+                    if row.drop-position == 2: Rectangle {
+                        x: indent;
+                        y: parent.height - 2px;
+                        width: max(0px, parent.width - indent - 4px);
+                        height: 2px;
+                        border-radius: 1px;
+                        background: Theme.accent;
+                    }
+
+                    // Loading / empty folder hint rows
+                    if row.is-loading || row.is-empty-hint: Text {
+                        x: 28px + row.depth * 16px;
+                        width: max(0px, parent.width - (28px + row.depth * 16px));
+                        height: 100%;
+                        text: row.is-loading ? Texts.get("sidebar.loading", Texts.language) : Texts.get("tree.emptyFolder", Texts.language);
+                        color: Theme.text-secondary;
+                        font-size: 12.5px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    // Pointer interaction sits behind inline inputs, chevron, and emoji trigger.
+                    if !row.is-new-entry && !row.is-loading && !row.is-empty-hint && !row.is-renaming: TouchArea {
+                        mouse-cursor: root.dragging-row ? MouseCursor.grabbing : MouseCursor.pointer;
+                        changed has-hover => { parent.row-hovered = self.has-hover; }
+                        pointer-event(event) => {
+                            if event.kind == PointerEventKind.down {
+                                if event.button == PointerEventButton.right {
+                                    root.open-context-menu(
+                                        row.path,
+                                        row.is-dir,
+                                        self.absolute-position.x + self.mouse-x,
+                                        self.absolute-position.y + self.mouse-y,
+                                    );
+                                } else if event.button == PointerEventButton.left {
+                                    root.drag-armed = true;
+                                    root.dragging-row = false;
+                                    root.dragging-path = row.path;
+                                    root.drag-start-mx = self.absolute-position.x + self.mouse-x;
+                                    root.drag-start-my = self.absolute-position.y + self.mouse-y;
+                                }
+                            } else if event.kind == PointerEventKind.up && event.button == PointerEventButton.left {
+                                if root.dragging-row {
+                                    root.row-drag-end(
+                                        root.dragging-path,
+                                        self.absolute-position.x + self.mouse-x,
+                                        self.absolute-position.y + self.mouse-y,
+                                    );
+                                }
+                                root.drag-armed = false;
+                                root.dragging-row = false;
+                                root.dragging-path = "";
+                            } else if event.kind == PointerEventKind.cancel {
+                                if root.dragging-row {
+                                    root.row-drag-cancel();
+                                }
+                                root.drag-armed = false;
+                                root.dragging-row = false;
+                                root.dragging-path = "";
+                            }
+                        }
+                        moved => {
+                            if self.pressed && root.drag-armed && root.dragging-path == row.path {
+                                if !root.dragging-row {
+                                    if abs((self.absolute-position.x + self.mouse-x) - root.drag-start-mx) >= 4px
+                                        || abs((self.absolute-position.y + self.mouse-y) - root.drag-start-my) >= 4px {
+                                        root.dragging-row = true;
+                                        root.row-drag-start(
+                                            row.path,
+                                            row.name,
+                                            row.is-dir,
+                                            self.absolute-position.x + self.mouse-x,
+                                            self.absolute-position.y + self.mouse-y,
+                                        );
+                                    }
+                                } else {
+                                    root.row-drag-move(
+                                        root.dragging-path,
+                                        self.absolute-position.x + self.mouse-x,
+                                        self.absolute-position.y + self.mouse-y,
+                                    );
+                                }
+                            }
+                        }
+                        clicked => {
+                            if !root.dragging-row {
+                                root.click-row(row.path, row.is-dir);
+                            }
+                        }
+                        double-clicked => {
+                            root.double-click-row(row.path);
+                        }
+                    }
+
+                    // Normal row / rename / new-entry content
+                    if !row.is-loading && !row.is-empty-hint: HorizontalLayout {
+                        padding-left: indent;
+                        padding-right: 8px;
+                        spacing: 4px;
+                        alignment: start;
+
+                        // Chevron or spacer
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 14px;
+                                height: 14px;
+
+                                if row.is-dir && !row.is-new-entry: Icon {
+                                    x: 0.5px;
+                                    y: 0.5px;
+                                    name: row.is-expanded ? "chevron-down" : "chevron-right";
+                                    size: 13px;
+                                    color: Theme.text-secondary;
+                                }
+                                if row.is-dir && !row.is-new-entry: TouchArea {
+                                    mouse-cursor: MouseCursor.pointer;
+                                    clicked => { root.toggle-folder(row.path); }
+                                }
+                            }
+                        }
+
+                        // Folder icon or clickable file emoji trigger
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                property <bool> emoji-hovered: false;
+                                width: 18px;
+                                height: 18px;
+                                border-radius: 4px;
+                                border-width: !row.is-dir && !row.is-new-entry && self.emoji-hovered ? 1px : 0px;
+                                border-color: Theme.accent;
+
+                                RowIconBox {
+                                    is-dir: row.is-dir;
+                                    has-image: root.has-raster-icons;
+                                    icon-image: row.is-dir ? root.folder-icon : root.file-icon;
+                                    emoji: row.emoji;
+                                    has-emoji-image: row.has-emoji-image;
+                                    emoji-image: row.emoji-image;
+                                }
+
+                                if !row.is-dir && !row.is-new-entry: TouchArea {
+                                    mouse-cursor: MouseCursor.pointer;
+                                    changed has-hover => { parent.emoji-hovered = self.has-hover; }
+                                    clicked => {
+                                        root.open-emoji-picker(
+                                            row.path,
+                                            self.absolute-position.x,
+                                            self.absolute-position.y,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
+                        // Label or inline input
+                        if !row.is-renaming && !row.is-new-entry: Text {
+                            horizontal-stretch: 1;
+                            text: row.name;
+                            color: Theme.text-primary;
+                            font-size: 13.5px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        if row.is-renaming || row.is-new-entry: VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+
+                            Rectangle {
+                                height: 22px;
+                                background: Theme.content-bg;
+                                border-width: 1px;
+                                border-color: Theme.accent;
+                                border-radius: 3px;
+                                clip: true;
+
+                                if row.is-renaming: TextInput {
+                                    property <bool> was-focused: false;
+                                    x: 4px;
+                                    width: parent.width - 8px;
+                                    height: parent.height;
+                                    text <=> root.rename-text;
+                                    font-size: 13.5px;
+                                    color: Theme.text-primary;
+                                    single-line: true;
+                                    vertical-alignment: center;
+                                    init => {
+                                        self.focus();
+                                        self.select-all();
+                                    }
+                                    changed has-focus => {
+                                        if self.has-focus {
+                                            self.was-focused = true;
+                                        } else if self.was-focused {
+                                            self.was-focused = false;
+                                            root.commit-rename(row.path, self.text);
+                                        }
+                                    }
+                                    accepted => {
+                                        self.was-focused = false;
+                                        root.commit-rename(row.path, self.text);
+                                    }
+                                    key-pressed(event) => {
+                                        if event.text == Key.Escape {
+                                            self.was-focused = false;
+                                            root.cancel-rename();
+                                            return accept;
+                                        }
+                                        return reject;
+                                    }
+                                }
+
+                                if row.is-new-entry: TextInput {
+                                    property <bool> was-focused: false;
+                                    x: 4px;
+                                    width: parent.width - 8px;
+                                    height: parent.height;
+                                    text <=> root.new-entry-text;
+                                    font-size: 13.5px;
+                                    color: Theme.text-primary;
+                                    single-line: true;
+                                    vertical-alignment: center;
+                                    init => { self.focus(); }
+                                    changed has-focus => {
+                                        if self.has-focus {
+                                            self.was-focused = true;
+                                        } else if self.was-focused {
+                                            self.was-focused = false;
+                                            root.commit-new-entry(self.text);
+                                        }
+                                    }
+                                    accepted => {
+                                        self.was-focused = false;
+                                        root.commit-new-entry(self.text);
+                                    }
+                                    key-pressed(event) => {
+                                        if event.text == Key.Escape {
+                                            self.was-focused = false;
+                                            root.cancel-new-entry();
+                                            return accept;
+                                        }
+                                        return reject;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Root-level drop line at bottom of tree
+            Rectangle {
+                height: 2px;
+                border-radius: 1px;
+                background: root.root-drop-active ? Theme.accent : transparent;
+            }
+        }
+
+        // Footer (34px)
+        Rectangle {
+            height: 34px;
+
+            Rectangle {
+                y: 0px;
+                width: 100%;
+                height: 1px;
+                background: Theme.border;
+            }
+
+            HorizontalLayout {
+                padding-left: 4px;
+                padding-right: 4px;
+                padding-top: 4px;
+                padding-bottom: 4px;
+                spacing: 4px;
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: 26px;
+                    border-radius: 5px;
+                    background:
+                        root.settings-active ? Theme.active-bg
+                        : (settings-ta.has-hover ? Theme.hover-bg : transparent);
+
+                    HorizontalLayout {
+                        alignment: center;
+                        spacing: 8px;
+                        VerticalLayout {
+                            alignment: center;
+                            if root.has-raster-icons: Image {
+                                width: 16px;
+                                height: 16px;
+                                source: root.settings-icon;
+                                image-fit: contain;
+                            }
+                            if !root.has-raster-icons: Icon {
+                                name: "settings";
+                                size: 16px;
+                                color: root.settings-active || settings-ta.has-hover ? Theme.text-primary : Theme.text-secondary;
+                            }
+                        }
+                        Text {
+                            text: Texts.get("sidebar.settings", Texts.language);
+                            font-size: 12px;
+                            color: root.settings-active || settings-ta.has-hover ? Theme.text-primary : Theme.text-secondary;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+
+                    settings-ta := TouchArea {
+                        mouse-cursor: MouseCursor.pointer;
+                        clicked => { root.open-settings(); }
+                    }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: 26px;
+                    border-radius: 5px;
+                    opacity: root.sync-enabled ? 1.0 : 0.55;
+                    background: sync-ta.has-hover && root.sync-enabled ? Theme.hover-bg : transparent;
+
+                    HorizontalLayout {
+                        alignment: center;
+                        spacing: 8px;
+                        VerticalLayout {
+                            alignment: center;
+                            if root.has-raster-icons: Image {
+                                width: 16px;
+                                height: 16px;
+                                source: root.sync-icon;
+                                image-fit: contain;
+                            }
+                            if !root.has-raster-icons: Icon {
+                                name: "cloud";
+                                size: 16px;
+                                color: sync-ta.has-hover && root.sync-enabled ? Theme.text-primary : Theme.text-secondary;
+                            }
+                        }
+                        Text {
+                            text: Texts.get("sidebar.sync", Texts.language);
+                            font-size: 12px;
+                            color: sync-ta.has-hover && root.sync-enabled ? Theme.text-primary : Theme.text-secondary;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+
+                    sync-ta := TouchArea {
+                        enabled: root.sync-enabled;
+                        mouse-cursor: root.sync-enabled ? MouseCursor.pointer : MouseCursor.default;
+                        clicked => { root.sync-now(); }
+                    }
+                }
+            }
+        }
+    }
+
+    // Right border
+    Rectangle {
+        x: parent.width - 1px;
+        width: 1px;
+        height: 100%;
+        background: Theme.border;
+    }
+
+    // Right-edge resize handle when expanded
+    if !root.collapsed: Rectangle {
+        x: parent.width - 4px;
+        width: 4px;
+        height: 100%;
+        background: transparent;
+
+        TouchArea {
+            mouse-cursor: MouseCursor.col-resize;
+            pointer-event(event) => {
+                if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                    root.resize-start-x = self.absolute-position.x + self.mouse-x;
+                    root.resize-start-width = root.sidebar-width;
+                }
+            }
+            moved => {
+                if self.pressed {
+                    root.sidebar-width = clamp(
+                        root.resize-start-width + ((self.absolute-position.x + self.mouse-x) - root.resize-start-x),
+                        root.min-sidebar-width,
+                        root.max-sidebar-width,
+                    );
+                    root.width-changed(root.sidebar-width);
+                }
+            }
+        }
+    }
+}

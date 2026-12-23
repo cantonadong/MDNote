@@ -1,0 +1,262 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Texts } from "texts.slint";
+import { MenuSurface, MenuItem } from "overlay-controls.slint";
+
+export struct BlockMenuItem {
+    key: string,
+    label: string,
+    icon: string,
+}
+
+// Block handle menu (.block-menu) in "add" or "actions" mode.
+export component BlockMenu {
+    // "add" or "actions"
+    in property <string> mode: "add";
+    in property <[BlockMenuItem]> items;
+    in property <bool> is-table: false;
+    in property <bool> table-has-index-column: false;
+    in property <bool> is-code-block: false;
+    in property <bool> submenu-on-left: false;
+
+    callback item-clicked(string);
+    callback copy-clicked();
+    callback clear-format-clicked();
+    callback delete-clicked();
+    callback toggle-table-index-column();
+    callback fit-table-columns();
+    callback distribute-table-columns();
+    callback clear-code-block();
+    callback delete-code-block();
+
+    property <bool> format-entry-hovered: false;
+    property <int> format-sub-hover-count: 0;
+    property <bool> format-menu-open: root.format-entry-hovered || root.format-sub-hover-count > 0;
+    property <length> menu-width: 176px;
+    property <length> submenu-height: min(320px, root.items.length * 30px + 8px);
+
+    width: root.mode == "actions"
+        ? max(160px, actions-layout.preferred-width)
+        : max(160px, root.menu-width);
+    height: root.mode == "actions"
+        ? actions-layout.preferred-height
+        : min(320px, max(38px, root.items.length * 30px + 8px));
+
+    // Actions mode uses overflow-visible style so the "change format" submenu can extend sideways.
+    MenuSurface {
+        width: parent.width;
+        height: parent.height;
+        shadow-blur: 20px;
+        shadow-y: 6px;
+        min-menu-width: 160px;
+
+        actions-layout := VerticalLayout {
+            visible: root.mode == "actions";
+            padding: 4px;
+            spacing: 0px;
+
+            MenuItem {
+                symbol: "⧉";
+                label: Texts.get("block.copy", Texts.language);
+                clicked => { root.copy-clicked(); }
+            }
+
+            if root.is-table && root.table-has-index-column: MenuItem {
+                icon-name: "trash";
+                label: Texts.get("table.deleteIndexColumn", Texts.language);
+                danger: true;
+                clicked => { root.toggle-table-index-column(); }
+            }
+
+            if root.is-table && !root.table-has-index-column: MenuItem {
+                icon-name: "plus";
+                label: Texts.get("table.addIndexColumn", Texts.language);
+                clicked => { root.toggle-table-index-column(); }
+            }
+
+            if root.is-table: MenuItem {
+                icon-name: "columns";
+                label: Texts.get("table.fitColumnsToContent", Texts.language);
+                clicked => { root.fit-table-columns(); }
+            }
+
+            if root.is-table: MenuItem {
+                icon-name: "columns";
+                label: Texts.get("table.distributeColumnsEvenly", Texts.language);
+                clicked => { root.distribute-table-columns(); }
+            }
+
+            if root.is-code-block: MenuItem {
+                icon-name: "clear-formatting";
+                label: Texts.get("block.clear", Texts.language);
+                clicked => { root.clear-code-block(); }
+            }
+
+            if root.is-code-block: MenuItem {
+                icon-name: "trash";
+                label: Texts.get("block.delete", Texts.language);
+                danger: true;
+                clicked => { root.delete-code-block(); }
+            }
+
+            format-entry := MenuItem {
+                icon-name: "text";
+                label: Texts.get("block.changeFormat", Texts.language);
+                has-submenu: true;
+                highlighted: root.format-menu-open;
+                hovered(h) => { root.format-entry-hovered = h; }
+                clicked => { root.format-entry-hovered = true; }
+            }
+
+            MenuItem {
+                icon-name: "clear-formatting";
+                label: Texts.get("block.clearFormat", Texts.language);
+                clicked => { root.clear-format-clicked(); }
+            }
+
+            MenuItem {
+                icon-name: "trash";
+                label: Texts.get("block.delete", Texts.language);
+                danger: true;
+                clicked => { root.delete-clicked(); }
+            }
+        }
+
+        if root.mode == "add": ListView {
+            x: 4px;
+            y: 4px;
+            width: parent.width - 8px;
+            height: parent.height - 8px;
+
+            for item in root.items: MenuItem {
+                icon-name: item.icon;
+                label: item.label;
+                clicked => { root.item-clicked(item.key); }
+            }
+        }
+    }
+
+    if root.mode == "actions" && root.format-menu-open: MenuSurface {
+        x: root.submenu-on-left ? -(self.width) : parent.width;
+        y: format-entry.y - 4px;
+        width: max(160px, root.menu-width);
+        height: max(38px, root.submenu-height);
+        shadow-blur: 20px;
+        shadow-y: 6px;
+
+        TouchArea {
+            changed has-hover => {
+                if self.has-hover { root.format-sub-hover-count += 1; }
+                else { root.format-sub-hover-count = max(0, root.format-sub-hover-count - 1); }
+            }
+        }
+
+        ListView {
+            x: 4px;
+            y: 4px;
+            width: parent.width - 8px;
+            height: parent.height - 8px;
+
+            for item in root.items: MenuItem {
+                icon-name: item.icon;
+                label: item.label;
+                hovered(h) => {
+                    if h { root.format-sub-hover-count += 1; }
+                    else { root.format-sub-hover-count = max(0, root.format-sub-hover-count - 1); }
+                }
+                clicked => { root.item-clicked(item.key); }
+            }
+        }
+    }
+}
+
+// Slash command popup (.slash-menu). Filtering and highlight state stay outside.
+export component SlashMenu {
+    in property <[BlockMenuItem]> items;
+    in property <int> highlight-index: 0;
+    in property <length> menu-width: 176px;
+
+    callback item-clicked(string);
+    callback highlight-changed(int);
+    callback close-requested();
+
+    // Keep the highlighted row visible inside the ListView viewport.
+    changed highlight-index => {
+        if root.items.length > 0 && root.highlight-index >= 0 {
+            if (root.highlight-index * 30px) + list.viewport-y < 0px {
+                list.viewport-y = -(root.highlight-index * 30px);
+            } else if (root.highlight-index * 30px + 30px) + list.viewport-y > list.visible-height {
+                list.viewport-y = list.visible-height - (root.highlight-index * 30px + 30px);
+            }
+        }
+    }
+
+    width: max(160px, root.menu-width);
+    height: root.items.length == 0
+        ? 40px
+        : min(320px, root.items.length * 30px + 8px);
+
+    FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.DownArrow {
+                if root.items.length > 0 {
+                    root.highlight-changed(root.highlight-index + 1 >= root.items.length ? 0 : root.highlight-index + 1);
+                }
+                return accept;
+            }
+            if event.text == Key.UpArrow {
+                if root.items.length > 0 {
+                    root.highlight-changed(root.highlight-index - 1 < 0 ? root.items.length - 1 : root.highlight-index - 1);
+                }
+                return accept;
+            }
+            if event.text == Key.Return {
+                if root.items.length > 0 && root.highlight-index >= 0 && root.highlight-index < root.items.length {
+                    root.item-clicked(root.items[root.highlight-index].key);
+                }
+                return accept;
+            }
+            if event.text == Key.Escape {
+                root.close-requested();
+                return accept;
+            }
+            return reject;
+        }
+
+        MenuSurface {
+            width: parent.width;
+            height: parent.height;
+            shadow-blur: 20px;
+            shadow-y: 6px;
+
+            if root.items.length == 0: Text {
+                x: 14px;
+                width: parent.width - 28px;
+                height: parent.height;
+                text: Texts.get("block.slashEmpty", Texts.language);
+                color: Theme.text-secondary;
+                font-size: 12.5px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            list := ListView {
+                visible: root.items.length > 0;
+                x: 4px;
+                y: 4px;
+                width: parent.width - 8px;
+                height: max(0px, parent.height - 8px);
+
+                for item[i] in root.items: MenuItem {
+                    icon-name: item.icon;
+                    label: item.label;
+                    highlighted: i == root.highlight-index;
+                    hovered(h) => {
+                        if h { root.highlight-changed(i); }
+                    }
+                    clicked => { root.item-clicked(item.key); }
+                }
+            }
+        }
+    }
+}

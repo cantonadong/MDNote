@@ -1,0 +1,496 @@
+import { Theme } from "theme.slint";
+import { Texts } from "texts.slint";
+import { Icon } from "icon.slint";
+import { ContextMenuPanel, MenuItem, MenuSeparator } from "controls.slint";
+
+export struct TabItem {
+    id: string,
+    title: string,
+    path: string,
+    is-dirty: bool,
+    is-missing: bool,
+    is-renaming: bool,
+}
+
+export component TabContextMenu inherits ContextMenuPanel {
+    in property <bool> has-others: false;
+    in property <bool> has-right: false;
+    in property <bool> has-left: false;
+    in property <bool> has-path: false;
+    callback close();
+    callback close-others();
+    callback close-to-right();
+    callback close-to-left();
+    callback reveal-in-explorer();
+
+    min-menu-width: 170px;
+
+    MenuItem {
+        icon-name: "close";
+        text: Texts.get("tabs.close", Texts.language);
+        clicked => { root.close(); }
+    }
+    MenuSeparator {}
+    MenuItem {
+        text: Texts.get("tabs.closeOthers", Texts.language);
+        disabled: !root.has-others;
+        clicked => { root.close-others(); }
+    }
+    MenuItem {
+        text: Texts.get("tabs.closeToRight", Texts.language);
+        disabled: !root.has-right;
+        clicked => { root.close-to-right(); }
+    }
+    MenuItem {
+        text: Texts.get("tabs.closeToLeft", Texts.language);
+        disabled: !root.has-left;
+        clicked => { root.close-to-left(); }
+    }
+    MenuSeparator {}
+    MenuItem {
+        icon-name: "folder";
+        text: Texts.get("tabs.revealInExplorer", Texts.language);
+        disabled: !root.has-path;
+        clicked => { root.reveal-in-explorer(); }
+    }
+}
+
+export component TabBar inherits Rectangle {
+    in property <[TabItem]> tabs;
+    in property <string> active-tab-id;
+    in property <bool> settings-open: false;
+    in property <bool> settings-active: false;
+    in property <bool> foreground-mode: false;
+    in property <string> foreground-title: "";
+    in-out property <string> rename-text: "";
+
+    callback select-tab(string);
+    callback close-tab(string);
+    callback new-tab();
+    callback reorder-tab(string, string);
+    callback move-tab-to-end(string);
+    callback start-rename(string);
+    callback commit-rename(string, string);
+    callback cancel-rename();
+    callback open-context-menu(string, length, length);
+    callback select-settings();
+    callback close-settings();
+    callback toggle-foreground();
+    callback drag-window();
+
+    property <int> dragging-index: -1;
+    property <int> drag-over-index: -1;
+    property <length> drag-start-x;
+    property <bool> is-dragging: false;
+    property <length> max-scroll-x: max(0px, tabs-scroll.viewport-width - tabs-scroll.width);
+    property <bool> can-scroll-right:
+        !root.foreground-mode && (-tabs-scroll.viewport-x) < root.max-scroll-x - 1px;
+
+    height: 34px;
+    background: Theme.sidebar-bg;
+
+    // Foreground window drag region sits underneath interactive buttons.
+    if root.foreground-mode: TouchArea {
+        mouse-cursor: MouseCursor.move;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                root.drag-window();
+            }
+        }
+    }
+
+    HorizontalLayout {
+        width: 100%;
+        height: 100%;
+        padding: 0px;
+        spacing: 0px;
+
+        // Scrollable tab strip (hidden in foreground mode, keeping layout slot).
+        tabs-scroll := Flickable {
+            horizontal-stretch: 1;
+            height: 100%;
+            interactive: false;
+            viewport-width: max(self.width, tabs-row.preferred-width);
+            viewport-height: self.height;
+
+            TouchArea {
+                width: tabs-scroll.viewport-width;
+                height: tabs-scroll.height;
+                visible: !root.foreground-mode;
+                scroll-event(event) => {
+                    if root.max-scroll-x > 0px {
+                        tabs-scroll.viewport-x = clamp(
+                            tabs-scroll.viewport-x + event.delta-x + event.delta-y,
+                            -root.max-scroll-x,
+                            0px,
+                        );
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+
+            tabs-row := HorizontalLayout {
+                visible: !root.foreground-mode;
+                height: 100%;
+                spacing: 0px;
+                padding: 0px;
+
+                for tab[index] in root.tabs: Rectangle {
+                    property <bool> is-active: tab.id == root.active-tab-id && !root.settings-active;
+                    property <bool> is-drag-over: root.is-dragging && root.drag-over-index == index && root.dragging-index != index;
+                    property <length> tab-width: clamp(title-probe.preferred-width + 48px, 110px, 200px);
+
+                    width: self.tab-width;
+                    height: 100%;
+                    background:
+                        self.is-active ? Theme.content-bg
+                        : (tab-ta.has-hover ? Theme.hover-bg : transparent);
+
+                    title-probe := Text {
+                        visible: false;
+                        text: tab.title;
+                        font-size: 13px;
+                    }
+
+                    // Active bottom indicator matches inset 0 -2px 0 0 var(--accent).
+                    if self.is-active: Rectangle {
+                        y: parent.height - 2px;
+                        width: 100%;
+                        height: 2px;
+                        background: Theme.accent;
+                    }
+
+                    // Drag insertion marker matches inset 2px 0 0 var(--accent).
+                    if self.is-drag-over: Rectangle {
+                        x: 0px;
+                        width: 2px;
+                        height: 100%;
+                        background: Theme.accent;
+                    }
+
+                    tab-ta := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        mouse-cursor: root.is-dragging ? MouseCursor.grabbing : MouseCursor.pointer;
+                        pointer-event(event) => {
+                            if event.kind == PointerEventKind.down {
+                                if event.button == PointerEventButton.middle {
+                                    root.close-tab(tab.id);
+                                } else if event.button == PointerEventButton.right {
+                                    root.open-context-menu(
+                                        tab.id,
+                                        self.absolute-position.x + self.mouse-x,
+                                        self.absolute-position.y + self.mouse-y,
+                                    );
+                                } else if event.button == PointerEventButton.left && !tab.is-renaming {
+                                    root.dragging-index = index;
+                                    root.drag-start-x = self.mouse-x;
+                                    root.drag-over-index = -1;
+                                    root.is-dragging = false;
+                                }
+                            } else if event.kind == PointerEventKind.up && event.button == PointerEventButton.left {
+                                if root.is-dragging {
+                                    if root.drag-over-index == root.tabs.length {
+                                        root.move-tab-to-end(tab.id);
+                                    } else if root.drag-over-index >= 0 && root.drag-over-index < root.tabs.length && root.drag-over-index != index {
+                                        root.reorder-tab(tab.id, root.tabs[root.drag-over-index].id);
+                                    }
+                                }
+                                root.dragging-index = -1;
+                                root.drag-over-index = -1;
+                                root.is-dragging = false;
+                            } else if event.kind == PointerEventKind.cancel {
+                                root.dragging-index = -1;
+                                root.drag-over-index = -1;
+                                root.is-dragging = false;
+                            }
+                        }
+                        moved => {
+                            if self.pressed && root.dragging-index == index && !tab.is-renaming {
+                                if !root.is-dragging && abs(self.mouse-x - root.drag-start-x) > 4px {
+                                    root.is-dragging = true;
+                                }
+                                if root.is-dragging {
+                                    // Approximate target slot using average tab stride.
+                                    root.drag-over-index = clamp(
+                                        index + round((self.mouse-x - root.drag-start-x) / 140px),
+                                        0,
+                                        root.tabs.length,
+                                    );
+                                }
+                            }
+                        }
+                        clicked => {
+                            if !root.is-dragging {
+                                root.select-tab(tab.id);
+                            }
+                        }
+                        double-clicked => {
+                            if !tab.is-renaming {
+                                root.start-rename(tab.id);
+                            }
+                        }
+                    }
+
+                    // Three-column balance keeps title centered regardless of dirty/missing dot.
+                    if !tab.is-renaming: HorizontalLayout {
+                        x: 8px;
+                        width: parent.width - 34px;
+                        height: 100%;
+                        spacing: 0px;
+
+                        Rectangle { horizontal-stretch: 1; }
+                        Text {
+                            text: tab.title;
+                            color: self.is-active-text ? Theme.text-primary : Theme.text-secondary;
+                            property <bool> is-active-text: tab.id == root.active-tab-id && !root.settings-active;
+                            font-size: 13px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            if tab.is-missing || tab.is-dirty: Rectangle {
+                                x: 6px;
+                                y: (parent.height - 6px) / 2;
+                                width: 6px;
+                                height: 6px;
+                                border-radius: 3px;
+                                background: tab.is-missing ? #e03e3e : Theme.accent;
+                            }
+                        }
+                    }
+
+                    if tab.is-renaming: Rectangle {
+                        x: 8px;
+                        y: (parent.height - 22px) / 2;
+                        width: min(100px, parent.width - 34px);
+                        height: 22px;
+                        background: Theme.content-bg;
+                        border-width: 1px;
+                        border-color: Theme.accent;
+                        border-radius: 3px;
+                        clip: true;
+
+                        rename-input := TextInput {
+                            property <bool> was-focused: false;
+                            x: 4px;
+                            width: parent.width - 8px;
+                            height: parent.height;
+                            text <=> root.rename-text;
+                            font-size: 13px;
+                            color: Theme.text-primary;
+                            single-line: true;
+                            vertical-alignment: center;
+                            init => { self.focus(); }
+                            changed has-focus => {
+                                if self.has-focus {
+                                    self.was-focused = true;
+                                } else if self.was-focused {
+                                    self.was-focused = false;
+                                    root.commit-rename(tab.id, self.text);
+                                }
+                            }
+                            accepted => {
+                                self.was-focused = false;
+                                root.commit-rename(tab.id, self.text);
+                            }
+                            key-pressed(event) => {
+                                if event.text == Key.Escape {
+                                    self.was-focused = false;
+                                    root.cancel-rename();
+                                    return accept;
+                                }
+                                return reject;
+                            }
+                        }
+                    }
+
+                    close-btn := Rectangle {
+                        x: parent.width - 22px;
+                        y: (parent.height - 18px) / 2;
+                        width: 18px;
+                        height: 18px;
+                        border-radius: 4px;
+                        background: close-ta.has-hover ? Theme.hover-bg-strong : transparent;
+
+                        Icon {
+                            x: 2.5px;
+                            y: 2.5px;
+                            name: "close";
+                            size: 13px;
+                            color: close-ta.has-hover ? Theme.text-primary : Theme.text-secondary;
+                        }
+                        close-ta := TouchArea {
+                            mouse-cursor: MouseCursor.pointer;
+                            clicked => { root.close-tab(tab.id); }
+                        }
+                    }
+                }
+
+                // Settings tab
+                if root.settings-open: Rectangle {
+                    width: 110px;
+                    height: 100%;
+                    background:
+                        root.settings-active ? Theme.content-bg
+                        : (settings-ta.has-hover ? Theme.hover-bg : transparent);
+
+                    if root.settings-active: Rectangle {
+                        y: parent.height - 2px;
+                        width: 100%;
+                        height: 2px;
+                        background: Theme.accent;
+                    }
+
+                    settings-ta := TouchArea {
+                        mouse-cursor: MouseCursor.pointer;
+                        pointer-event(event) => {
+                            if event.kind == PointerEventKind.down && event.button == PointerEventButton.middle {
+                                root.close-settings();
+                            }
+                        }
+                        clicked => { root.select-settings(); }
+                    }
+
+                    Text {
+                        x: 8px;
+                        width: parent.width - 34px;
+                        height: 100%;
+                        text: Texts.get("settings.tabTitle", Texts.language);
+                        color: root.settings-active ? Theme.text-primary : Theme.text-secondary;
+                        font-size: 13px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    Rectangle {
+                        x: parent.width - 22px;
+                        y: (parent.height - 18px) / 2;
+                        width: 18px;
+                        height: 18px;
+                        border-radius: 4px;
+                        background: settings-close-ta.has-hover ? Theme.hover-bg-strong : transparent;
+
+                        Icon {
+                            x: 2.5px;
+                            y: 2.5px;
+                            name: "close";
+                            size: 13px;
+                            color: settings-close-ta.has-hover ? Theme.text-primary : Theme.text-secondary;
+                        }
+                        settings-close-ta := TouchArea {
+                            mouse-cursor: MouseCursor.pointer;
+                            clicked => { root.close-settings(); }
+                        }
+                    }
+                }
+
+                // New tab button
+                Rectangle {
+                    width: 30px;
+                    height: 100%;
+
+                    new-btn := Rectangle {
+                        x: 4px;
+                        y: (parent.height - 26px) / 2;
+                        width: 26px;
+                        height: 26px;
+                        border-radius: 5px;
+                        background: new-ta.has-hover ? Theme.hover-bg : transparent;
+
+                        Icon {
+                            x: 5.5px;
+                            y: 5.5px;
+                            name: "plus";
+                            size: 15px;
+                            color: new-ta.has-hover ? Theme.text-primary : Theme.text-secondary;
+                        }
+                        new-ta := TouchArea {
+                            mouse-cursor: MouseCursor.pointer;
+                            clicked => { root.new-tab(); }
+                        }
+                    }
+                }
+
+                // Trailing spacer with end-of-strip drop target marker.
+                Rectangle {
+                    min-width: 16px;
+                    horizontal-stretch: 1;
+                    height: 100%;
+
+                    if root.is-dragging && root.drag-over-index == root.tabs.length: Rectangle {
+                        x: 0px;
+                        width: 2px;
+                        height: 100%;
+                        background: Theme.accent;
+                    }
+                }
+            }
+        }
+
+        if root.can-scroll-right: VerticalLayout {
+            alignment: center;
+            padding-left: 2px;
+            Rectangle {
+                width: 2px;
+                height: 22px;
+                border-radius: 1px;
+                background: Theme.accent;
+            }
+        }
+
+        // Pin / foreground mode toggle button
+        Rectangle {
+            width: 28px;
+            height: 100%;
+
+            pin-btn := Rectangle {
+                x: 2px;
+                y: (parent.height - 26px) / 2;
+                width: 26px;
+                height: 26px;
+                border-radius: 5px;
+                background:
+                    root.foreground-mode ? Theme.active-bg
+                    : (pin-ta.has-hover ? Theme.hover-bg : transparent);
+
+                Icon {
+                    x: 5.5px;
+                    y: 5.5px;
+                    name: "pin";
+                    size: 15px;
+                    color:
+                        root.foreground-mode ? Theme.accent
+                        : (pin-ta.has-hover ? Theme.text-primary : Theme.text-secondary);
+                }
+                pin-ta := TouchArea {
+                    mouse-cursor: MouseCursor.pointer;
+                    clicked => { root.toggle-foreground(); }
+                }
+            }
+        }
+    }
+
+    if root.foreground-mode: Text {
+        x: 70px;
+        width: max(0px, parent.width - 140px);
+        height: 100%;
+        text: root.foreground-title;
+        color: Theme.text-secondary;
+        font-size: 13px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    // Bottom border
+    Rectangle {
+        y: parent.height - 1px;
+        width: 100%;
+        height: 1px;
+        background: Theme.border;
+    }
+}

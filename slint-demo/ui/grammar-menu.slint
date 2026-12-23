@@ -1,0 +1,49 @@
+import { Theme } from "theme.slint";
+import { Texts } from "texts.slint";
+import { MenuSurface, MenuItem, MenuSeparator } from "overlay-controls.slint";
+
+// Spell-check suggestion context menu (.grammar-menu).
+export component GrammarMenu {
+    in property <[string]> suggestions;
+
+    callback suggestion-clicked(string);
+    callback add-to-dictionary-clicked();
+
+    width: max(160px, layout.preferred-width);
+    height: layout.preferred-height;
+
+    MenuSurface {
+        width: parent.width;
+        height: parent.height;
+
+        layout := VerticalLayout {
+            padding: 4px;
+            spacing: 1px;
+
+            for s in root.suggestions: MenuItem {
+                label: s;
+                clicked => { root.suggestion-clicked(s); }
+            }
+
+            if root.suggestions.length == 0: Rectangle {
+                height: 30px;
+                Text {
+                    x: 10px;
+                    width: max(0px, parent.width - 20px);
+                    height: parent.height;
+                    text: Texts.get("editor.noSuggestions", Texts.language);
+                    color: Theme.text-secondary;
+                    font-size: 12.5px;
+                    vertical-alignment: center;
+                }
+            }
+
+            MenuSeparator {}
+
+            MenuItem {
+                label: Texts.get("editor.addToDictionary", Texts.language);
+                clicked => { root.add-to-dictionary-clicked(); }
+            }
+        }
+    }
+}

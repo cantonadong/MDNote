@@ -1,0 +1,867 @@
+import { Theme } from "theme.slint";
+import { Texts } from "texts.slint";
+import { Icon } from "icon.slint";
+import { MenuSurface, MenuItem, MenuSeparator, MenuSwitchRow } from "overlay-controls.slint";
+
+// Row drag grip (.table-row-grip). Reports click vs drag with window logical coordinates.
+export component TableRowGrip inherits Rectangle {
+    callback clicked(length, length);
+    callback drag-start(length, length);
+    callback drag-move(length, length);
+    callback drag-end(length, length, bool);
+
+    property <bool> drag-pressed: false;
+    property <bool> drag-started: false;
+    property <length> press-x: 0px;
+    property <length> press-y: 0px;
+
+    width: 16px;
+    height: 30px;
+    border-radius: 5px;
+    background: (ta.has-hover || root.drag-pressed) ? Theme.hover-bg-strong : Theme.hover-bg;
+
+    Icon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        name: "grip4";
+        size: 16px;
+        color: Theme.text-primary;
+    }
+
+    ta := TouchArea {
+        mouse-cursor: root.drag-pressed ? MouseCursor.grabbing : MouseCursor.grab;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                root.drag-pressed = true;
+                root.drag-started = false;
+                root.press-x = self.absolute-position.x + self.mouse-x;
+                root.press-y = self.absolute-position.y + self.mouse-y;
+                root.drag-start(root.press-x, root.press-y);
+            } else if event.kind == PointerEventKind.up && root.drag-pressed {
+                root.drag-pressed = false;
+                root.drag-end(
+                    self.absolute-position.x + self.mouse-x,
+                    self.absolute-position.y + self.mouse-y,
+                    root.drag-started
+                );
+                if !root.drag-started {
+                    root.clicked(
+                        self.absolute-position.x + self.mouse-x,
+                        self.absolute-position.y + self.mouse-y
+                    );
+                }
+                root.drag-started = false;
+            } else if event.kind == PointerEventKind.cancel && root.drag-pressed {
+                root.drag-pressed = false;
+                root.drag-end(
+                    self.absolute-position.x + self.mouse-x,
+                    self.absolute-position.y + self.mouse-y,
+                    root.drag-started
+                );
+                root.drag-started = false;
+            }
+        }
+        moved => {
+            if root.drag-pressed {
+                root.drag-move(
+                    self.absolute-position.x + self.mouse-x,
+                    self.absolute-position.y + self.mouse-y
+                );
+                if !root.drag-started && (
+                    ((self.absolute-position.x + self.mouse-x - root.press-x) / 1px) * ((self.absolute-position.x + self.mouse-x - root.press-x) / 1px) +
+                    ((self.absolute-position.y + self.mouse-y - root.press-y) / 1px) * ((self.absolute-position.y + self.mouse-y - root.press-y) / 1px)
+                ) >= 16 {
+                    root.drag-started = true;
+                }
+            }
+        }
+    }
+}
+
+// Column drag grip (.table-col-grip). Reports click vs drag with window logical coordinates.
+export component TableColGrip inherits Rectangle {
+    callback clicked(length, length);
+    callback drag-start(length, length);
+    callback drag-move(length, length);
+    callback drag-end(length, length, bool);
+
+    property <bool> drag-pressed: false;
+    property <bool> drag-started: false;
+    property <length> press-x: 0px;
+    property <length> press-y: 0px;
+
+    width: 30px;
+    height: 30px;
+    border-radius: 5px;
+    background: (ta.has-hover || root.drag-pressed) ? Theme.hover-bg-strong : Theme.hover-bg;
+
+    Icon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        name: "grip4";
+        size: 16px;
+        color: Theme.text-primary;
+    }
+
+    ta := TouchArea {
+        mouse-cursor: root.drag-pressed ? MouseCursor.grabbing : MouseCursor.grab;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                root.drag-pressed = true;
+                root.drag-started = false;
+                root.press-x = self.absolute-position.x + self.mouse-x;
+                root.press-y = self.absolute-position.y + self.mouse-y;
+                root.drag-start(root.press-x, root.press-y);
+            } else if event.kind == PointerEventKind.up && root.drag-pressed {
+                root.drag-pressed = false;
+                root.drag-end(
+                    self.absolute-position.x + self.mouse-x,
+                    self.absolute-position.y + self.mouse-y,
+                    root.drag-started
+                );
+                if !root.drag-started {
+                    root.clicked(
+                        self.absolute-position.x + self.mouse-x,
+                        self.absolute-position.y + self.mouse-y
+                    );
+                }
+                root.drag-started = false;
+            } else if event.kind == PointerEventKind.cancel && root.drag-pressed {
+                root.drag-pressed = false;
+                root.drag-end(
+                    self.absolute-position.x + self.mouse-x,
+                    self.absolute-position.y + self.mouse-y,
+                    root.drag-started
+                );
+                root.drag-started = false;
+            }
+        }
+        moved => {
+            if root.drag-pressed {
+                root.drag-move(
+                    self.absolute-position.x + self.mouse-x,
+                    self.absolute-position.y + self.mouse-y
+                );
+                if !root.drag-started && (
+                    ((self.absolute-position.x + self.mouse-x - root.press-x) / 1px) * ((self.absolute-position.x + self.mouse-x - root.press-x) / 1px) +
+                    ((self.absolute-position.y + self.mouse-y - root.press-y) / 1px) * ((self.absolute-position.y + self.mouse-y - root.press-y) / 1px)
+                ) >= 16 {
+                    root.drag-started = true;
+                }
+            }
+        }
+    }
+}
+
+// Trailing "+" bar below the table (.table-add-row). Drag vertically to batch add/remove rows.
+export component TableAddRowStrip inherits Rectangle {
+    in property <bool> hidden: false;
+
+    callback clicked();
+    callback drag-start(length, length);
+    callback drag-move(length, length);
+    callback drag-end(length, length, bool);
+
+    property <bool> drag-pressed: false;
+    property <bool> drag-started: false;
+    property <length> press-y: 0px;
+
+    height: 18px;
+    visible: !root.hidden;
+    border-bottom-left-radius: 4px;
+    border-bottom-right-radius: 4px;
+    background: ta.has-hover ? Theme.hover-bg-strong : Theme.sidebar-bg;
+
+    Icon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        name: "plus";
+        size: 13px;
+        color: ta.has-hover ? Theme.text-primary : Theme.text-secondary;
+    }
+
+    ta := TouchArea {
+        mouse-cursor: root.drag-pressed ? MouseCursor.ns-resize : MouseCursor.pointer;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                root.drag-pressed = true;
+                root.drag-started = false;
+                root.press-y = self.absolute-position.y + self.mouse-y;
+                root.drag-start(
+                    self.absolute-position.x + self.mouse-x,
+                    root.press-y
+                );
+            } else if event.kind == PointerEventKind.up && root.drag-pressed {
+                root.drag-pressed = false;
+                root.drag-end(
+                    self.absolute-position.x + self.mouse-x,
+                    self.absolute-position.y + self.mouse-y,
+                    root.drag-started
+                );
+                if !root.drag-started { root.clicked(); }
+                root.drag-started = false;
+            } else if event.kind == PointerEventKind.cancel && root.drag-pressed {
+                root.drag-pressed = false;
+                root.drag-end(
+                    self.absolute-position.x + self.mouse-x,
+                    self.absolute-position.y + self.mouse-y,
+                    root.drag-started
+                );
+                root.drag-started = false;
+            }
+        }
+        moved => {
+            if root.drag-pressed {
+                root.drag-move(
+                    self.absolute-position.x + self.mouse-x,
+                    self.absolute-position.y + self.mouse-y
+                );
+                if !root.drag-started && abs(self.absolute-position.y + self.mouse-y - root.press-y) > 12px {
+                    root.drag-started = true;
+                }
+            }
+        }
+    }
+}
+
+// Trailing "+" bar right of the table (.table-add-col). Drag horizontally to batch add/remove cols.
+export component TableAddColStrip inherits Rectangle {
+    in property <bool> hidden: false;
+    in property <bool> bridge-hovered: false;
+
+    callback clicked();
+    callback drag-start(length, length);
+    callback drag-move(length, length);
+    callback drag-end(length, length, bool);
+
+    property <bool> drag-pressed: false;
+    property <bool> drag-started: false;
+    property <length> press-x: 0px;
+
+    width: 18px;
+    visible: !root.hidden;
+    opacity: (root.bridge-hovered || ta.has-hover || root.drag-pressed) ? 1.0 : 0.45;
+    animate opacity { duration: 120ms; easing: ease-in-out; }
+    border-top-right-radius: 4px;
+    border-bottom-right-radius: 4px;
+    background: ta.has-hover ? Theme.hover-bg-strong : Theme.sidebar-bg;
+
+    Icon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        name: "plus";
+        size: 13px;
+        color: ta.has-hover ? Theme.text-primary : Theme.text-secondary;
+    }
+
+    ta := TouchArea {
+        mouse-cursor: root.drag-pressed ? MouseCursor.ew-resize : MouseCursor.pointer;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                root.drag-pressed = true;
+                root.drag-started = false;
+                root.press-x = self.absolute-position.x + self.mouse-x;
+                root.drag-start(
+                    root.press-x,
+                    self.absolute-position.y + self.mouse-y
+                );
+            } else if event.kind == PointerEventKind.up && root.drag-pressed {
+                root.drag-pressed = false;
+                root.drag-end(
+                    self.absolute-position.x + self.mouse-x,
+                    self.absolute-position.y + self.mouse-y,
+                    root.drag-started
+                );
+                if !root.drag-started { root.clicked(); }
+                root.drag-started = false;
+            } else if event.kind == PointerEventKind.cancel && root.drag-pressed {
+                root.drag-pressed = false;
+                root.drag-end(
+                    self.absolute-position.x + self.mouse-x,
+                    self.absolute-position.y + self.mouse-y,
+                    root.drag-started
+                );
+                root.drag-started = false;
+            }
+        }
+        moved => {
+            if root.drag-pressed {
+                root.drag-move(
+                    self.absolute-position.x + self.mouse-x,
+                    self.absolute-position.y + self.mouse-y
+                );
+                if !root.drag-started && abs(self.absolute-position.x + self.mouse-x - root.press-x) > 12px {
+                    root.drag-started = true;
+                }
+            }
+        }
+    }
+}
+
+// Transparent bridge between a scrolled table viewport and its docked add-column strip.
+export component TableAddColBridge {
+    callback hovered(bool);
+
+    TouchArea {
+        changed has-hover => { root.hovered(self.has-hover); }
+    }
+}
+
+// 10px hit area centered on a column border (.table-col-resize-hit).
+export component TableColResizeHit {
+    in property <int> boundary-index: 0;
+
+    callback hovered(int, bool);
+    callback drag-start(int, length, length);
+    callback drag-move(int, length, length);
+    callback drag-end(int, length, length, bool);
+
+    property <bool> drag-pressed: false;
+    property <bool> drag-started: false;
+    property <length> press-x: 0px;
+
+    width: 10px;
+
+    TouchArea {
+        mouse-cursor: MouseCursor.col-resize;
+        changed has-hover => { root.hovered(root.boundary-index, self.has-hover); }
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                root.drag-pressed = true;
+                root.drag-started = false;
+                root.press-x = self.absolute-position.x + self.mouse-x;
+                root.drag-start(
+                    root.boundary-index,
+                    root.press-x,
+                    self.absolute-position.y + self.mouse-y
+                );
+            } else if event.kind == PointerEventKind.up && root.drag-pressed {
+                root.drag-pressed = false;
+                root.drag-end(
+                    root.boundary-index,
+                    self.absolute-position.x + self.mouse-x,
+                    self.absolute-position.y + self.mouse-y,
+                    root.drag-started
+                );
+                root.drag-started = false;
+            } else if event.kind == PointerEventKind.cancel && root.drag-pressed {
+                root.drag-pressed = false;
+                root.drag-end(
+                    root.boundary-index,
+                    self.absolute-position.x + self.mouse-x,
+                    self.absolute-position.y + self.mouse-y,
+                    root.drag-started
+                );
+                root.drag-started = false;
+            }
+        }
+        moved => {
+            if root.drag-pressed {
+                root.drag-move(
+                    root.boundary-index,
+                    self.absolute-position.x + self.mouse-x,
+                    self.absolute-position.y + self.mouse-y
+                );
+                if !root.drag-started && abs(self.absolute-position.x + self.mouse-x - root.press-x) > 3px {
+                    root.drag-started = true;
+                }
+            }
+        }
+    }
+}
+
+export component TableColResizeIndicator inherits Rectangle {
+    width: 3px;
+    border-radius: 2px;
+    background: Theme.accent;
+}
+
+export component TableDropLine inherits Rectangle {
+    in property <bool> horizontal: true;
+    border-radius: 2px;
+    background: Theme.accent;
+    height: root.horizontal ? 3px : 100px;
+    width: root.horizontal ? 100px : 3px;
+}
+
+export component TableCellSelectionOutline inherits Rectangle {
+    border-width: 2px;
+    border-color: Theme.accent;
+    background: transparent;
+}
+
+export component TableCellSelectionToolbar {
+    in property <length> anchor-x: 0px;
+    in property <length> anchor-y: 0px;
+    in property <bool> can-merge: false;
+    in property <bool> can-split: false;
+
+    callback hovered(bool);
+    callback copy-clicked();
+    callback merge-clicked();
+    callback split-clicked();
+    callback clear-clicked();
+    callback delete-rows-clicked();
+    callback delete-cols-clicked();
+    callback delete-rows-and-cols-clicked();
+
+    property <int> hover-count: 0;
+
+    changed hover-count => {
+        root.hovered(root.hover-count > 0);
+    }
+
+    x: root.anchor-x - self.width / 2;
+    y: root.anchor-y - self.height - 8px;
+    width: max(120px, layout.preferred-width);
+    height: layout.preferred-height;
+
+    MenuSurface {
+        width: parent.width;
+        height: parent.height;
+        radius: 6px;
+        shadow-blur: 14px;
+        shadow-y: 4px;
+        shadow-color: rgba(0, 0, 0, 0.16);
+
+        TouchArea {
+            changed has-hover => {
+                if self.has-hover { root.hover-count += 1; }
+                else { root.hover-count = max(0, root.hover-count - 1); }
+            }
+        }
+
+        layout := VerticalLayout {
+            padding: 4px;
+            spacing: 2px;
+
+            MenuItem {
+                compact: true;
+                pad-x: 9px;
+                pad-y: 6px;
+                font-size: 12px;
+                label: Texts.get("table.copySelectedCells", Texts.language);
+                hovered(h) => {
+                    if h { root.hover-count += 1; }
+                    else { root.hover-count = max(0, root.hover-count - 1); }
+                }
+                clicked => { root.copy-clicked(); }
+            }
+            if root.can-merge: MenuItem {
+                compact: true;
+                pad-x: 9px;
+                pad-y: 6px;
+                font-size: 12px;
+                label: Texts.get("table.mergeCells", Texts.language);
+                hovered(h) => {
+                    if h { root.hover-count += 1; }
+                    else { root.hover-count = max(0, root.hover-count - 1); }
+                }
+                clicked => { root.merge-clicked(); }
+            }
+            if root.can-split: MenuItem {
+                compact: true;
+                pad-x: 9px;
+                pad-y: 6px;
+                font-size: 12px;
+                label: Texts.get("table.splitCell", Texts.language);
+                hovered(h) => {
+                    if h { root.hover-count += 1; }
+                    else { root.hover-count = max(0, root.hover-count - 1); }
+                }
+                clicked => { root.split-clicked(); }
+            }
+            MenuItem {
+                compact: true;
+                pad-x: 9px;
+                pad-y: 6px;
+                font-size: 12px;
+                label: Texts.get("table.clearSelectedCells", Texts.language);
+                hovered(h) => {
+                    if h { root.hover-count += 1; }
+                    else { root.hover-count = max(0, root.hover-count - 1); }
+                }
+                clicked => { root.clear-clicked(); }
+            }
+            MenuItem {
+                compact: true;
+                pad-x: 9px;
+                pad-y: 6px;
+                font-size: 12px;
+                danger: true;
+                danger-text-always: true;
+                label: Texts.get("table.deleteSelectedRows", Texts.language);
+                hovered(h) => {
+                    if h { root.hover-count += 1; }
+                    else { root.hover-count = max(0, root.hover-count - 1); }
+                }
+                clicked => { root.delete-rows-clicked(); }
+            }
+            MenuItem {
+                compact: true;
+                pad-x: 9px;
+                pad-y: 6px;
+                font-size: 12px;
+                danger: true;
+                danger-text-always: true;
+                label: Texts.get("table.deleteSelectedColumns", Texts.language);
+                hovered(h) => {
+                    if h { root.hover-count += 1; }
+                    else { root.hover-count = max(0, root.hover-count - 1); }
+                }
+                clicked => { root.delete-cols-clicked(); }
+            }
+            MenuItem {
+                compact: true;
+                pad-x: 9px;
+                pad-y: 6px;
+                font-size: 12px;
+                danger: true;
+                danger-text-always: true;
+                label: Texts.get("table.deleteSelectedRowsAndColumns", Texts.language);
+                hovered(h) => {
+                    if h { root.hover-count += 1; }
+                    else { root.hover-count = max(0, root.hover-count - 1); }
+                }
+                clicked => { root.delete-rows-and-cols-clicked(); }
+            }
+        }
+    }
+}
+
+export component TableHeaderMenu {
+    in property <bool> show-header-row: false;
+    in property <bool> show-header-column: false;
+    in property <bool> show-index-column: false;
+
+    callback copy-clicked();
+    callback toggle-header-row();
+    callback toggle-header-column();
+    callback toggle-index-column();
+    callback distribute-columns-clicked();
+    callback fit-columns-clicked();
+    callback add-checkbox-column-clicked();
+    callback fit-table-width-clicked();
+    callback delete-table-clicked();
+
+    width: max(200px, layout.preferred-width);
+    height: layout.preferred-height;
+
+    MenuSurface {
+        width: parent.width;
+        height: parent.height;
+
+        layout := VerticalLayout {
+            padding: 6px;
+            spacing: 2px;
+
+            MenuItem {
+                symbol: "⧉";
+                pad-x: 8px;
+                pad-y: 6px;
+                label: Texts.get("block.copy", Texts.language);
+                clicked => { root.copy-clicked(); }
+            }
+            MenuSwitchRow {
+                label: Texts.get("table.showHeaderRow", Texts.language);
+                checked: root.show-header-row;
+                toggled => { root.toggle-header-row(); }
+            }
+            MenuSwitchRow {
+                label: Texts.get("table.showHeaderColumn", Texts.language);
+                checked: root.show-header-column;
+                toggled => { root.toggle-header-column(); }
+            }
+            if root.show-index-column: MenuItem {
+                icon-name: "trash";
+                pad-x: 8px;
+                pad-y: 6px;
+                danger: true;
+                danger-icon-on-hover: true;
+                label: Texts.get("table.deleteIndexColumn", Texts.language);
+                clicked => { root.toggle-index-column(); }
+            }
+            if !root.show-index-column: MenuItem {
+                icon-name: "plus";
+                pad-x: 8px;
+                pad-y: 6px;
+                label: Texts.get("table.addIndexColumn", Texts.language);
+                clicked => { root.toggle-index-column(); }
+            }
+            MenuSeparator {}
+            MenuItem {
+                icon-name: "columns";
+                pad-x: 8px;
+                pad-y: 6px;
+                label: Texts.get("table.distributeColumnsEvenly", Texts.language);
+                clicked => { root.distribute-columns-clicked(); }
+            }
+            MenuItem {
+                icon-name: "columns";
+                pad-x: 8px;
+                pad-y: 6px;
+                label: Texts.get("table.fitColumnsToContent", Texts.language);
+                clicked => { root.fit-columns-clicked(); }
+            }
+            MenuItem {
+                icon-name: "check-square";
+                pad-x: 8px;
+                pad-y: 6px;
+                label: Texts.get("table.addCheckboxColumn", Texts.language);
+                clicked => { root.add-checkbox-column-clicked(); }
+            }
+            MenuItem {
+                icon-name: "columns";
+                pad-x: 8px;
+                pad-y: 6px;
+                label: Texts.get("table.fitTableToWidth", Texts.language);
+                clicked => { root.fit-table-width-clicked(); }
+            }
+            MenuSeparator {}
+            MenuItem {
+                icon-name: "trash";
+                pad-x: 8px;
+                pad-y: 6px;
+                danger: true;
+                danger-icon-on-hover: true;
+                label: Texts.get("table.deleteTable", Texts.language);
+                clicked => { root.delete-table-clicked(); }
+            }
+        }
+    }
+}
+
+export component TableRowMenu {
+    in property <int> row-count: 1;
+
+    callback insert-above();
+    callback insert-below();
+    callback delete-row();
+
+    width: max(180px, layout.preferred-width);
+    height: layout.preferred-height;
+
+    MenuSurface {
+        width: parent.width;
+        height: parent.height;
+
+        layout := VerticalLayout {
+            padding: 4px;
+            spacing: 1px;
+
+            MenuItem {
+                icon-name: "row-insert-above";
+                label: Texts.get("table.insertRowAbove", Texts.language);
+                clicked => { root.insert-above(); }
+            }
+            MenuItem {
+                icon-name: "row-insert-below";
+                label: Texts.get("table.insertRowBelow", Texts.language);
+                clicked => { root.insert-below(); }
+            }
+            MenuItem {
+                icon-name: "trash";
+                danger: true;
+                danger-icon-on-hover: true;
+                enabled: root.row-count > 1;
+                label: Texts.get("table.deleteRow", Texts.language);
+                clicked => { root.delete-row(); }
+            }
+        }
+    }
+}
+
+export component TableColMenu {
+    in property <int> col-count: 1;
+
+    callback insert-left();
+    callback insert-right();
+    callback delete-col();
+
+    width: max(180px, layout.preferred-width);
+    height: layout.preferred-height;
+
+    MenuSurface {
+        width: parent.width;
+        height: parent.height;
+
+        layout := VerticalLayout {
+            padding: 4px;
+            spacing: 1px;
+
+            MenuItem {
+                icon-name: "col-insert-left";
+                label: Texts.get("table.insertColLeft", Texts.language);
+                clicked => { root.insert-left(); }
+            }
+            MenuItem {
+                icon-name: "col-insert-right";
+                label: Texts.get("table.insertColRight", Texts.language);
+                clicked => { root.insert-right(); }
+            }
+            MenuItem {
+                icon-name: "trash";
+                danger: true;
+                danger-icon-on-hover: true;
+                enabled: root.col-count > 1;
+                label: Texts.get("table.deleteCol", Texts.language);
+                clicked => { root.delete-col(); }
+            }
+        }
+    }
+}
+
+// Floating horizontal scrollbar pinned to the bottom edge of a tall wide table.
+export component TableFloatingScrollbar inherits Rectangle {
+    in property <length> content-width: 1px;
+    in property <length> scroll-offset: 0px;
+
+    callback scrolled(length);
+
+    property <length> track-width: max(1px, root.width - 14px);
+    property <length> max-scroll: max(0px, root.content-width - root.width);
+    property <length> thumb-width: min(
+        root.track-width,
+        max(48px, root.track-width * (root.width / max(1px, root.content-width)))
+    );
+    property <length> thumb-travel: max(0px, root.track-width - root.thumb-width);
+    property <length> thumb-x: root.max-scroll > 0px
+        ? clamp(root.scroll-offset / root.max-scroll, 0, 1) * root.thumb-travel
+        : 0px;
+    property <bool> dragging: false;
+    property <length> drag-start-x: 0px;
+    property <length> drag-start-scroll: 0px;
+
+    height: 14px;
+    background: Theme.content-bg;
+
+    // Track click jumps thumb toward click position.
+    TouchArea {
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left && event.modifiers.shift == false {
+                if root.max-scroll > 0px && root.thumb-travel > 0px && self.mouse-x < root.track-width {
+                    root.scrolled(
+                        clamp((self.mouse-x - root.thumb-width / 2) / root.thumb-travel, 0, 1) * root.max-scroll
+                    );
+                }
+            }
+        }
+    }
+
+    Rectangle {
+        x: root.thumb-x;
+        y: 4px;
+        width: root.thumb-width;
+        height: 6px;
+        border-radius: 3px;
+        background: (thumb-ta.has-hover || root.dragging)
+            ? rgba(55, 53, 47, 0.38)
+            : rgba(55, 53, 47, 0.28);
+
+        thumb-ta := TouchArea {
+            pointer-event(event) => {
+                if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                    root.dragging = true;
+                    root.drag-start-x = self.absolute-position.x + self.mouse-x;
+                    root.drag-start-scroll = root.scroll-offset;
+                } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) && root.dragging {
+                    root.dragging = false;
+                }
+            }
+            moved => {
+                if root.dragging && root.thumb-travel > 0px && root.max-scroll > 0px {
+                    root.scrolled(
+                        clamp(
+                            root.drag-start-scroll +
+                            ((self.absolute-position.x + self.mouse-x - root.drag-start-x) / root.thumb-travel) * root.max-scroll,
+                            0px,
+                            root.max-scroll
+                        )
+                    );
+                }
+            }
+        }
+    }
+
+    // End scroll arrow matching ::-webkit-scrollbar-button:horizontal:end.
+    Rectangle {
+        x: parent.width - 14px;
+        y: 0px;
+        width: 14px;
+        height: 14px;
+        background: transparent;
+
+        Path {
+            x: 4px;
+            y: 4px;
+            width: 6px;
+            height: 6px;
+            viewbox-x: 0; viewbox-y: 0; viewbox-width: 6; viewbox-height: 6;
+            commands: "M1 0 L5 3 L1 6";
+            fill: transparent;
+            stroke: arrow-ta.has-hover ? rgba(55, 53, 47, 0.5) : rgba(55, 53, 47, 0.28);
+            stroke-width: 1.2px;
+        }
+
+        arrow-ta := TouchArea {
+            clicked => {
+                root.scrolled(min(root.max-scroll, root.scroll-offset + 80px));
+            }
+        }
+    }
+}
+
+// Dashed-style preview grid for batch add/remove rows or columns.
+// Slint Rectangle supports solid borders only, so borders are rendered solid.
+export component TablePreviewGrid inherits Rectangle {
+    in property <bool> removing: false;
+    in property <[length]> vline-offsets;
+    in property <[length]> hline-offsets;
+
+    clip: true;
+    border-width: 1px;
+    border-color: root.removing ? #e03e3e : Theme.accent;
+    background: root.removing ? rgba(224, 62, 62, 0.16) : rgba(35, 131, 226, 0.12);
+
+    for vx in root.vline-offsets: Rectangle {
+        x: vx;
+        y: 0px;
+        width: 1px;
+        height: parent.height;
+        background: root.removing ? rgba(224, 62, 62, 0.42) : rgba(35, 131, 226, 0.36);
+    }
+
+    for hy in root.hline-offsets: Rectangle {
+        x: 0px;
+        y: hy;
+        width: parent.width;
+        height: 1px;
+        background: root.removing ? rgba(224, 62, 62, 0.42) : rgba(35, 131, 226, 0.36);
+    }
+}
+
+export component TableDimensionLabel inherits Rectangle {
+    in property <length> center-x: 0px;
+    in property <length> center-y: 0px;
+    in property <string> text;
+
+    x: root.center-x - self.width / 2;
+    y: root.center-y - self.height / 2;
+    width: label-text.preferred-width + 20px;
+    height: label-text.preferred-height + 10px;
+    border-radius: 6px;
+    background: rgba(45, 45, 45, 0.95);
+    drop-shadow-blur: 14px;
+    drop-shadow-offset-x: 0px;
+    drop-shadow-offset-y: 4px;
+    drop-shadow-color: rgba(0, 0, 0, 0.18);
+
+    label-text := Text {
+        x: 10px;
+        y: 5px;
+        text: root.text;
+        color: #ffffff;
+        font-size: 13px;
+        font-weight: 600;
+    }
+}

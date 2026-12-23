@@ -1,0 +1,158 @@
+import { Theme } from "theme.slint";
+import { Texts } from "texts.slint";
+import { Icon } from "icon.slint";
+
+// Left-side "+" and drag grip buttons (.handle-group in Editor.svelte).
+// Coordinates are reported in window logical pixels so drags remain stable while the handle moves.
+export component BlockHandle {
+    in property <length> row-height: 24px;
+    in property <string> format-icon: "";
+    in property <bool> is-empty: true;
+    in property <bool> is-table: false;
+    in property <bool> show-tooltip: false;
+
+    callback add-clicked(length, length);
+    callback drag-clicked(length, length);
+    callback drag-pointer-down(length, length);
+    callback drag-pointer-move(length, length);
+    callback drag-pointer-up(length, length, bool);
+
+    property <bool> is-large: root.row-height >= 30px;
+    property <length> btn-size: root.is-large ? 30px : 28px;
+    property <bool> drag-pressed: false;
+    property <bool> drag-started: false;
+    property <length> press-x: 0px;
+    property <length> press-y: 0px;
+
+    out property <string> add-tooltip: Texts.get("block.add", Texts.language);
+    out property <string> drag-tooltip: root.is-table
+        ? Texts.get("block.dragTable", Texts.language)
+        : (root.is-empty
+            ? Texts.get("block.drag", Texts.language)
+            : Texts.get("block.dragOrChange", Texts.language));
+    out property <string> hovered-tooltip: add-ta.has-hover
+        ? root.add-tooltip
+        : (drag-ta.has-hover && !root.drag-started ? root.drag-tooltip : "");
+
+    height: root.row-height;
+    width: root.btn-size * 2 + 1px;
+
+    HorizontalLayout {
+        spacing: 1px;
+        alignment: start;
+
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: root.btn-size;
+                height: root.btn-size;
+                border-radius: 5px;
+                background: add-ta.has-hover ? Theme.hover-bg-strong : transparent;
+
+                Icon {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    name: root.format-icon != "" ? root.format-icon : "plus";
+                    size: root.is-large ? 21px : 19px;
+                    color: add-ta.has-hover ? Theme.text-primary : Theme.text-secondary;
+                }
+
+                add-ta := TouchArea {
+                    mouse-cursor: MouseCursor.pointer;
+                    clicked => {
+                        root.add-clicked(
+                            self.absolute-position.x + self.mouse-x,
+                            self.absolute-position.y + self.mouse-y
+                        );
+                    }
+                }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: root.btn-size;
+                height: root.btn-size;
+                border-radius: 5px;
+                background: (drag-ta.has-hover || root.drag-pressed) ? Theme.hover-bg-strong : transparent;
+
+                Icon {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    name: "grip";
+                    size: root.is-large ? 20px : 18px;
+                    color: (drag-ta.has-hover || root.drag-pressed) ? Theme.text-primary : Theme.text-secondary;
+                }
+
+                drag-ta := TouchArea {
+                    mouse-cursor: root.drag-pressed ? MouseCursor.grabbing : MouseCursor.grab;
+                    pointer-event(event) => {
+                        if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                            root.drag-pressed = true;
+                            root.drag-started = false;
+                            root.press-x = self.absolute-position.x + self.mouse-x;
+                            root.press-y = self.absolute-position.y + self.mouse-y;
+                            root.drag-pointer-down(root.press-x, root.press-y);
+                        } else if event.kind == PointerEventKind.up && root.drag-pressed {
+                            root.drag-pressed = false;
+                            root.drag-pointer-up(
+                                self.absolute-position.x + self.mouse-x,
+                                self.absolute-position.y + self.mouse-y,
+                                root.drag-started
+                            );
+                            if !root.drag-started {
+                                root.drag-clicked(
+                                    self.absolute-position.x + self.mouse-x,
+                                    self.absolute-position.y + self.mouse-y
+                                );
+                            }
+                            root.drag-started = false;
+                        } else if event.kind == PointerEventKind.cancel && root.drag-pressed {
+                            root.drag-pressed = false;
+                            root.drag-pointer-up(
+                                self.absolute-position.x + self.mouse-x,
+                                self.absolute-position.y + self.mouse-y,
+                                root.drag-started
+                            );
+                            root.drag-started = false;
+                        }
+                    }
+                    moved => {
+                        if root.drag-pressed {
+                            root.drag-pointer-move(
+                                self.absolute-position.x + self.mouse-x,
+                                self.absolute-position.y + self.mouse-y
+                            );
+                            if !root.drag-started && (
+                                ((self.absolute-position.x + self.mouse-x - root.press-x) / 1px) * ((self.absolute-position.x + self.mouse-x - root.press-x) / 1px) +
+                                ((self.absolute-position.y + self.mouse-y - root.press-y) / 1px) * ((self.absolute-position.y + self.mouse-y - root.press-y) / 1px)
+                            ) >= 16 {
+                                root.drag-started = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if root.show-tooltip && root.hovered-tooltip != "": Rectangle {
+        x: add-ta.has-hover ? 0px : root.btn-size + 1px;
+        y: -28px;
+        width: tip-text.preferred-width + 12px;
+        height: 22px;
+        border-radius: 4px;
+        background: rgba(45, 45, 45, 0.92);
+
+        tip-text := Text {
+            x: 6px;
+            width: parent.width - 12px;
+            height: parent.height;
+            text: root.hovered-tooltip;
+            color: #ffffff;
+            font-size: 11px;
+            vertical-alignment: center;
+        }
+    }
+}

@@ -1,0 +1,343 @@
+import { Theme } from "theme.slint";
+import { Icon } from "icon.slint";
+
+// variant: 0=default, 1=primary, 2=danger, 3=ghost-danger, 4=subtle (filled hover-bg)
+export component AppButton inherits Rectangle {
+    in property <string> text;
+    in property <int> variant: 0;
+    in property <bool> disabled: false;
+    in property <bool> active: false;
+    in property <length> font-size: 13px;
+    in property <length> pad-x: 12px;
+    in property <length> pad-y: 6px;
+    in property <length> radius: 6px;
+    callback clicked();
+
+    property <color> danger-color: #e03e3e;
+    property <color> danger-hover-bg: rgba(224, 62, 62, 0.1);
+    property <bool> is-primary: root.variant == 1 || root.active;
+    property <bool> is-danger: root.variant == 2;
+    property <bool> is-ghost-danger: root.variant == 3;
+    property <bool> is-subtle: root.variant == 4;
+
+    border-radius: root.radius;
+    border-width: root.is-ghost-danger || root.is-subtle ? 0px : 1px;
+    border-color:
+        root.is-primary ? Theme.accent
+        : root.is-danger ? root.danger-color
+        : Theme.border;
+    background:
+        root.is-primary ? Theme.accent
+        : root.is-danger ? root.danger-color
+        : root.is-ghost-danger ? (ta.has-hover && !root.disabled ? root.danger-hover-bg : transparent)
+        : root.is-subtle ? (ta.has-hover && !root.disabled ? Theme.hover-bg-strong : Theme.hover-bg)
+        : (ta.has-hover && !root.disabled ? Theme.hover-bg : Theme.content-bg);
+    opacity:
+        root.disabled ? 0.5
+        : (ta.pressed && !root.disabled ? 0.88 : (ta.has-hover && (root.is-primary || root.is-danger) ? 0.92 : 1.0));
+    min-width: label.preferred-width + root.pad-x * 2;
+    min-height: label.preferred-height + root.pad-y * 2;
+    preferred-width: self.min-width;
+    preferred-height: self.min-height;
+
+    animate background { duration: 100ms; }
+
+    label := Text {
+        x: root.pad-x;
+        width: parent.width - root.pad-x * 2;
+        height: parent.height;
+        text: root.text;
+        font-size: root.font-size;
+        color:
+            root.is-primary || root.is-danger ? #ffffff
+            : root.is-ghost-danger ? root.danger-color
+            : Theme.text-primary;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    ta := TouchArea {
+        enabled: !root.disabled;
+        mouse-cursor: root.disabled ? MouseCursor.default : MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component IconButton inherits Rectangle {
+    in property <string> icon-name;
+    in property <image> icon-image;
+    in property <bool> has-image: false;
+    in property <length> icon-size: 16px;
+    in property <length> radius: 5px;
+    in property <bool> active: false;
+    in property <bool> disabled: false;
+    callback clicked();
+
+    width: 26px;
+    height: 26px;
+    border-radius: root.radius;
+    background:
+        root.active ? Theme.active-bg
+        : (ta.has-hover && !root.disabled ? Theme.hover-bg : transparent);
+    opacity: root.disabled ? 0.35 : 1.0;
+
+    animate background { duration: 100ms; }
+
+    if root.has-image: Image {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: root.icon-size;
+        height: root.icon-size;
+        source: root.icon-image;
+        image-fit: contain;
+    }
+    if !root.has-image: Icon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        name: root.icon-name;
+        size: root.icon-size;
+        color:
+            root.active ? Theme.accent
+            : (ta.has-hover && !root.disabled ? Theme.text-primary : Theme.text-secondary);
+    }
+
+    ta := TouchArea {
+        enabled: !root.disabled;
+        mouse-cursor: root.disabled ? MouseCursor.default : MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component AppCheckbox inherits Rectangle {
+    in-out property <bool> checked: false;
+    in property <bool> disabled: false;
+    callback toggled(bool);
+
+    width: 16px;
+    height: 16px;
+    border-radius: 3px;
+    border-width: 1px;
+    border-color: root.checked ? Theme.accent : (ta.has-hover ? Theme.text-secondary : Theme.border);
+    background: root.checked ? Theme.accent : Theme.content-bg;
+    opacity: root.disabled ? 0.5 : 1.0;
+
+    if root.checked: Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        fill: transparent;
+        stroke: #ffffff;
+        stroke-width: 2px;
+        stroke-line-cap: round;
+        commands: "M 3.5 8.2 L 6.7 11.4 L 12.5 4.8";
+    }
+
+    ta := TouchArea {
+        enabled: !root.disabled;
+        mouse-cursor: root.disabled ? MouseCursor.default : MouseCursor.pointer;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+}
+
+export component AppInput inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder;
+    in property <bool> password: false;
+    in property <bool> numeric: false;
+    in property <bool> disabled: false;
+    in property <length> font-size: 13px;
+    in property <length> pad-x: 9px;
+    in property <length> pad-y: 6px;
+    in property <length> radius: 6px;
+    out property <bool> input-focused: input.has-focus;
+    callback edited(string);
+    callback accepted(string);
+    callback escape();
+    public function focus-input() {
+        input.focus();
+    }
+    public function select-all() {
+        input.select-all();
+    }
+
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent : Theme.border;
+    border-radius: root.radius;
+    background: Theme.content-bg;
+    opacity: root.disabled ? 0.5 : 1.0;
+    min-height: input.preferred-height + root.pad-y * 2;
+    preferred-height: self.min-height;
+    clip: true;
+
+    if root.text == "" && root.placeholder != "": Text {
+        x: root.pad-x;
+        width: parent.width - root.pad-x * 2;
+        height: parent.height;
+        text: root.placeholder;
+        color: Theme.text-secondary;
+        opacity: 0.7;
+        font-size: root.font-size;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    input := TextInput {
+        x: root.pad-x;
+        y: root.pad-y;
+        width: parent.width - root.pad-x * 2;
+        height: parent.height - root.pad-y * 2;
+        text <=> root.text;
+        font-size: root.font-size;
+        color: Theme.text-primary;
+        selection-background-color: Theme.active-bg;
+        selection-foreground-color: Theme.text-primary;
+        single-line: true;
+        read-only: root.disabled;
+        input-type:
+            root.password ? InputType.password
+            : root.numeric ? InputType.number
+            : InputType.text;
+        vertical-alignment: center;
+        edited => { root.edited(self.text); }
+        accepted => { root.accepted(self.text); }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.escape();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+export component ContextMenuPanel inherits Rectangle {
+    in property <length> min-menu-width: 150px;
+    min-width: root.min-menu-width;
+    background: Theme.content-bg;
+    border-width: 1px;
+    border-color: Theme.border;
+    border-radius: 8px;
+    drop-shadow-blur: 16px;
+    drop-shadow-offset-y: 4px;
+    drop-shadow-color: rgba(0, 0, 0, 0.15);
+
+    VerticalLayout {
+        padding: 4px;
+        spacing: 0px;
+        @children
+    }
+}
+
+export component MenuItem inherits Rectangle {
+    in property <string> text;
+    in property <string> icon-name: "";
+    in property <bool> danger: false;
+    in property <bool> disabled: false;
+    callback clicked();
+
+    property <color> danger-color: #e03e3e;
+
+    height: 29px;
+    border-radius: 5px;
+    background: ta.has-hover && !root.disabled ? Theme.hover-bg : transparent;
+    opacity: root.disabled ? 0.5 : 1.0;
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 8px;
+        alignment: start;
+
+        if root.icon-name != "": VerticalLayout {
+            alignment: center;
+            Icon {
+                name: root.icon-name;
+                size: 14px;
+                color: root.danger ? root.danger-color : Theme.text-primary;
+            }
+        }
+        Text {
+            text: root.text;
+            font-size: 13px;
+            color:
+                root.disabled ? Theme.text-secondary
+                : root.danger ? root.danger-color
+                : Theme.text-primary;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: !root.disabled;
+        mouse-cursor: root.disabled ? MouseCursor.default : MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component MenuSeparator inherits Rectangle {
+    height: 9px;
+    Rectangle {
+        x: 2px;
+        y: 4px;
+        width: parent.width - 4px;
+        height: 1px;
+        background: Theme.border;
+    }
+}
+
+export component ThinVScrollbar inherits Rectangle {
+    in property <length> content-height;
+    in property <length> view-height;
+    in-out property <length> scroll-y; // negative or 0, matches Flickable.viewport-y
+
+    visible: root.content-height > root.view-height && root.view-height > 0px;
+    width: 8px;
+    background: transparent;
+
+    property <length> max-scroll: max(0px, root.content-height - root.view-height);
+    property <length> thumb-height:
+        root.content-height > 0px
+        ? max(24px, root.view-height * (root.view-height / root.content-height))
+        : root.view-height;
+    property <length> track-travel: max(1px, root.view-height - root.thumb-height);
+    property <float> ratio: root.max-scroll > 0px ? clamp((-root.scroll-y) / root.max-scroll, 0.0, 1.0) : 0.0;
+    property <length> drag-start-mouse-y;
+    property <length> drag-start-scroll-y;
+
+    thumb := Rectangle {
+        x: 2px;
+        y: root.ratio * root.track-travel;
+        width: 4px;
+        height: root.thumb-height;
+        border-radius: 2px;
+        background: ta.pressed || ta.has-hover ? Theme.text-secondary : Theme.border;
+        opacity: ta.pressed || ta.has-hover ? 0.85 : 0.7;
+    }
+
+    ta := TouchArea {
+        mouse-cursor: MouseCursor.default;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                root.drag-start-mouse-y = self.mouse-y;
+                root.drag-start-scroll-y = root.scroll-y;
+            }
+        }
+        moved => {
+            if self.pressed && root.max-scroll > 0px {
+                root.scroll-y = clamp(
+                    root.drag-start-scroll-y - (self.mouse-y - root.drag-start-mouse-y) * (root.max-scroll / root.track-travel),
+                    -root.max-scroll,
+                    0px,
+                );
+            }
+        }
+    }
+}

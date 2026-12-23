@@ -1,0 +1,119 @@
+import { Theme } from "theme.slint";
+import { Texts } from "texts.slint";
+import { AppButton } from "controls.slint";
+
+// mode: 0=unsaved close, 1=missing file close, 2=delete confirmation
+export component ConfirmDialog inherits Rectangle {
+    in property <bool> open: false;
+    in property <int> mode: 0;
+    in property <string> delete-message: "";
+    callback cancel();
+    callback discard();
+    callback save();
+    callback confirm-delete();
+
+    visible: root.open;
+    background: rgba(0, 0, 0, 0.25);
+
+    init => {
+        if root.open {
+            key-scope.focus();
+        }
+    }
+
+    changed open => {
+        if root.open {
+            key-scope.focus();
+        }
+    }
+
+    // Absorb backdrop clicks so events don't leak to the editor below.
+    TouchArea {}
+
+    key-scope := FocusScope {
+        key-pressed(event) => {
+            if !root.open {
+                return reject;
+            }
+            if event.text == Key.Return {
+                // Match legacy precedence: Save on close dialogs, Delete on delete dialog.
+                if root.mode == 2 {
+                    root.confirm-delete();
+                } else {
+                    root.save();
+                }
+                return accept;
+            }
+            if event.text == Key.Escape {
+                root.cancel();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    dialog := Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 340px;
+        border-radius: 10px;
+        background: Theme.content-bg;
+        drop-shadow-blur: 40px;
+        drop-shadow-offset-y: 10px;
+        drop-shadow-color: rgba(0, 0, 0, 0.25);
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 16px;
+
+            Text {
+                text:
+                    root.mode == 1 ? Texts.get("confirm.missingTitle", Texts.language)
+                    : root.mode == 2 ? root.delete-message
+                    : Texts.get("confirm.unsavedTitle", Texts.language);
+                color: Theme.text-primary;
+                font-size: 13.5px;
+                wrap: word-wrap;
+            }
+
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+
+                AppButton {
+                    text: Texts.get("confirm.cancel", Texts.language);
+                    variant: 0;
+                    clicked => { root.cancel(); }
+                }
+
+                if root.mode == 0: AppButton {
+                    text: Texts.get("confirm.discard", Texts.language);
+                    variant: 2;
+                    clicked => { root.discard(); }
+                }
+                if root.mode == 0: AppButton {
+                    text: Texts.get("confirm.save", Texts.language);
+                    variant: 1;
+                    clicked => { root.save(); }
+                }
+
+                if root.mode == 1: AppButton {
+                    text: Texts.get("confirm.discardAndClose", Texts.language);
+                    variant: 2;
+                    clicked => { root.discard(); }
+                }
+                if root.mode == 1: AppButton {
+                    text: Texts.get("confirm.saveAs", Texts.language);
+                    variant: 1;
+                    clicked => { root.save(); }
+                }
+
+                if root.mode == 2: AppButton {
+                    text: Texts.get("confirm.deleteConfirm", Texts.language);
+                    variant: 2;
+                    clicked => { root.confirm-delete(); }
+                }
+            }
+        }
+    }
+}

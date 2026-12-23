@@ -1,0 +1,187 @@
+import { Theme } from "theme.slint";
+import { IconButton } from "controls.slint";
+
+component ToolbarFormatButton inherits Rectangle {
+    in property <string> label;
+    in property <image> icon-image;
+    in property <bool> has-image: false;
+    callback clicked();
+
+    width: 26px;
+    height: 26px;
+    border-radius: 5px;
+    background: ta.has-hover ? Theme.hover-bg : transparent;
+
+    if root.has-image: Image {
+        x: 5px;
+        y: 5px;
+        width: 16px;
+        height: 16px;
+        source: root.icon-image;
+        image-fit: contain;
+    }
+    if !root.has-image: Text {
+        width: 100%;
+        height: 100%;
+        text: root.label;
+        color: ta.has-hover ? Theme.text-primary : Theme.text-secondary;
+        font-size: 8.5px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    ta := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component Toolbar inherits Rectangle {
+    in property <bool> can-undo: false;
+    in property <bool> can-redo: false;
+    in property <bool> has-raster-icons: false;
+    in property <image> open-icon;
+    in property <image> new-icon;
+    in property <image> save-icon;
+    in property <image> save-as-icon;
+    in property <image> pdf-icon;
+    in property <image> html-icon;
+    in property <image> print-icon;
+    in property <image> find-icon;
+    in property <image> replace-icon;
+    in property <image> undo-icon;
+    in property <image> redo-icon;
+
+    callback open();
+    callback new-file();
+    callback save();
+    callback save-as();
+    callback export-pdf();
+    callback export-html();
+    callback print-doc();
+    callback find();
+    callback replace();
+    callback undo();
+    callback redo();
+
+    height: 34px;
+    background: Theme.content-bg;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 2px;
+        alignment: start;
+
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                icon-name: "open";
+                icon-image: root.open-icon;
+                has-image: root.has-raster-icons;
+                clicked => { root.open(); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                icon-name: "new";
+                icon-image: root.new-icon;
+                has-image: root.has-raster-icons;
+                clicked => { root.new-file(); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                icon-name: "save";
+                icon-image: root.save-icon;
+                has-image: root.has-raster-icons;
+                clicked => { root.save(); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                icon-name: "save-as";
+                icon-image: root.save-as-icon;
+                has-image: root.has-raster-icons;
+                clicked => { root.save-as(); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            ToolbarFormatButton {
+                label: "PDF";
+                icon-image: root.pdf-icon;
+                has-image: root.has-raster-icons;
+                clicked => { root.export-pdf(); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            ToolbarFormatButton {
+                label: "HTML";
+                icon-image: root.html-icon;
+                has-image: root.has-raster-icons;
+                clicked => { root.export-html(); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                icon-name: "print";
+                icon-image: root.print-icon;
+                has-image: root.has-raster-icons;
+                clicked => { root.print-doc(); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                icon-name: "search";
+                icon-image: root.find-icon;
+                has-image: root.has-raster-icons;
+                clicked => { root.find(); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                icon-name: "replace";
+                icon-image: root.replace-icon;
+                has-image: root.has-raster-icons;
+                clicked => { root.replace(); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                icon-name: "undo";
+                icon-image: root.undo-icon;
+                has-image: root.has-raster-icons;
+                disabled: !root.can-undo;
+                clicked => { root.undo(); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                icon-name: "redo";
+                icon-image: root.redo-icon;
+                has-image: root.has-raster-icons;
+                disabled: !root.can-redo;
+                clicked => { root.redo(); }
+            }
+        }
+    }
+
+    // Bottom border
+    Rectangle {
+        y: parent.height - 1px;
+        width: 100%;
+        height: 1px;
+        background: Theme.border;
+    }
+}

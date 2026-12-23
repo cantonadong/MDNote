@@ -1,0 +1,297 @@
+import { Theme } from "theme.slint";
+import { Texts } from "texts.slint";
+import { Icon } from "icon.slint";
+import { IconButton } from "overlay-controls.slint";
+
+// Floating inline-format toolbar (.selection-toolbar).
+// Positioned centered above (anchor-x, anchor-y) by gap.
+export component SelectionToolbar {
+    in property <length> anchor-x: 0px;
+    in property <length> anchor-y: 0px;
+    in property <length> gap: 8px;
+
+    in property <bool> bold-active: false;
+    in property <bool> italic-active: false;
+    in property <bool> strike-active: false;
+    in property <bool> text-color-active: false;
+    in property <bool> highlight-active: false;
+    in property <bool> wavy-underline-active: false;
+    in property <bool> underline-active: false;
+    in property <bool> dot-underline-active: false;
+    in property <bool> underline-color-active: false;
+
+    callback toggle-format(string);
+    // (kind, button-left-x, button-bottom-y) for anchoring HighlightColorPicker.
+    callback color-picker-requested(string, length, length);
+    callback clear-formatting-clicked();
+
+    x: root.anchor-x - self.width / 2;
+    y: root.anchor-y - self.height - root.gap;
+    width: bar-layout.preferred-width;
+    height: 34px;
+
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: Theme.content-bg;
+        border-width: 1px;
+        border-color: Theme.border;
+        border-radius: 8px;
+        drop-shadow-blur: 14px;
+        drop-shadow-offset-x: 0px;
+        drop-shadow-offset-y: 4px;
+        drop-shadow-color: rgba(0, 0, 0, 0.18);
+
+        TouchArea {}
+
+        bar-layout := HorizontalLayout {
+            padding: 3px;
+            spacing: 0px;
+
+            IconButton {
+                icon-name: "bold";
+                icon-size: 16px;
+                active: root.bold-active;
+                clicked => { root.toggle-format("bold"); }
+            }
+            IconButton {
+                icon-name: "italic";
+                icon-size: 16px;
+                active: root.italic-active;
+                clicked => { root.toggle-format("italic"); }
+            }
+            IconButton {
+                icon-name: "strikethrough";
+                icon-size: 16px;
+                active: root.strike-active;
+                clicked => { root.toggle-format("strike"); }
+            }
+            text-color-btn := IconButton {
+                icon-name: "text-color";
+                icon-size: 16px;
+                active: root.text-color-active;
+                clicked => {
+                    root.color-picker-requested(
+                        "text",
+                        self.absolute-position.x,
+                        self.absolute-position.y + self.height + 6px
+                    );
+                }
+            }
+            highlight-btn := IconButton {
+                icon-name: "highlighter";
+                icon-size: 16px;
+                active: root.highlight-active;
+                clicked => {
+                    root.color-picker-requested(
+                        "highlight",
+                        self.absolute-position.x,
+                        self.absolute-position.y + self.height + 6px
+                    );
+                }
+            }
+            IconButton {
+                icon-name: "wavy-underline";
+                icon-size: 16px;
+                active: root.wavy-underline-active;
+                clicked => { root.toggle-format("wavyUnderline"); }
+            }
+            IconButton {
+                icon-name: "underline";
+                icon-size: 16px;
+                active: root.underline-active;
+                clicked => { root.toggle-format("underline"); }
+            }
+            IconButton {
+                icon-name: "dot-underline";
+                icon-size: 16px;
+                active: root.dot-underline-active;
+                clicked => { root.toggle-format("dotUnderline"); }
+            }
+            underline-color-btn := IconButton {
+                icon-name: "underline-color";
+                icon-size: 16px;
+                active: root.underline-color-active;
+                clicked => {
+                    root.color-picker-requested(
+                        "underline",
+                        self.absolute-position.x,
+                        self.absolute-position.y + self.height + 6px
+                    );
+                }
+            }
+            IconButton {
+                icon-name: "clear-formatting";
+                icon-size: 16px;
+                clicked => { root.clear-formatting-clicked(); }
+            }
+        }
+    }
+}
+
+component ColorSwatch {
+    in property <color> swatch-color;
+    in property <bool> active: false;
+    callback clicked();
+
+    width: 18px;
+    height: 18px;
+
+    if root.active: Rectangle {
+        x: -3px;
+        y: -3px;
+        width: 24px;
+        height: 24px;
+        border-radius: 12px;
+        background: Theme.content-bg;
+        border-width: 2px;
+        border-color: Theme.accent;
+    }
+
+    Rectangle {
+        x: ta.has-hover ? -1px : 0px;
+        y: ta.has-hover ? -1px : 0px;
+        width: ta.has-hover ? 20px : 18px;
+        height: ta.has-hover ? 20px : 18px;
+        border-radius: self.width / 2;
+        background: root.swatch-color;
+        border-width: 1px;
+        border-color: rgba(0, 0, 0, 0.1);
+    }
+
+    ta := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Color palette mirrored from HighlightColorPicker.svelte and highlightPalette.ts.
+export component HighlightColorPicker {
+    in property <bool> has-color: false;
+    in property <color> current-color: transparent;
+    in property <string> none-label: Texts.get("editor.highlightNone", Texts.language);
+    in property <string> custom-label: Texts.get("editor.highlightCustom", Texts.language);
+
+    callback clear-color();
+    callback pick-color(color);
+    callback custom-color-requested();
+
+    property <[[color]]> palette-rows: [
+        [#000000, #2b2b2b, #444444, #5e5e5e, #787878, #939393, #aeaeae, #c9c9c9, #e4e4e4, #ffffff],
+        [#d92635, #ec1313, #f2800d, #ecc813, #33cc4d, #1ac4e6, #1366ec, #1a2be6, #8e26d9, #df209f],
+        [#f4bec2, #f9b8b8, #fbd9b6, #f9efb8, #c2f0ca, #baedf7, #b8d1f9, #babff7, #ddbef4, #f5bce2],
+        [#ea868e, #f47b7b, #f8b877, #f4e07b, #8de29b, #7edef1, #7baaf4, #7e88f1, #c086ea, #ed82ca],
+        [#df4955, #ef3939, #f49434, #efd139, #54d469, #3ecdea, #397fef, #3e4dea, #a049df, #e444af],
+        [#bf222f, #d01111, #d5700b, #d0b011, #2db443, #16acca, #115ad0, #1625ca, #7d22bf, #c41c8c],
+        [#8b1822, #970c0c, #9b5208, #97800c, #218331, #107d93, #0c4197, #101b93, #5b188b, #8f1466],
+        [#570f15, #5e0808, #613305, #5e5008, #14521f, #0a4e5c, #08295e, #0a115c, #390f57, #590d40],
+    ];
+
+    width: 238px;
+    height: picker-layout.preferred-height;
+
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: Theme.content-bg;
+        border-width: 1px;
+        border-color: Theme.border;
+        border-radius: 10px;
+        drop-shadow-blur: 16px;
+        drop-shadow-offset-x: 0px;
+        drop-shadow-offset-y: 4px;
+        drop-shadow-color: rgba(0, 0, 0, 0.15);
+
+        TouchArea {}
+
+        picker-layout := VerticalLayout {
+            padding: 10px;
+            spacing: 6px;
+
+            Rectangle {
+                height: 28px;
+                border-radius: 6px;
+                background: (none-ta.has-hover || !root.has-color) ? Theme.hover-bg : transparent;
+
+                HorizontalLayout {
+                    padding-left: 6px;
+                    padding-right: 6px;
+                    spacing: 8px;
+
+                    Rectangle {
+                        width: 15px;
+                        Icon {
+                            y: (parent.height - self.height) / 2;
+                            name: "ban";
+                            size: 15px;
+                            color: Theme.text-primary;
+                        }
+                    }
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.none-label;
+                        color: Theme.text-primary;
+                        font-size: 13px;
+                        vertical-alignment: center;
+                    }
+                }
+
+                none-ta := TouchArea {
+                    mouse-cursor: MouseCursor.pointer;
+                    clicked => { root.clear-color(); }
+                }
+            }
+
+            for row in root.palette-rows: HorizontalLayout {
+                spacing: 4px;
+                for c in row: ColorSwatch {
+                    swatch-color: c;
+                    active: root.has-color && root.current-color == c;
+                    clicked => { root.pick-color(c); }
+                }
+            }
+
+            Rectangle {
+                height: 1px;
+                background: Theme.border;
+            }
+
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+                padding-top: 2px;
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.custom-label;
+                    color: Theme.text-secondary;
+                    font-size: 12.5px;
+                    vertical-alignment: center;
+                }
+
+                Rectangle {
+                    width: 22px;
+                    height: 22px;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    border-radius: 6px;
+                    background: custom-ta.has-hover ? Theme.hover-bg : transparent;
+
+                    Icon {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        name: "plus";
+                        size: 14px;
+                        color: custom-ta.has-hover ? Theme.text-primary : Theme.text-secondary;
+                    }
+
+                    custom-ta := TouchArea {
+                        mouse-cursor: MouseCursor.pointer;
+                        clicked => { root.custom-color-requested(); }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,72 @@
+import { Theme } from "theme.slint";
+import { Texts } from "texts.slint";
+import { MenuSurface, MenuItem, MenuSwitchRow } from "overlay-controls.slint";
+
+// Image context menu (.image-menu). Centered horizontally at anchor-x.
+export component ImageMenu {
+    in property <length> anchor-x: 0px;
+    in property <length> anchor-y: 0px;
+    in property <length> menu-width: 180px;
+    in property <bool> centered: false;
+
+    callback copy-clicked();
+    callback toggle-centered();
+    callback reset-size-clicked();
+    callback save-as-clicked();
+    callback reveal-clicked();
+    callback delete-clicked();
+
+    x: root.anchor-x - self.width / 2;
+    y: root.anchor-y;
+    width: root.menu-width;
+    height: layout.preferred-height;
+
+    MenuSurface {
+        width: parent.width;
+        height: parent.height;
+
+        layout := VerticalLayout {
+            padding: 4px;
+            spacing: 2px;
+
+            MenuItem {
+                symbol: "⧉";
+                label: Texts.get("block.copy", Texts.language);
+                pad-x: 8px;
+                clicked => { root.copy-clicked(); }
+            }
+
+            MenuSwitchRow {
+                label: Texts.get("image.center", Texts.language);
+                checked: root.centered;
+                toggled => { root.toggle-centered(); }
+            }
+
+            MenuItem {
+                label: Texts.get("image.resetSize", Texts.language);
+                pad-x: 8px;
+                clicked => { root.reset-size-clicked(); }
+            }
+
+            MenuItem {
+                label: Texts.get("image.saveAs", Texts.language);
+                pad-x: 8px;
+                clicked => { root.save-as-clicked(); }
+            }
+
+            MenuItem {
+                label: Texts.get("tabs.revealInExplorer", Texts.language);
+                pad-x: 8px;
+                clicked => { root.reveal-clicked(); }
+            }
+
+            MenuItem {
+                label: Texts.get("image.delete", Texts.language);
+                pad-x: 8px;
+                danger: true;
+                danger-text-always: true;
+                clicked => { root.delete-clicked(); }
+            }
+        }
+    }
+}

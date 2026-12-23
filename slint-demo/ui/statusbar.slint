@@ -1,0 +1,89 @@
+import { Theme } from "theme.slint";
+import { Texts } from "texts.slint";
+
+export component StatusBar inherits Rectangle {
+    in property <int> word-count: 0;
+    in property <int> zoom: 100;
+    in property <bool> sync-enabled: false;
+    in property <bool> sync-configured: false;
+    // 0=idle, 1=success, 2=error, 3=pending
+    in property <int> sync-state: 0;
+    in property <string> sync-text: "";
+    callback reset-zoom();
+
+    height: 34px;
+    background: Theme.content-bg;
+
+    // Top border
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 1px;
+        background: Theme.border;
+    }
+
+    // Left word count
+    Text {
+        x: 14px;
+        height: 100%;
+        text: root.word-count + " " + Texts.get("statusbar.words", Texts.language);
+        color: Theme.text-secondary;
+        font-size: 12px;
+        vertical-alignment: center;
+    }
+
+    // Centered sync status indicator
+    if root.sync-enabled && root.sync-configured: HorizontalLayout {
+        width: min(self.preferred-width, parent.width * 0.6);
+        x: (parent.width - self.width) / 2;
+        height: 100%;
+        spacing: 5px;
+        alignment: center;
+
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 8px;
+                height: 8px;
+                border-radius: 4px;
+                background:
+                    root.sync-state == 1 ? #22a559
+                    : root.sync-state == 2 ? #e03e3e
+                    : root.sync-state == 3 ? #3b82f6
+                    : Theme.text-secondary;
+            }
+        }
+        Text {
+            text: root.sync-text;
+            color: Theme.text-secondary;
+            font-size: 12px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    // Right zoom reset button
+    Rectangle {
+        x: parent.width - 8px - self.width;
+        y: (parent.height - self.height) / 2;
+        width: zoom-text.preferred-width + 12px;
+        height: zoom-text.preferred-height + 4px;
+        border-radius: 4px;
+        background: zoom-ta.has-hover ? Theme.hover-bg : transparent;
+
+        zoom-text := Text {
+            width: 100%;
+            height: 100%;
+            text: root.zoom + "%";
+            color: zoom-ta.has-hover ? Theme.text-primary : Theme.text-secondary;
+            font-size: 12px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        zoom-ta := TouchArea {
+            mouse-cursor: MouseCursor.pointer;
+            clicked => { root.reset-zoom(); }
+        }
+    }
+}

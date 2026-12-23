@@ -1,0 +1,233 @@
+import { Theme } from "theme.slint";
+import { Icon } from "icon.slint";
+
+export component MenuSurface inherits Rectangle {
+    in property <length> min-menu-width: 160px;
+    in property <length> pad: 4px;
+    in property <length> radius: 8px;
+    in property <length> shadow-blur: 16px;
+    in property <length> shadow-y: 4px;
+    in property <color> shadow-color: rgba(0, 0, 0, 0.15);
+
+    background: Theme.content-bg;
+    border-width: 1px;
+    border-color: Theme.border;
+    border-radius: root.radius;
+    drop-shadow-blur: root.shadow-blur;
+    drop-shadow-offset-x: 0px;
+    drop-shadow-offset-y: root.shadow-y;
+    drop-shadow-color: root.shadow-color;
+
+    // Swallow clicks on menu padding so host click-outside handlers do not close it.
+    TouchArea {}
+    @children
+}
+
+export component MenuSeparator inherits Rectangle {
+    height: 9px;
+    background: transparent;
+    Rectangle {
+        x: 2px;
+        y: 4px;
+        width: max(0px, parent.width - 4px);
+        height: 1px;
+        background: Theme.border;
+    }
+}
+
+export component ToggleSwitch inherits Rectangle {
+    in property <bool> on: false;
+    width: 32px;
+    height: 18px;
+    border-radius: 9px;
+    background: root.on ? Theme.accent : Theme.border;
+    animate background { duration: 150ms; easing: ease-in-out; }
+
+    Rectangle {
+        x: root.on ? 16px : 2px;
+        y: 2px;
+        width: 14px;
+        height: 14px;
+        border-radius: 7px;
+        background: #ffffff;
+        animate x { duration: 150ms; easing: ease-in-out; }
+    }
+}
+
+export component MenuItem inherits Rectangle {
+    in property <string> label;
+    in property <string> icon-name: "";
+    in property <string> symbol: "";
+    in property <bool> danger: false;
+    in property <bool> enabled: true;
+    in property <bool> highlighted: false;
+    in property <bool> has-submenu: false;
+    in property <bool> compact: false;
+    in property <length> icon-size: 14px;
+    in property <length> pad-x: 10px;
+    in property <length> pad-y: 7px;
+    in property <length> item-gap: 10px;
+    in property <length> font-size: 13px;
+    in property <bool> danger-text-always: false;
+    in property <bool> danger-icon-on-hover: false;
+
+    callback clicked();
+    callback hovered(bool);
+
+    out property <bool> is-hovered: ta.has-hover;
+
+    border-radius: root.compact ? 4px : 5px;
+    height: root.compact ? 28px : 30px;
+    opacity: root.enabled ? 1.0 : 0.4;
+    background: !root.enabled
+        ? transparent
+        : (ta.has-hover || root.highlighted)
+            ? (root.danger ? rgba(224, 62, 62, 0.12) : Theme.hover-bg)
+            : transparent;
+
+    property <color> text-color: (root.danger && root.danger-text-always) ? #e03e3e : Theme.text-primary;
+    property <color> icon-color: (root.danger && root.danger-icon-on-hover && ta.has-hover) ? #e03e3e : Theme.text-secondary;
+
+    layout := HorizontalLayout {
+        padding-left: root.pad-x;
+        padding-right: root.pad-x;
+        padding-top: root.pad-y;
+        padding-bottom: root.pad-y;
+        spacing: root.item-gap;
+        alignment: start;
+
+        if root.symbol != "": Rectangle {
+            width: 14px;
+            Text {
+                y: (parent.height - self.height) / 2;
+                width: 14px;
+                height: 16px;
+                text: root.symbol;
+                color: root.icon-color;
+                font-size: 16px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        if root.symbol == "" && root.icon-name != "": Rectangle {
+            width: root.icon-size;
+            Icon {
+                y: (parent.height - self.height) / 2;
+                name: root.icon-name;
+                size: root.icon-size;
+                color: root.icon-color;
+            }
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            text: root.label;
+            color: root.text-color;
+            font-size: root.font-size;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        if root.has-submenu: Text {
+            text: "›";
+            color: Theme.text-secondary;
+            font-size: 17px;
+            vertical-alignment: center;
+        }
+    }
+
+    preferred-width: layout.preferred-width;
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => { root.clicked(); }
+        changed has-hover => { root.hovered(self.has-hover); }
+    }
+}
+
+export component MenuSwitchRow inherits Rectangle {
+    in property <string> label;
+    in property <bool> checked: false;
+    in property <length> pad-x: 8px;
+    in property <length> pad-y: 6px;
+
+    callback toggled();
+
+    height: 30px;
+    border-radius: 5px;
+    background: ta.has-hover ? Theme.hover-bg : transparent;
+
+    layout := HorizontalLayout {
+        padding-left: root.pad-x;
+        padding-right: root.pad-x;
+        padding-top: root.pad-y;
+        padding-bottom: root.pad-y;
+        spacing: 12px;
+
+        Text {
+            horizontal-stretch: 1;
+            text: root.label;
+            color: Theme.text-primary;
+            font-size: 13px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        VerticalLayout {
+            alignment: center;
+            ToggleSwitch {
+                on: root.checked;
+            }
+        }
+    }
+
+    preferred-width: layout.preferred-width;
+
+    ta := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.toggled(); }
+    }
+}
+
+export component IconButton inherits Rectangle {
+    in property <string> icon-name;
+    in property <length> icon-size: 16px;
+    in property <length> btn-size: 28px;
+    in property <length> radius: 5px;
+    in property <bool> active: false;
+    in property <color> icon-color: Theme.text-secondary;
+    in property <color> hover-icon-color: Theme.text-primary;
+    in property <color> active-icon-color: Theme.accent;
+    in property <color> hover-bg: Theme.hover-bg-strong;
+    in property <color> active-bg: Theme.active-bg;
+    in property <bool> enabled: true;
+
+    callback clicked();
+    out property <bool> is-hovered: ta.has-hover;
+
+    width: root.btn-size;
+    height: root.btn-size;
+    border-radius: root.radius;
+    opacity: root.enabled ? 1.0 : 0.4;
+    background: root.active
+        ? root.active-bg
+        : ta.has-hover ? root.hover-bg : transparent;
+
+    Icon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        name: root.icon-name;
+        size: root.icon-size;
+        color: root.active
+            ? root.active-icon-color
+            : ta.has-hover ? root.hover-icon-color : root.icon-color;
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => { root.clicked(); }
+    }
+}

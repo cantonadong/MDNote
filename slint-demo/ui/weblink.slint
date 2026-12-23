@@ -1,0 +1,126 @@
+import { Theme } from "theme.slint";
+import { Texts } from "texts.slint";
+import { AppButton, AppInput } from "controls.slint";
+
+export component WebLinkDialog inherits Rectangle {
+    in property <bool> open: false;
+    in property <bool> editing: false;
+    in-out property <string> url: "";
+    in-out property <string> text: "";
+    callback submit(string, string);
+    callback cancel();
+    callback unlink();
+
+    property <bool> text-edited: false;
+
+    visible: root.open;
+    background: rgba(0, 0, 0, 0.25);
+
+    init => {
+        if root.open {
+            root.text-edited = root.text != "";
+            url-field.focus-input();
+        }
+    }
+
+    changed open => {
+        if root.open {
+            root.text-edited = root.text != "";
+            url-field.focus-input();
+        }
+    }
+
+    TouchArea {
+        clicked => { root.cancel(); }
+    }
+
+    dialog := Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 380px;
+        border-radius: 10px;
+        background: Theme.content-bg;
+        drop-shadow-blur: 40px;
+        drop-shadow-offset-y: 10px;
+        drop-shadow-color: rgba(0, 0, 0, 0.25);
+
+        // Stop clicks inside the card from dismissing via backdrop.
+        TouchArea {}
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+
+            Text {
+                text: Texts.get(root.editing ? "weblink.editTitle" : "weblink.title", Texts.language);
+                color: Theme.text-primary;
+                font-size: 14px;
+                font-weight: 600;
+            }
+
+            VerticalLayout {
+                spacing: 4px;
+
+                Text {
+                    text: Texts.get("weblink.url", Texts.language);
+                    color: Theme.text-secondary;
+                    font-size: 12.5px;
+                }
+                url-field := AppInput {
+                    text <=> root.url;
+                    placeholder: Texts.get("weblink.urlPlaceholder", Texts.language);
+                    pad-y: 7px;
+                    edited(val) => {
+                        if !root.text-edited {
+                            root.text = val;
+                        }
+                    }
+                    accepted => { root.submit(root.url, root.text); }
+                    escape => { root.cancel(); }
+                }
+            }
+
+            VerticalLayout {
+                spacing: 4px;
+
+                Text {
+                    text: Texts.get("weblink.text", Texts.language);
+                    color: Theme.text-secondary;
+                    font-size: 12.5px;
+                }
+                AppInput {
+                    text <=> root.text;
+                    placeholder: Texts.get("weblink.textPlaceholder", Texts.language);
+                    pad-y: 7px;
+                    edited => { root.text-edited = true; }
+                    accepted => { root.submit(root.url, root.text); }
+                    escape => { root.cancel(); }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                padding-top: 4px;
+
+                if root.editing: AppButton {
+                    text: Texts.get("weblink.unlink", Texts.language);
+                    variant: 3;
+                    clicked => { root.unlink(); }
+                }
+
+                Rectangle { horizontal-stretch: 1; }
+
+                AppButton {
+                    text: Texts.get("weblink.cancel", Texts.language);
+                    variant: 0;
+                    clicked => { root.cancel(); }
+                }
+                AppButton {
+                    text: Texts.get(root.editing ? "weblink.save" : "weblink.insert", Texts.language);
+                    variant: 1;
+                    clicked => { root.submit(root.url, root.text); }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,170 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Texts } from "texts.slint";
+import { Icon } from "icon.slint";
+
+export struct OutlineItem {
+    level: int,
+    text: string,
+    pos: int,
+    number: string,
+}
+
+export component Outline inherits Rectangle {
+    in property <[OutlineItem]> items;
+    in-out property <bool> collapsed: false;
+    in property <bool> foreground-mode: false;
+    in property <bool> has-raster-icons: false;
+    in property <image> expand-icon;
+    in property <image> collapse-icon;
+    callback jump(int);
+
+    visible: !root.foreground-mode;
+    width: root.foreground-mode ? 0px : (root.collapsed ? 32px : 240px);
+    background: Theme.sidebar-bg;
+    clip: true;
+
+    // Left border
+    Rectangle {
+        x: 0px;
+        width: 1px;
+        height: 100%;
+        background: Theme.border;
+    }
+
+    if root.collapsed: Rectangle {
+        x: 1px;
+        width: parent.width - 1px;
+        height: 100%;
+        background: rail-ta.has-hover ? Theme.hover-bg : transparent;
+
+        if root.has-raster-icons: Image {
+            x: (parent.width - 16px) / 2;
+            y: (parent.height - 16px) / 2;
+            width: 16px;
+            height: 16px;
+            source: root.expand-icon;
+            image-fit: contain;
+        }
+        if !root.has-raster-icons: Icon {
+            x: (parent.width - 16px) / 2;
+            y: (parent.height - 16px) / 2;
+            name: "chevron-left";
+            size: 16px;
+            color: rail-ta.has-hover ? Theme.text-primary : Theme.text-secondary;
+        }
+
+        rail-ta := TouchArea {
+            mouse-cursor: MouseCursor.pointer;
+            clicked => { root.collapsed = false; }
+        }
+    }
+
+    if !root.collapsed: VerticalLayout {
+        x: 1px;
+        width: parent.width - 1px;
+        height: 100%;
+        padding-left: 8px;
+        padding-right: 8px;
+        padding-bottom: 12px;
+        spacing: 0px;
+
+        // Header
+        Rectangle {
+            height: 34px;
+
+            Text {
+                x: 6px;
+                width: parent.width - 38px;
+                height: 100%;
+                text: Texts.get("outline.title", Texts.language);
+                color: Theme.text-secondary;
+                font-size: 11.5px;
+                font-weight: 600;
+                letter-spacing: 0.4px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            Rectangle {
+                x: parent.width - 21px;
+                y: 4px;
+                width: 26px;
+                height: 26px;
+                border-radius: 5px;
+                background: col-ta.has-hover ? Theme.hover-bg : transparent;
+
+                if root.has-raster-icons: Image {
+                    x: 5px;
+                    y: 5px;
+                    width: 16px;
+                    height: 16px;
+                    source: root.collapse-icon;
+                    image-fit: contain;
+                }
+                if !root.has-raster-icons: Icon {
+                    x: 5px;
+                    y: 5px;
+                    name: "chevron-right";
+                    size: 16px;
+                    color: col-ta.has-hover ? Theme.text-primary : Theme.text-secondary;
+                }
+
+                col-ta := TouchArea {
+                    mouse-cursor: MouseCursor.pointer;
+                    clicked => { root.collapsed = true; }
+                }
+            }
+        }
+
+        if root.items.length == 0: Rectangle {
+            height: 24px;
+            Text {
+                x: 6px;
+                width: parent.width - 12px;
+                height: 100%;
+                text: Texts.get("outline.empty", Texts.language);
+                color: Theme.text-secondary;
+                font-size: 12.5px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        if root.items.length > 0: ListView {
+            vertical-stretch: 1;
+            for item in root.items: Rectangle {
+                height: 28px;
+                border-radius: 4px;
+                background: item-ta.has-hover ? Theme.hover-bg : transparent;
+
+                HorizontalLayout {
+                    padding-left: 8px + max(0, item.level - 1) * 12px;
+                    padding-right: 6px;
+                    spacing: 5px;
+                    alignment: start;
+
+                    if item.number != "": Text {
+                        text: item.number;
+                        color: Theme.text-secondary;
+                        font-size: 12.5px;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: item.text != "" ? item.text : Texts.get("outline.emptyHeading", Texts.language);
+                        color: Theme.text-primary;
+                        font-size: 12.5px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+
+                item-ta := TouchArea {
+                    mouse-cursor: MouseCursor.pointer;
+                    clicked => { root.jump(item.pos); }
+                }
+            }
+        }
+    }
+}
