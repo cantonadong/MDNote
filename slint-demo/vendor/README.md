@@ -34,6 +34,8 @@ Each change is marked `MDNote patch` in the source.
 - `stylo_taffy` 0.3.0-beta.4 — `src/wrapper.rs`: `overflow: auto` only reserves a gutter once
   flagged; gutters are `round(15 * dpr) / dpr` (upstream: overlay scrollbars, no gutter);
   collapsed cells report zero border.
+- `blitz-paint` `src/render.rs` `draw_marker`: disc, circle and square list markers are drawn as
+  Blink's ListMarkerPainter does, instead of as glyphs.
 - `fontique` 0.12.0 — `src/matching.rs`: on Windows, match font weight like DirectWrite /
   Chromium (nearest weight, heavier face on ties above 400), so Segoe UI 500 resolves to
   Semibold.
