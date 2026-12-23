@@ -50,6 +50,8 @@ const EDITOR_CSS: &str = include_str!(concat!(env!("OUT_DIR"), "/editor.css"));
 const HOST_CSS: &str = "
 html, body { height: auto; overflow: visible; }
 .editor-scroll { overflow: visible; }
+/* Nothing repaints the page while one runs, so it would stay at its first frame. */
+.tiptap *, .tiptap *::before, .tiptap *::after { transition: none !important; }
 .tiptap { outline: none; white-space: pre-wrap; }
 .tiptap .code-language-select { display: flex; align-items: center; white-space: nowrap; }
 /* Chromium menulist internals (measured from the old app): 4px inner start padding, the widest

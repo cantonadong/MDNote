@@ -1127,6 +1127,24 @@ impl State {
         empty && !matches!(block.kind, Kind::Table { .. })
     }
 
+    /// Where the link under the pointer begins: an inline element has no area of its own.
+    fn link_start(&mut self, x: f32, y: f32) -> Option<crate::blitz_view::Caret> {
+        let Some(Hit::Text(place)) = self.view.hit(x, y) else { return None };
+        let block = self.document.find(place.block)?;
+        let (mut at, mut start, mut before) = (0, 0, None);
+        for (text, marks) in &block.text.0 {
+            if marks.link != before {
+                (start, before) = (at, marks.link.clone());
+            }
+            at += text.len();
+            if before.is_some() && place.offset >= start && place.offset <= at {
+                let offset = start;
+                return self.view.caret(Place { block: place.block, offset, upstream: false });
+            }
+        }
+        None
+    }
+
     /// What the pointer looks like over the page, and the address of the link there.
     pub fn point(&mut self, ui: &BlitzWindow, x: f32, y: f32) {
         let link = self.view.link_at(x, y);
@@ -1134,12 +1152,14 @@ impl State {
         let column = self.column();
         let inside = x >= column.x && x <= column.x + column.width;
         ui.set_page_cursor(if link.is_some() || control { 2 } else { i32::from(!inside) });
-        let tip = link.and_then(|(node, _)| Some((self.view.target(node)?, self.view.element_area(node))));
-        let text = match tip {
-            Some((Target::Web(href), area)) => {
-                let zoom = self.zoom();
-                ui.set_tip_x(area.x * zoom);
-                ui.set_tip_y((area.y + area.height + 4.) * zoom);
+        let text = match link.and_then(|(node, _)| self.view.target(node)) {
+            Some(Target::Web(href)) => {
+                if let Some(start) = self.link_start(x, y) {
+                    let zoom = self.zoom();
+                    ui.set_tip_x(start.x * zoom);
+                    // 4px below the letters, whose line is 1.6 times as high as their size.
+                    ui.set_tip_y((start.y + start.height * (0.5 + 1.33 / 1.6 / 2.) + 4.) * zoom);
+                }
                 href
             }
             _ => String::new(),
