@@ -171,9 +171,14 @@ pub(super) struct Shell {
 
 /// What goes to the printer, looked at before.
 struct Preview {
+    /// As it was when it was asked for: this is what gets printed.
+    note: export::Note,
+    /// Chosen already, but for other paper than was shown.
+    printer: Option<export::Printer>,
+    paper: Option<export::Paper>,
     ask: mpsc::Sender<usize>,
     pages: Rc<VecModel<slint::Image>>,
-    asked: HashSet<usize>,
+    asked: Arc<Mutex<HashSet<usize>>>,
     /// Goes with it, so that late pages know.
     _own: Arc<()>,
 }
@@ -1730,8 +1735,8 @@ impl State {
                 ui.set_export_visible(true);
                 let unwanted = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 app.shell.unwanted = unwanted.clone();
-                aside(
-                    move || {
+                export::on_paper(move || {
+                    let make = || {
                         let bytes = if html {
                             Some(export::html(&note).into_bytes())
                         } else {
@@ -1742,8 +1747,9 @@ impl State {
                         };
                         std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
                         Ok(Some(path))
-                    },
-                    move |ui, app, result: Result<Option<PathBuf>, String>| {
+                    };
+                    let result: Result<Option<PathBuf>, String> = make();
+                    on_ui(move |ui, app| {
                         ui.set_exporting(false);
                         match result {
                             Ok(Some(path)) => ui.set_exported_path(path.to_string_lossy().as_ref().into()),
@@ -1753,8 +1759,8 @@ impl State {
                                 app.shell.fail(failed, error);
                             }
                         }
-                    },
-                );
+                    });
+                });
             },
         );
     }
@@ -1762,14 +1768,20 @@ impl State {
     /// Shows the pages first, as the old one did.
     fn print(&mut self, ui: &BlitzWindow) {
         self.cancel_composition();
-        let Some(note) = self.note().filter(|_| self.shell.preview.is_none()) else { return };
+        if let Some(note) = self.note().filter(|_| self.shell.preview.is_none()) {
+            self.preview(ui, note, None);
+        }
+    }
+
+    fn preview(&mut self, ui: &BlitzWindow, note: export::Note, printer: Option<export::Printer>) {
         let wide = (ui.get_preview_width() * ui.window().scale_factor()).round().max(1.) as u32;
         let pages = Rc::new(VecModel::default());
         ui.set_preview_pages(ModelRc::from(pages.clone()));
         ui.set_preview_open(true);
         let own = Arc::new(());
         let whose = Arc::downgrade(&own);
-        let ask = export::preview(note, wide, move |shown| {
+        let asked = Arc::new(Mutex::new(HashSet::new()));
+        let ask = export::preview(note.clone(), printer.as_ref(), wide, asked.clone(), move |shown| {
             // Not what an earlier preview still sends.
             if whose.strong_count() == 0 {
                 return;
@@ -1778,61 +1790,68 @@ impl State {
             on_ui(move |ui, app| {
                 let Some(preview) = app.shell.preview.as_mut().filter(|_| whose.strong_count() > 0) else { return };
                 match shown {
-                    export::Shown::Pages(count, ratio) => {
+                    export::Shown::Pages(count, paper) => {
+                        let ratio = paper.height / paper.width;
                         ui.set_preview_ratio(ratio);
+                        preview.paper = Some(paper);
                         preview.pages.set_vec(vec![slint::Image::default(); count]);
-                        app.preview_seen(0, 1);
+                        let high = ui.window().size().height as f32 / ui.window().scale_factor();
+                        app.preview_seen(0, (high / (ui.get_preview_width() * ratio + 16.)) as i32);
                     }
-                    export::Shown::Page(i, pixels) if preview.asked.contains(&i) => preview.pages.set_row_data(i, slint::Image::from_rgba8_premultiplied(pixels)),
+                    export::Shown::Page(i, pixels) if preview.asked.lock().unwrap().contains(&i) => preview.pages.set_row_data(i, slint::Image::from_rgba8_premultiplied(pixels)),
                     _ => {}
                 }
             });
         });
-        self.shell.preview = Some(Preview { ask, pages, asked: HashSet::new(), _own: own });
+        self.shell.preview = Some(Preview { note, printer, paper: None, ask, pages, asked, _own: own });
     }
 
     /// Draws the pages that can be seen, and lets go of those far away.
     fn preview_seen(&mut self, first: i32, last: i32) {
         let Some(preview) = &mut self.shell.preview else { return };
         let near = |by: i32| (first - by).max(0) as usize..=(last + by).max(0) as usize;
-        let far: Vec<usize> = preview.asked.iter().copied().filter(|i| !near(4).contains(i)).collect();
+        let mut asked = preview.asked.lock().unwrap();
+        let far: Vec<usize> = asked.iter().copied().filter(|i| !near(4).contains(i)).collect();
         for i in far {
-            preview.asked.remove(&i);
+            asked.remove(&i);
             preview.pages.set_row_data(i, slint::Image::default());
         }
         for i in near(1).filter(|i| *i < preview.pages.row_count()) {
-            if preview.asked.insert(i) {
+            if asked.insert(i) {
                 let _ = preview.ask.send(i);
             }
         }
     }
 
     fn preview_done(&mut self, ui: &BlitzWindow, print: bool) {
-        self.shell.preview = None;
+        let Some(preview) = self.shell.preview.take() else { return };
+        preview.asked.lock().unwrap().clear();
         ui.set_preview_open(false);
         ui.set_preview_pages(ModelRc::default());
-        if print {
-            self.choose_printer();
+        let Preview { note, printer, paper, .. } = preview;
+        match printer {
+            _ if !print => {}
+            Some(printer) => self.put_on_paper(note, printer),
+            None => dialog(export::Printer::choose, move |ui, app, printer| match printer {
+                // On other paper the pages are others, which are to be seen too.
+                Ok(Some(printer)) if printer.paper() != paper => app.preview(ui, note, Some(printer)),
+                Ok(Some(printer)) => app.put_on_paper(note, printer),
+                Ok(None) => (),
+                Err(error) => app.print_failed(error),
+            }),
         }
     }
 
-    fn choose_printer(&mut self) {
-        let Some(note) = self.note() else { return };
-        let failed = |app: &mut State, error: String| {
-            let message = app.shell.lang.pick("打印失败", "Printing failed");
-            app.shell.say(format!("{message}: {error}"));
-        };
-        dialog(export::Printer::choose, move |_, app, printer| match printer {
-            Ok(Some(printer)) => aside(
-                move || printer.print(&note).map_err(|e| e.to_string()),
-                move |_, app, result| {
-                    if let Err(error) = result {
-                        failed(app, error);
-                    }
-                },
-            ),
-            Ok(None) => (),
-            Err(error) => failed(app, error),
+    fn print_failed(&mut self, error: String) {
+        let message = self.shell.lang.pick("打印失败", "Printing failed");
+        self.shell.say(format!("{message}: {error}"));
+    }
+
+    fn put_on_paper(&mut self, note: export::Note, printer: export::Printer) {
+        export::on_paper(move || {
+            if let Err(error) = printer.print(&note).map_err(|e| e.to_string()) {
+                on_ui(|_, app| app.print_failed(error));
+            }
         });
     }
 
@@ -2532,27 +2551,32 @@ pub fn shrunk(picture: &slint::Image, width: f32, height: f32) -> Option<slint::
         return None;
     }
     let source = picture.to_rgba8_premultiplied()?;
+    Some(slint::Image::from_rgba8_premultiplied(averaged(source.as_bytes(), (from.width, from.height), scale)))
+}
+
+/// RGBA pixels averaged down to `scale` of their size.
+pub fn averaged(pixels: &[u8], (width, height): (u32, u32), scale: f32) -> export::Pixels {
     let side = |n: u32| ((n as f32 * scale).round() as u32).max(1);
-    let mut out = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(side(from.width), side(from.height));
-    let (columns, rows) = (from.width as f32 / out.width() as f32, from.height as f32 / out.height() as f32);
+    let mut out = export::Pixels::new(side(width), side(height));
+    let (columns, rows) = (width as f32 / out.width() as f32, height as f32 / out.height() as f32);
     // How much of each source pixel is in the output pixel `n`.
     let parts = |n: u32, step: f32, end: u32| {
         let (start, stop) = (n as f32 * step, (n + 1) as f32 * step);
         (start as u32..(stop.ceil() as u32).min(end)).map(move |i| (i, stop.min(i as f32 + 1.) - start.max(i as f32)))
     };
-    let (wide, pixels) = (out.width(), source.as_slice());
+    let wide = out.width();
     for (i, pixel) in out.make_mut_slice().iter_mut().enumerate() {
         let mut sum = [0f32; 4];
-        for (y, h) in parts(i as u32 / wide, rows, from.height) {
-            for (x, w) in parts(i as u32 % wide, columns, from.width) {
-                let p = pixels[(y * from.width + x) as usize];
-                for (sum, v) in sum.iter_mut().zip([p.r, p.g, p.b, p.a]) {
-                    *sum += v as f32 * w * h;
+        for (y, h) in parts(i as u32 / wide, rows, height) {
+            for (x, w) in parts(i as u32 % wide, columns, width) {
+                let at = (y as usize * width as usize + x as usize) * 4;
+                for (sum, v) in sum.iter_mut().zip(&pixels[at..at + 4]) {
+                    *sum += *v as f32 * w * h;
                 }
             }
         }
         let [r, g, b, a] = sum.map(|v| (v / (columns * rows)).round() as u8);
         *pixel = slint::Rgba8Pixel { r, g, b, a };
     }
-    Some(slint::Image::from_rgba8_premultiplied(out))
+    out
 }

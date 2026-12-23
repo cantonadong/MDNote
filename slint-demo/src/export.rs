@@ -80,6 +80,7 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Span = Range<f32>;
 
 /// What is put out, apart from the editor.
+#[derive(Clone)]
 pub struct Note {
     pub blocks: Vec<Arc<Block>>,
     pub title: String,
@@ -88,7 +89,7 @@ pub struct Note {
 }
 
 /// A sheet of paper in CSS px.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Paper {
     pub width: f32,
     pub height: f32,
@@ -954,6 +955,10 @@ impl Printer {
         unsafe { GetDeviceCaps(Some(self.dc), index) as f32 }
     }
 
+    pub fn paper(&self) -> Option<Paper> {
+        self.sizes().map(|s| s.1)
+    }
+
     /// Dots per inch, the paper, and how large what goes on it is drawn.
     fn sizes(&self) -> Option<((f32, f32), Paper, f32)> {
         let (dpi_x, dpi_y) = (self.caps(LOGPIXELSX).max(1.), self.caps(LOGPIXELSY).max(1.));
@@ -1093,34 +1098,60 @@ fn drawn(doc: &mut BaseDocument, span: Span, width: f32, scale: f32) -> (u32, u3
 pub type Pixels = slint::SharedPixelBuffer<slint::Rgba8Pixel>;
 
 pub enum Shown {
-    /// How many pages there are, and how high they are for their width.
-    Pages(usize, f32),
+    /// How many pages there are, and what they are laid out for.
+    Pages(usize, Paper),
     Page(usize, Pixels),
 }
 
-/// The pages as the standard printer would get them, `wide` pixels wide, each drawn when its number
-/// is sent. Ends with the sender.
-pub fn preview(note: Note, wide: u32, show: impl Fn(Shown) + Send + 'static) -> std::sync::mpsc::Sender<usize> {
+/// Runs what lays out pages, one after the other on one thread: what the style engine keeps for
+/// each thread is never given back.
+pub fn on_paper(job: impl FnOnce() + Send + 'static) {
+    use std::sync::{Mutex, OnceLock, mpsc};
+    type Job = Box<dyn FnOnce() + Send>;
+    static JOBS: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
+    let jobs = JOBS.get_or_init(|| {
+        let (jobs, todo) = mpsc::channel::<Job>();
+        std::thread::spawn(move || {
+            for job in todo {
+                // One that fails must not take the later ones along.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+            }
+        });
+        Mutex::new(jobs)
+    });
+    let _ = jobs.lock().unwrap().send(Box::new(job));
+}
+
+/// The pages as the printer, or the standard one, would get them, `wide` pixels wide, each drawn
+/// when its number is sent, if it is still among `wanted` then. Ends with the sender.
+pub fn preview(
+    note: Note,
+    printer: Option<&Printer>,
+    wide: u32,
+    wanted: Arc<std::sync::Mutex<std::collections::HashSet<usize>>>,
+    show: impl Fn(Shown) + Send + 'static,
+) -> std::sync::mpsc::Sender<usize> {
     let (ask, asked) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let (_, paper, scale) = Printer::standard().and_then(|p| p.sizes()).unwrap_or(((300., 300.), LETTER, 300. / 96.));
+    let chosen = printer.and_then(Printer::sizes);
+    on_paper(move || {
+        let sizes = chosen.or_else(|| Printer::standard()?.sizes());
+        let (_, paper, scale) = sizes.unwrap_or(((300., 300.), LETTER, 300. / 96.));
         let mut pages = Pages::new(&note, paper, scale);
         let count = pages.sheets.len();
         let mut chrome = chrome(&note, pages.width * pages.shrink, count, scale);
-        show(Shown::Pages(count, paper.height / paper.width));
+        show(Shown::Pages(count, paper));
         let k = wide as f32 / paper.width;
         for i in asked {
-            if i >= count {
+            if i >= count || !wanted.lock().unwrap().contains(&i) {
                 continue;
             }
             let high = (paper.height * k).round() as u32;
             let mut sheet = Pixels::new(wide, high);
             sheet.make_mut_bytes().fill(255);
             let _ = page(&mut pages, &mut chrome, paper, i, scale, |(w, h, pixels), y, shrink| {
-                let part = slint::Image::from_rgba8_premultiplied(Pixels::clone_from_slice(&pixels, w, h));
                 let small = k / scale * shrink;
-                let part = crate::blitz_app::shrunk(&part, w as f32 * small, h as f32 * small).unwrap_or(part);
-                let Some(part) = part.to_rgba8_premultiplied() else { return Ok(()) };
+                let part = crate::blitz_app::averaged(&pixels, (w, h), small.min(1.));
+                drop(pixels);
                 let (left, top) = ((LEFT * k).round() as usize, (y * k).round() as usize);
                 let room = (wide as usize).saturating_sub(left).min(part.width() as usize);
                 let to = sheet.make_mut_slice();

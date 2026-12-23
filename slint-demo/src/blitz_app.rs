@@ -18,7 +18,7 @@ use crate::{
     typing::Typed,
 };
 use overlay::{Overlay, Unit};
-pub use shell::shrunk;
+pub use shell::{averaged, shrunk};
 use shell::{Shell, with_app};
 use pictures::{Resize, Source};
 use spelling::Spelling;
@@ -1613,7 +1613,7 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
                 return EventResult::PreventDefault;
             }
             WindowEvent::KeyboardInput { event, .. }
-                if event.state.is_pressed() && ui.get_foreground() && event.logical_key == Key::Named(NamedKey::Escape) =>
+                if event.state.is_pressed() && ui.get_foreground() && !ui.get_preview_open() && event.logical_key == Key::Named(NamedKey::Escape) =>
             {
                 state.toggle_foreground(&ui);
                 return EventResult::PreventDefault;
