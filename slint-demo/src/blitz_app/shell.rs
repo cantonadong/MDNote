@@ -753,6 +753,13 @@ impl State {
         let Some(result) = tab.saving.as_ref().and_then(|s| s.result.lock().ok()?.take()) else { return };
         let Some(Saving { content, state, path, .. }) = tab.saving.take() else { return };
         let again = std::mem::take(&mut tab.save_again);
+        // Saved elsewhere or moved in the meantime: this says nothing about the file it has now.
+        if tab.path.as_ref() != Some(&path) {
+            if self.dirty(id) {
+                self.save(id);
+            }
+            return;
+        }
         match result {
             Ok(to) => {
                 let conflict = to != path;
