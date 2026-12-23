@@ -10,6 +10,7 @@ mod app;
 mod blitz_app;
 mod blitz_view;
 mod blocks;
+mod clipboard;
 mod convert;
 #[allow(dead_code)] // The old entry's model; goes away with it.
 mod document;

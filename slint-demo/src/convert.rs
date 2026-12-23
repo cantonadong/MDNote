@@ -182,7 +182,7 @@ impl Document {
     }
 
     /// Nothing can follow a block that runs to the end of the file.
-    fn allowed(&self, revision: Revision) -> Edit {
+    pub(crate) fn allowed(&self, revision: Revision) -> Edit {
         let open = self.blocks.last().filter(|b| self.sealed && b.source.is_some());
         let blocked = open.is_some_and(|open| {
             self.preview(&revision).iter().rev().skip(1).any(|b| b.id == open.id && b.source.is_some())

@@ -522,8 +522,34 @@ impl<'a> Draft<'a> {
         Ok(after)
     }
 
+    /// Deletes the selection to put something in its place; a selected picture or rule makes way for
+    /// a paragraph.
+    pub(crate) fn make_room(&mut self, selection: Selection) -> Result<Pos, ReadOnly> {
+        let (a, b) = self.ordered(selection)?;
+        let path = self.path(a.block)?;
+        let caret = if a.block == b.block && self.get(&path).kind.atom() {
+            self.remove(&path);
+            None
+        } else if a == b {
+            return Ok(a);
+        } else {
+            Some(self.delete(a, b)?)
+        };
+        let path = match caret {
+            Some(caret) => self.path(caret.block)?,
+            None => path,
+        };
+        if let Some(caret) = caret.filter(|_| self.get(&path).kind.is_text()) {
+            return Ok(caret);
+        }
+        let block = self.paragraph(Rich::default());
+        let caret = Pos { block: block.id, offset: 0 };
+        self.insert(&path, [block]);
+        Ok(caret)
+    }
+
     /// Inserts formatted text into a text leaf.
-    fn type_text(&mut self, at: Pos, text: &Rich) -> Result<(), ReadOnly> {
+    pub(crate) fn type_text(&mut self, at: Pos, text: &Rich) -> Result<(), ReadOnly> {
         let path = self.path(at.block)?;
         let block = self.edit(&path);
         let rest = block.text.slice(at.offset, block.text.len());
@@ -666,28 +692,14 @@ impl Document {
     /// deletes).
     pub fn replace_rich(&self, selection: Selection, parts: &[Rich]) -> Edit {
         let mut draft = Draft::new(self);
-        let (a, b) = draft.ordered(selection)?;
-        let nothing = parts.iter().all(Rich::is_empty) && parts.len() < 2;
-        let mut caret = a;
-        let path = draft.path(a.block)?;
-        if a.block == b.block && draft.get(&path).kind.atom() && !nothing {
-            // Typing over a selected picture puts a paragraph in its place.
-            let block = draft.paragraph(Rich::default());
-            caret = Pos { block: block.id, offset: 0 };
-            draft.remove(&path);
-            draft.insert(&path, [block]);
-        } else if a != b || draft.get(&path).kind.atom() {
-            caret = draft.delete(a, b)?;
-        }
-        if nothing {
+        if parts.iter().all(Rich::is_empty) && parts.len() < 2 {
+            let (a, b) = draft.ordered(selection)?;
+            let path = draft.path(a.block)?;
+            let caret = if a != b || draft.get(&path).kind.atom() { draft.delete(a, b)? } else { a };
             return Ok(draft.caret(caret));
         }
+        let mut caret = draft.make_room(selection)?;
         let mut path = draft.path(caret.block)?;
-        if !draft.get(&path).kind.is_text() {
-            let block = draft.paragraph(Rich::default());
-            caret = Pos { block: block.id, offset: 0 };
-            draft.insert(&path, [block]);
-        }
         let single = match &draft.get(&path).kind {
             Kind::Code(_) | Kind::Summary => {
                 let mut whole = Rich::default();

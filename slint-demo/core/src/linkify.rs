@@ -67,7 +67,7 @@ fn domain(text: &str) -> bool {
             && label.ends_with(host)
             && label.chars().all(|c| host(c) || c == '-')
     };
-    is_tld(last) && front.split('.').all(label)
+    front.split('.').all(label) && is_tld(last)
 }
 
 fn email(text: &str) -> bool {
@@ -109,6 +109,44 @@ pub fn link_in(word: &str) -> Option<(std::ops::Range<usize>, String)> {
     address(inner).map(|address| (1..1 + inner.len(), address))
 }
 
+/// The addresses inside pasted text.
+pub fn find_links(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
+    let mut found = Vec::new();
+    let mut from = 0;
+    for word in text.split(char::is_whitespace) {
+        let start = from;
+        from += word.len() + text[from + word.len()..].chars().next().map_or(0, char::len_utf8);
+        // Trying every end takes too long for data that only looks like text.
+        if !word.contains(['.', ':']) || word.len() > 2000 {
+            continue;
+        }
+        let ends: Vec<usize> = word.char_indices().map(|(i, _)| i).chain([word.len()]).collect();
+        // Whether a name goes on there; scripts change between names.
+        let inside = |i: usize| {
+            let (before, after) = (word[..ends[i]].chars().next_back(), word[ends[i]..].chars().next());
+            before.zip(after).is_some_and(|(a, b)| host(a) && host(b) && a.is_ascii() == b.is_ascii())
+        };
+        let mut i = 0;
+        while i + 1 < ends.len() {
+            let hit = (!inside(i)).then(|| (i + 1..ends.len()).rev().filter(|j| !inside(*j)).find_map(|j| Some((j, address(&word[ends[i]..ends[j]])?)))).flatten();
+            i = match hit {
+                Some((j, href)) => {
+                    // A bare host with a port looks like an unknown scheme.
+                    let port = word[ends[j]..].strip_prefix(':').is_some_and(|p| p.starts_with(|c: char| c.is_ascii_digit()));
+                    if port && href.starts_with("http://") && !word[ends[i]..].starts_with("http") {
+                        i = j;
+                        continue;
+                    }
+                    found.push((start + ends[i]..start + ends[j], href));
+                    j
+                }
+                None => i + 1,
+            };
+        }
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,6 +174,23 @@ mod tests {
         }
         assert_eq!(link_in("(a.com)"), Some((1..6, "http://a.com".into())));
         assert_eq!(link_in("(a.com"), None);
+    }
+
+    #[test]
+    fn found_like_linkify() {
+        let Ok(path) = std::env::var("MDNOTE_FIND_CASES") else { return };
+        let (mut wrong, mut count) = (Vec::new(), 0);
+        for line in std::fs::read_to_string(path).unwrap().lines() {
+            let mut parts = line.split('\t');
+            let text = parts.next().unwrap();
+            let want: Vec<&str> = parts.filter(|p| !p.is_empty()).collect();
+            let got: Vec<String> = find_links(text).into_iter().map(|(_, href)| href).collect();
+            count += 1;
+            if got != want {
+                wrong.push(format!("{text}: {got:?} instead of {want:?}"));
+            }
+        }
+        assert!(wrong.len() * 50 <= count, "{} of {count} differ:\n{}", wrong.len(), wrong.iter().take(25).cloned().collect::<Vec<_>>().join("\n"));
     }
 
     /// Compares with linkifyjs itself: a file of `word<TAB>address` lines, the address empty for

@@ -4,8 +4,10 @@
 use crate::{
     BlitzWindow,
     blitz_view::{BarHit, BlitzView, Control, Hit, Place, ScrollbarPart},
-    blocks::{self, BlockId, Document, Kind, Mark, Marks, Pos, ReadOnly, Revision, Rich, Selection, Underline},
+    blocks::{self, BlockId, Document, Kind, Mark, Marks, Picture, Pos, ReadOnly, Revision, Selection, Underline},
+    clipboard::{self, Paste, Slice},
     markdown_out, storage,
+    typing::Typed,
 };
 use blitz_dom::NodeId;
 use slint::{
@@ -56,13 +58,14 @@ struct State {
     goal_x: Option<f32>,
     /// Formatting switched on or off for the next typed text.
     typing: Option<Marks>,
+    /// What was typed, right after a shortcut made something else of it, for Backspace.
+    literal: Option<Revision>,
     composition: Option<Composition>,
     dragging: bool,
     modifiers: ModifiersState,
     clipboard: Option<arboard::Clipboard>,
-    /// The clipboard's sequence number after the last copy from here, and that text with its
-    /// formatting.
-    copied: Option<(u32, Vec<Rich>)>,
+    /// The clipboard's sequence number after the last copy from here, and what was copied.
+    copied: Option<(u32, Slice)>,
     notice: Option<String>,
     /// What the next redraw has to do.
     repaint: bool,
@@ -217,6 +220,7 @@ impl State {
         self.view.show(&self.document.blocks, None);
         self.notice = None;
         self.typing = None;
+        self.literal = None;
         self.goal_x = None;
         self.upstream = false;
         self.reveal = true;
@@ -239,12 +243,41 @@ impl State {
         self.typing.clone().unwrap_or_else(|| self.document.marks_for(self.document.selection))
     }
 
+    /// Text from the keyboard or an input method, with what typing it sets off.
+    fn enter_text(&mut self, text: &str, merge: bool) {
+        match self.document.typed(self.document.selection, text, &self.marks()) {
+            Some(typed) => self.typed(typed),
+            None => self.insert(text, merge),
+        }
+    }
+
+    fn typed(&mut self, typed: Typed) {
+        if self.edit(Ok(typed.revision), false) {
+            self.typing = typed.marks;
+            self.literal = typed.literal;
+        }
+    }
+
+    fn backspace(&mut self) {
+        // Right after a shortcut, it brings back what was typed.
+        if let Some(literal) = self.literal.take() {
+            self.document.undo();
+            self.edit(Ok(literal), false);
+            return;
+        }
+        let revision = self.document.delete_backward(self.document.selection);
+        self.edit(revision, false);
+    }
+
     fn insert(&mut self, text: &str, merge: bool) {
         let revision = self.document.replace(self.document.selection, text, &self.marks());
         self.edit(revision, merge);
     }
 
     fn enter(&mut self) {
+        if let Some(typed) = self.document.entered(self.document.selection) {
+            return self.typed(typed);
+        }
         // Formatting carries on in the new paragraph, links do not.
         let marks = Marks { link: None, ..self.marks() };
         let revision = self.document.split(self.document.selection);
@@ -309,6 +342,7 @@ impl State {
         self.foreign = None;
         self.upstream = place.upstream;
         self.typing = None;
+        self.literal = None;
         self.reveal = true;
         self.moved = true;
         if had || extend || atom || self.atom().is_some() {
@@ -397,43 +431,58 @@ impl State {
     }
 
     fn copy(&mut self) -> bool {
-        let selection = self.document.selection;
-        let mut parts = Vec::new();
-        let mut text = String::new();
-        if self.foreign.is_some() {
-            text = self.view.selected_text();
-        } else if !selection.collapsed() {
-            let span = self.document.span(selection);
-            if span.iter().all(|(b, ..)| b.editable()) {
-                parts = span.iter().filter(|(b, ..)| b.kind.is_text()).map(|(b, from, to)| b.text.slice(*from, *to)).collect();
-                text = parts.iter().map(Rich::text).collect::<Vec<_>>().join("\n");
-            } else {
-                text = self.view.selected_text();
+        let clip = if self.foreign.is_none() { self.document.copy(self.document.selection) } else { None };
+        let crlf = |text: &str| text.replace("\r\n", "\n").replace('\n', "\r\n");
+        let done = match (&clip, &mut self.clipboard) {
+            (Some(clip), Some(board)) => board.set().html(&clip.html, Some(&crlf(&clip.text))).is_ok(),
+            (None, Some(board)) => {
+                let text = self.view.selected_text();
+                if text.is_empty() {
+                    return false;
+                }
+                board.set_text(crlf(&text)).is_ok()
             }
-        }
-        if text.is_empty() && parts.len() < 2 {
-            return false;
-        }
-        let done = self.clipboard.as_mut().is_some_and(|c| c.set_text(text.replace('\n', "\r\n")).is_ok());
-        if done {
-            self.copied = (!parts.is_empty()).then(|| (clipboard_number(), parts));
-        } else {
-            self.notice = Some("写入剪贴板失败".into());
-        }
+            _ => false,
+        };
+        self.copied = clip.filter(|_| done).map(|clip| (clipboard_number(), clip.slice));
+        self.notice = (!done).then(|| "写入剪贴板失败".into());
         done
     }
 
     fn paste(&mut self, plain: bool) {
-        let Some(text) = self.clipboard.as_mut().and_then(|c| c.get_text().ok()) else { return };
-        let text = text.replace("\r\n", "\n");
-        let parts = match &self.copied {
-            Some((number, parts)) if !plain && *number == clipboard_number() => parts.clone(),
-            _ => blocks::paragraphs(&text, &self.marks()),
+        let marks = self.marks();
+        let caret = self.document.find(self.document.selection.focus.block);
+        let code = caret.is_some_and(|b| matches!(b.kind, Kind::Code(_)));
+        let Some(board) = &mut self.clipboard else { return };
+        let paste = match &self.copied {
+            Some((number, slice)) if !plain && !code && *number == clipboard_number() => Paste::Slice(slice.clone()),
+            _ => {
+                let text = board.get_text().unwrap_or_default();
+                if code {
+                    // Into code goes the text as it is.
+                    if !text.is_empty() {
+                        self.insert(&text.replace("\r\n", "\n").replace('\r', "\n"), false);
+                    }
+                    return;
+                }
+                let html = board.get().html().unwrap_or_default();
+                let files = board.get().file_list().unwrap_or_default();
+                let pictures = files.iter().any(|f| clipboard::is_picture_path(&f.to_string_lossy()));
+                clipboard::choose(&text, &html, pictures, plain, &marks)
+            }
         };
-        if parts.iter().all(Rich::is_empty) {
+        let slice = match paste {
+            Paste::Slice(slice) => slice,
+            Paste::Picture(src) => {
+                let picture = Picture { src, alt: String::new(), centered: false, width: 100. };
+                Slice::block(Kind::Image(picture))
+            }
+            Paste::Pictures => return,
+        };
+        if slice.blocks.is_empty() {
             return;
         }
-        let revision = self.document.replace_rich(self.document.selection, &parts);
+        let revision = self.document.paste(self.document.selection, &slice);
         self.edit(revision, false);
     }
 
@@ -549,8 +598,7 @@ fn key(state: &mut State, logical: &Key, text: Option<&str>) -> bool {
     }
     match logical {
         Key::Named(NamedKey::Backspace) => {
-            let revision = state.document.delete_backward(state.document.selection);
-            state.edit(revision, false);
+            state.backspace();
         }
         Key::Named(NamedKey::Delete) => {
             let revision = state.document.delete_forward(state.document.selection);
@@ -573,7 +621,7 @@ fn key(state: &mut State, logical: &Key, text: Option<&str>) -> bool {
             Some(text)
                 if ctrl == alt && !state.modifiers.super_key() && !text.is_empty() && !text.chars().any(char::is_control) =>
             {
-                state.insert(text, true);
+                state.enter_text(text, true);
             }
             _ => return false,
         },
@@ -761,7 +809,7 @@ fn scripted(ui: &BlitzWindow, state: &mut State, command: &str, rest: &str) -> u
         }
         "commit" => {
             state.cancel_composition();
-            state.insert(rest, false);
+            state.enter_text(rest, false);
             flush(ui, state);
         }
         "dump" => {
@@ -818,6 +866,7 @@ pub fn run(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         upstream: false,
         goal_x: None,
         typing: None,
+        literal: None,
         composition: None,
         dragging: false,
         modifiers: ModifiersState::default(),
@@ -1034,6 +1083,7 @@ pub fn run(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         }
         state.goal_x = None;
         state.typing = None;
+        state.literal = None;
         state.notice = None;
         if before != (state.document.selection, state.foreign) {
             // A caret that was and stays one needs no new page.
@@ -1109,7 +1159,7 @@ pub fn run(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
                     Ime::Preedit(text, cursor) => state.compose(text, *cursor),
                     Ime::Commit(text) => {
                         state.cancel_composition();
-                        state.insert(text, false);
+                        state.enter_text(text, false);
                     }
                     _ => return EventResult::Propagate,
                 }

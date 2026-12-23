@@ -389,7 +389,7 @@ pub struct Block {
 pub type Nodes = Vec<Arc<Block>>;
 
 impl Block {
-    fn new(kind: Kind, text: Rich, children: Nodes) -> Self {
+    pub(crate) fn new(kind: Kind, text: Rich, children: Nodes) -> Self {
         Self { id: 0, kind, text, children, source: None, markup: String::new() }
     }
 
@@ -656,7 +656,7 @@ pub struct Document {
     last_state: u64,
 }
 
-fn events(source: &str) -> impl Iterator<Item = (Event<'_>, std::ops::Range<usize>)> {
+pub(crate) fn events(source: &str) -> impl Iterator<Item = (Event<'_>, std::ops::Range<usize>)> {
     let options = Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH;
     Parser::new_ext(source, options).into_offset_iter().map(move |(event, range)| {
         // The old parser (markdown-it) only knows `~~`; a single `~` is text there.
@@ -997,7 +997,7 @@ fn inline(parent: ElementRef<'_>, marks: &Marks, out: &mut Rich, spaces: &mut Sp
 }
 
 /// The marks inside `element`, or `None` if they would not hold everything it says.
-fn with_element(marks: &Marks, element: ElementRef<'_>) -> Option<Marks> {
+pub(crate) fn with_element(marks: &Marks, element: ElementRef<'_>) -> Option<Marks> {
     let mut marks = marks.clone();
     let value = element.value();
     let attrs: Vec<(&str, &str)> = value.attrs().collect();
@@ -1146,6 +1146,11 @@ impl Document {
         let id = self.next_id.get();
         self.next_id.set(id + 1);
         Arc::new(Block { id, ..Block::new(kind, text, children) })
+    }
+
+    /// A copy with ids of its own.
+    pub(crate) fn numbered(&self, block: &Block) -> Arc<Block> {
+        Arc::new(numbered(Block { source: None, ..block.clone() }, &self.next_id))
     }
 
     pub fn find(&self, id: BlockId) -> Option<&Block> {

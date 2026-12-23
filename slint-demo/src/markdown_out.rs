@@ -304,7 +304,7 @@ fn children(blocks: &[Arc<Block>], tight: bool) -> Option<String> {
 
 /// The HTML the old app stores for what Markdown cannot say. It has no blank lines, which would
 /// end an HTML block. `clean` takes out the spaces that reading would drop.
-fn stored(block: &Block, outermost: bool, clean: fn(&Rich) -> Rich) -> String {
+pub(crate) fn stored(block: &Block, outermost: bool, clean: fn(&Rich) -> Rich) -> String {
     let text = clean(&block.text);
     let inside = || block.children.iter().map(|c| stored(c, false, clean)).collect::<String>();
     let wrap = |open: &str, close: &str, content: String| {
