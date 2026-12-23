@@ -30,3 +30,11 @@ pub mod table;
 pub mod update;
 /// The file tree's operations (fsops.go).
 pub mod workspace;
+/// The emoji the picker offers (emoji/catalogue.json).
+pub mod emoji;
+/// Heading numbers (outline.ts).
+pub mod outline;
+/// Find in the note (searchHighlight.ts).
+pub mod search;
+/// Word count (wordcount.ts).
+pub mod wordcount;
