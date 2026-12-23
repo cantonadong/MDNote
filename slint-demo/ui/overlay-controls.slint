@@ -1,3 +1,4 @@
+import { Shadow } from "shadow.slint";
 import { Theme } from "theme.slint";
 import { Icon } from "icon.slint";
 
@@ -13,10 +14,15 @@ export component MenuSurface inherits Rectangle {
     border-width: 1px;
     border-color: Theme.border;
     border-radius: root.radius;
-    drop-shadow-blur: root.shadow-blur;
-    drop-shadow-offset-x: 0px;
-    drop-shadow-offset-y: root.shadow-y;
-    drop-shadow-color: root.shadow-color;
+    Shadow {
+        blur: root.shadow-blur;
+        down: root.shadow-y;
+        strength: root.shadow-color.alpha / 255;
+        paper: parent.background;
+        radius: parent.border-radius;
+        line-width: parent.border-width;
+        line: parent.border-color;
+    }
 
     // Swallow clicks on menu padding so host click-outside handlers do not close it.
     TouchArea {}

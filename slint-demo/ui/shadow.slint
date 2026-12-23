@@ -1,0 +1,55 @@
+import { Theme } from "theme.slint";
+
+// The shadow of a panel, and the panel's own background over it: the software renderer leaves
+// `drop-shadow-*` out. Its first child, with the panel's shape.
+export component Shadow inherits Rectangle {
+    in property <length> blur;
+    in property <length> down;
+    /// How dark it is where it is darkest.
+    in property <float> strength;
+    in property <brush> paper;
+    in property <length> radius;
+    in property <length> line-width;
+    in property <brush> line;
+
+    // A box behind a Gaussian blur of half the radius, in steps of equal darkness.
+    for step in [1.96, 1.44, 1.15, 0.935, 0.755, 0.598, 0.454, 0.319, 0.189, 0.063, -0.063, -0.189, -0.319, -0.454, -0.598, -0.755, -0.935, -1.15, -1.44, -1.96]: Rectangle {
+        property <length> out: step * root.blur / 2;
+        x: -self.out;
+        y: root.down - self.out;
+        width: root.width + 2 * self.out;
+        height: root.height + 2 * self.out;
+        border-radius: max(0px, root.radius + self.out + root.blur * 0.4);
+        background: black.with-alpha(root.strength / 20);
+    }
+    Rectangle {
+        background: root.paper;
+        border-radius: root.radius;
+        border-width: root.line-width;
+        border-color: root.line;
+    }
+}
+
+// A chosen row of the file tree: a bar that follows the corners, as an inset shadow does.
+export component ChosenRow inherits Rectangle {
+    Shadow {
+        blur: 3px;
+        down: 1px;
+        strength: 0.12;
+        radius: 4px;
+        paper: #e1edf7;
+    }
+    Rectangle {
+        width: 10px;
+        x: 0px;
+        border-radius: 4px;
+        background: Theme.accent;
+    }
+    Rectangle {
+        x: 3px;
+        width: parent.width - 3px;
+        border-radius: 4px;
+        // `active-bg` on `sidebar-bg`.
+        background: #e1edf7;
+    }
+}

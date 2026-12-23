@@ -1,3 +1,4 @@
+import { Shadow } from "shadow.slint";
 import { Theme } from "theme.slint";
 import { Icon } from "icon.slint";
 
@@ -16,10 +17,15 @@ export component DragGhost inherits Rectangle {
     border-width: 1px;
     border-color: Theme.border;
     background: Theme.content-bg;
-    drop-shadow-blur: 14px;
-    drop-shadow-offset-x: 0px;
-    drop-shadow-offset-y: 4px;
-    drop-shadow-color: rgba(0, 0, 0, 0.18);
+    Shadow {
+        blur: 14px;
+        down: 4px;
+        strength: 0.18;
+        paper: parent.background;
+        radius: parent.border-radius;
+        line-width: parent.border-width;
+        line: parent.border-color;
+    }
     clip: true;
 
     label := Text {
@@ -116,10 +122,15 @@ export component CodeLanguageSelect {
             border-width: 1px;
             border-color: rgba(0, 0, 0, 0.16);
             border-radius: 6px;
-            drop-shadow-blur: 12px;
-            drop-shadow-offset-x: 0px;
-            drop-shadow-offset-y: 4px;
-            drop-shadow-color: rgba(0, 0, 0, 0.16);
+            Shadow {
+                blur: 12px;
+                down: 4px;
+                strength: 0.16;
+                paper: parent.background;
+                radius: parent.border-radius;
+                line-width: parent.border-width;
+                line: parent.border-color;
+            }
             clip: true;
 
             TouchArea {}

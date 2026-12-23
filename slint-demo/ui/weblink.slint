@@ -1,3 +1,4 @@
+import { Shadow } from "shadow.slint";
 import { Theme } from "theme.slint";
 import { Texts } from "texts.slint";
 import { AppButton, AppInput } from "controls.slint";
@@ -41,9 +42,15 @@ export component WebLinkDialog inherits Rectangle {
         height: self.preferred-height;
         border-radius: 10px;
         background: Theme.content-bg;
-        drop-shadow-blur: 40px;
-        drop-shadow-offset-y: 10px;
-        drop-shadow-color: rgba(0, 0, 0, 0.25);
+        Shadow {
+            blur: 40px;
+            down: 10px;
+            strength: 0.25;
+            paper: parent.background;
+            radius: parent.border-radius;
+            line-width: parent.border-width;
+            line: parent.border-color;
+        }
 
         // Stop clicks inside the card from dismissing via backdrop.
         TouchArea {}

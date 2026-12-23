@@ -1,3 +1,5 @@
+import { Picture } from "picture.slint";
+import { Shadow } from "shadow.slint";
 import { Theme } from "theme.slint";
 import { Texts } from "texts.slint";
 import { Icon } from "icon.slint";
@@ -11,12 +13,10 @@ component FormatButton inherits Rectangle {
     height: 28px;
     border-radius: 5px;
     background: ta.has-hover ? Theme.hover-bg-strong : transparent;
-    Image {
+    Picture {
         width: root.icon-size;
         height: root.icon-size;
-        source: root.source;
-        image-fit: contain;
-        image-rendering: smooth;
+        original: root.source;
     }
     ta := TouchArea {
         mouse-cursor: MouseCursor.pointer;
@@ -49,10 +49,15 @@ export component SelectionToolbar {
         border-width: 1px;
         border-color: Theme.border;
         border-radius: 8px;
-        drop-shadow-blur: 14px;
-        drop-shadow-offset-x: 0px;
-        drop-shadow-offset-y: 4px;
-        drop-shadow-color: rgba(0, 0, 0, 0.18);
+        Shadow {
+            blur: 14px;
+            down: 4px;
+            strength: 0.18;
+            paper: parent.background;
+            radius: parent.border-radius;
+            line-width: parent.border-width;
+            line: parent.border-color;
+        }
 
         TouchArea {}
 
@@ -197,10 +202,15 @@ export component HighlightColorPicker {
         border-width: 1px;
         border-color: Theme.border;
         border-radius: 10px;
-        drop-shadow-blur: 16px;
-        drop-shadow-offset-x: 0px;
-        drop-shadow-offset-y: 4px;
-        drop-shadow-color: rgba(0, 0, 0, 0.15);
+        Shadow {
+            blur: 16px;
+            down: 4px;
+            strength: 0.15;
+            paper: parent.background;
+            radius: parent.border-radius;
+            line-width: parent.border-width;
+            line: parent.border-color;
+        }
 
         TouchArea {}
 

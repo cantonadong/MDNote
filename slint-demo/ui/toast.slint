@@ -1,3 +1,4 @@
+import { Shadow } from "shadow.slint";
 import { Theme } from "theme.slint";
 import { Texts } from "texts.slint";
 import { AppButton } from "controls.slint";
@@ -9,9 +10,15 @@ export component ToastBanner inherits Rectangle {
     width: msg.preferred-width + 32px;
     border-radius: 6px;
     background: #37352f;
-    drop-shadow-blur: 14px;
-    drop-shadow-offset-y: 4px;
-    drop-shadow-color: rgba(0, 0, 0, 0.25);
+    Shadow {
+        blur: 14px;
+        down: 4px;
+        strength: 0.25;
+        paper: parent.background;
+        radius: parent.border-radius;
+        line-width: parent.border-width;
+        line: parent.border-color;
+    }
 
     msg := Text {
         x: 16px;
@@ -38,9 +45,15 @@ export component ExportToast inherits Rectangle {
     border-width: 1px;
     border-color: Theme.border;
     background: Theme.content-bg;
-    drop-shadow-blur: 20px;
-    drop-shadow-offset-y: 6px;
-    drop-shadow-color: rgba(0, 0, 0, 0.18);
+    Shadow {
+        blur: 20px;
+        down: 6px;
+        strength: 0.18;
+        paper: parent.background;
+        radius: parent.border-radius;
+        line-width: parent.border-width;
+        line: parent.border-color;
+    }
 
     VerticalLayout {
         padding: 12px;
@@ -173,9 +186,15 @@ export component UpdateReadyToast inherits Rectangle {
     border-width: 1px;
     border-color: Theme.border;
     background: Theme.content-bg;
-    drop-shadow-blur: 20px;
-    drop-shadow-offset-y: 6px;
-    drop-shadow-color: rgba(0, 0, 0, 0.18);
+    Shadow {
+        blur: 20px;
+        down: 6px;
+        strength: 0.18;
+        paper: parent.background;
+        radius: parent.border-radius;
+        line-width: parent.border-width;
+        line: parent.border-color;
+    }
 
     VerticalLayout {
         padding-left: 12px;

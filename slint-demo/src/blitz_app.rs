@@ -994,6 +994,7 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
     let data = shell::data_dir()?;
     let Some(_instance) = window::only_instance(&data, path.as_deref())? else { return Ok(()) };
     let ui = BlitzWindow::new()?;
+    ui.global::<crate::Shrink>().on_fit(|picture, width, height| shell::shrunk(&picture, width, height).unwrap_or(picture));
     let shell = Shell::new(data);
     let maximized = shell.settings.window_maximized;
     let document = Document::parse(String::new());

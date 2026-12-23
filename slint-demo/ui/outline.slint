@@ -1,3 +1,4 @@
+import { Picture } from "picture.slint";
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Texts } from "texts.slint";
@@ -38,13 +39,12 @@ export component Outline inherits Rectangle {
         height: 100%;
         background: rail-ta.has-hover ? Theme.hover-bg : transparent;
 
-        if root.has-raster-icons: Image {
+        if root.has-raster-icons: Picture {
             x: (parent.width - 16px) / 2;
             y: (parent.height - 16px) / 2;
             width: 16px;
             height: 16px;
-            source: root.expand-icon;
-            image-fit: contain;
+            original: root.expand-icon;
         }
         if !root.has-raster-icons: Icon {
             x: (parent.width - 16px) / 2;
@@ -94,13 +94,12 @@ export component Outline inherits Rectangle {
                 border-radius: 5px;
                 background: col-ta.has-hover ? Theme.hover-bg : transparent;
 
-                if root.has-raster-icons: Image {
+                if root.has-raster-icons: Picture {
                     x: 5px;
                     y: 5px;
                     width: 16px;
                     height: 16px;
-                    source: root.collapse-icon;
-                    image-fit: contain;
+                    original: root.collapse-icon;
                 }
                 if !root.has-raster-icons: Icon {
                     x: 5px;
@@ -118,7 +117,7 @@ export component Outline inherits Rectangle {
         }
 
         if root.items.length == 0: Rectangle {
-            height: 24px;
+            height: 16.67px;
             Text {
                 x: 6px;
                 width: parent.width - 12px;
@@ -134,7 +133,8 @@ export component Outline inherits Rectangle {
         if root.items.length > 0: ListView {
             vertical-stretch: 1;
             for item in root.items: Rectangle {
-                height: 28px;
+                // 12.5px text on the line it has by itself, and 5px around it.
+                height: 26.67px;
                 border-radius: 4px;
                 background: item-ta.has-hover ? Theme.hover-bg : transparent;
 

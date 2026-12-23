@@ -1,3 +1,5 @@
+import { Picture } from "picture.slint";
+import { Shadow, ChosenRow } from "shadow.slint";
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Texts } from "texts.slint";
@@ -75,9 +77,15 @@ export component DragGhost inherits Rectangle {
     border-color: Theme.border;
     background: Theme.content-bg;
     opacity: 0.85;
-    drop-shadow-blur: 14px;
-    drop-shadow-offset-y: 4px;
-    drop-shadow-color: rgba(0, 0, 0, 0.18);
+    Shadow {
+        blur: 14px;
+        down: 4px;
+        strength: 0.18;
+        paper: parent.background;
+        radius: parent.border-radius;
+        line-width: parent.border-width;
+        line: parent.border-color;
+    }
 
     content := HorizontalLayout {
         padding-left: 10px;
@@ -116,13 +124,12 @@ component RowIconBox inherits Rectangle {
     border-radius: 4px;
     background: root.is-dir ? rgba(217, 155, 40, 0.14) : rgba(57, 116, 185, 0.11);
 
-    if !root.is-dir && root.has-emoji-image: Image {
+    if !root.is-dir && root.has-emoji-image: Picture {
         x: 1px;
         y: 1px;
         width: 16px;
         height: 16px;
-        source: root.emoji-image;
-        image-fit: contain;
+        original: root.emoji-image;
     }
     if !root.is-dir && !root.has-emoji-image && root.emoji != "": Text {
         width: 100%;
@@ -132,13 +139,12 @@ component RowIconBox inherits Rectangle {
         horizontal-alignment: center;
         vertical-alignment: center;
     }
-    if (root.is-dir || (!root.has-emoji-image && root.emoji == "")) && root.has-image: Image {
+    if (root.is-dir || (!root.has-emoji-image && root.emoji == "")) && root.has-image: Picture {
         x: 1.5px;
         y: 1.5px;
         width: 15px;
         height: 15px;
-        source: root.icon-image;
-        image-fit: contain;
+        original: root.icon-image;
     }
     if (root.is-dir || (!root.has-emoji-image && root.emoji == "")) && !root.has-image: Icon {
         x: 1.5px;
@@ -226,13 +232,12 @@ export component Sidebar inherits Rectangle {
         height: 100%;
         background: rail-ta.has-hover ? Theme.hover-bg : transparent;
 
-        if root.has-raster-icons: Image {
+        if root.has-raster-icons: Picture {
             x: (parent.width - 16px) / 2;
             y: (parent.height - 16px) / 2;
             width: 16px;
             height: 16px;
-            source: root.expand-icon;
-            image-fit: contain;
+            original: root.expand-icon;
         }
         if !root.has-raster-icons: Icon {
             x: (parent.width - 16px) / 2;
@@ -352,19 +357,10 @@ export component Sidebar inherits Rectangle {
                 height: 28px;
                 border-radius: 4px;
                 background:
-                    root.root-selected ? Theme.active-bg
+                    root.root-selected ? transparent
                     : (root-ta.has-hover ? Theme.hover-bg : transparent);
-                drop-shadow-blur: root.root-selected ? 3px : 0px;
-                drop-shadow-offset-y: root.root-selected ? 1px : 0px;
-                drop-shadow-color: rgba(0, 0, 0, 0.12);
 
-                if root.root-selected: Rectangle {
-                    x: 0px;
-                    width: 3px;
-                    height: 100%;
-                    border-radius: 1px;
-                    background: Theme.accent;
-                }
+                if root.root-selected: ChosenRow { }
 
                 HorizontalLayout {
                     padding-left: 8px;
@@ -442,19 +438,10 @@ export component Sidebar inherits Rectangle {
                     border-color: Theme.accent;
                     background:
                         row.is-new-entry || row.is-loading || row.is-empty-hint ? transparent
-                        : (row.drop-position == 3 || row.is-selected ? Theme.active-bg
+                        : (row.drop-position == 3 ? Theme.active-bg : row.is-selected ? transparent
                         : (self.row-hovered ? Theme.hover-bg : transparent));
-                    drop-shadow-blur: row.is-selected ? 3px : 0px;
-                    drop-shadow-offset-y: row.is-selected ? 1px : 0px;
-                    drop-shadow-color: rgba(0, 0, 0, 0.12);
 
-                    if row.is-selected && row.drop-position != 3: Rectangle {
-                        x: 0px;
-                        width: 3px;
-                        height: 100%;
-                        border-radius: 1px;
-                        background: Theme.accent;
-                    }
+                    if row.is-selected && row.drop-position != 3: ChosenRow { }
 
                     // Before / after sibling drop lines start at the row's indent.
                     if row.drop-position == 1: Rectangle {
@@ -740,8 +727,8 @@ export component Sidebar inherits Rectangle {
             HorizontalLayout {
                 padding-left: 4px;
                 padding-right: 4px;
-                padding-top: 4px;
-                padding-bottom: 4px;
+                padding-top: 3px;
+                padding-bottom: 5px;
                 spacing: 4px;
 
                 Rectangle {
@@ -757,11 +744,10 @@ export component Sidebar inherits Rectangle {
                         spacing: 8px;
                         VerticalLayout {
                             alignment: center;
-                            if root.has-raster-icons: Image {
+                            if root.has-raster-icons: Picture {
                                 width: 16px;
                                 height: 16px;
-                                source: root.settings-icon;
-                                image-fit: contain;
+                                original: root.settings-icon;
                             }
                             if !root.has-raster-icons: Icon {
                                 name: "settings";
@@ -796,11 +782,10 @@ export component Sidebar inherits Rectangle {
                         spacing: 8px;
                         VerticalLayout {
                             alignment: center;
-                            if root.has-raster-icons: Image {
+                            if root.has-raster-icons: Picture {
                                 width: 16px;
                                 height: 16px;
-                                source: root.sync-icon;
-                                image-fit: contain;
+                                original: root.sync-icon;
                             }
                             if !root.has-raster-icons: Icon {
                                 name: "cloud";

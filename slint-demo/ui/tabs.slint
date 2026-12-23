@@ -155,7 +155,8 @@ export component TabBar inherits Rectangle {
 
                     // Active bottom indicator matches inset 0 -2px 0 0 var(--accent).
                     if self.is-active: Rectangle {
-                        y: parent.height - 2px;
+                        // Above the line under the tabs.
+                        y: parent.height - 3px;
                         width: 100%;
                         height: 2px;
                         background: Theme.accent;

@@ -1,0 +1,12 @@
+export global Shrink {
+    /// The picture averaged down to fit so many pixels of the screen (shell.rs).
+    pure callback fit(image, float, float) -> image;
+    fit(picture, width, height) => { picture }
+}
+
+// A picture that is larger than it is shown: the software renderer only picks pixels out of it.
+export component Picture inherits Image {
+    in property <image> original;
+    source: Shrink.fit(root.original, root.width / 1phx, root.height / 1phx);
+    image-fit: contain;
+}

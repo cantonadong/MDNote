@@ -1,3 +1,4 @@
+import { Shadow } from "shadow.slint";
 import { Theme } from "theme.slint";
 import { Texts } from "texts.slint";
 import { Icon } from "icon.slint";
@@ -851,10 +852,15 @@ export component TableDimensionLabel inherits Rectangle {
     height: label-text.preferred-height + 10px;
     border-radius: 6px;
     background: rgba(45, 45, 45, 0.95);
-    drop-shadow-blur: 14px;
-    drop-shadow-offset-x: 0px;
-    drop-shadow-offset-y: 4px;
-    drop-shadow-color: rgba(0, 0, 0, 0.18);
+    Shadow {
+        blur: 14px;
+        down: 4px;
+        strength: 0.18;
+        paper: parent.background;
+        radius: parent.border-radius;
+        line-width: parent.border-width;
+        line: parent.border-color;
+    }
 
     label-text := Text {
         x: 10px;

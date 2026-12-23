@@ -1,3 +1,5 @@
+import { Shrink } from "picture.slint";
+import { Shadow } from "shadow.slint";
 // The main window: the shell around the note. The note itself is an image painted by Blitz; the
 // caret is drawn here so that blinking does not repaint the page.
 import { Theme } from "theme.slint";
@@ -22,7 +24,7 @@ import { TableCellSelectionToolbar, TableRowMenu, TableColMenu, TableFloatingScr
 import { ImageMenu } from "image-menu.slint";
 import { GrammarMenu } from "grammar-menu.slint";
 
-export { Texts, TreeRow, TabItem, OutlineItem, EmojiItem, EmojiCategory, BlockMenuItem }
+export { Shrink, Texts, TreeRow, TabItem, OutlineItem, EmojiItem, EmojiCategory, BlockMenuItem }
 
 // Logical pixels of the page's area.
 export struct Spot { x: float, y: float, width: float, height: float }
@@ -594,9 +596,15 @@ export component BlitzWindow inherits Window {
                                 border-width: 1px;
                                 border-color: Theme.border;
                                 background: Theme.content-bg;
-                                drop-shadow-blur: 14px;
-                                drop-shadow-offset-y: 4px;
-                                drop-shadow-color: rgba(0, 0, 0, 0.18);
+                                Shadow {
+                                    blur: 14px;
+                                    down: 4px;
+                                    strength: 0.18;
+                                    paper: parent.background;
+                                    radius: parent.border-radius;
+                                    line-width: parent.border-width;
+                                    line: parent.border-color;
+                                }
                                 tip-text := Text {
                                     x: 9px;
                                     y: 4px;

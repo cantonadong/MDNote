@@ -1,3 +1,4 @@
+import { Picture } from "picture.slint";
 import { Theme } from "theme.slint";
 import { IconButton } from "controls.slint";
 
@@ -12,13 +13,12 @@ component ToolbarFormatButton inherits Rectangle {
     border-radius: 5px;
     background: ta.has-hover ? Theme.hover-bg : transparent;
 
-    if root.has-image: Image {
+    if root.has-image: Picture {
         x: 5px;
         y: 5px;
         width: 16px;
         height: 16px;
-        source: root.icon-image;
-        image-fit: contain;
+        original: root.icon-image;
     }
     if !root.has-image: Text {
         width: 100%;

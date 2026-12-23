@@ -2211,4 +2211,35 @@ fn may_write(path: &Path) -> bool {
     is_test_copy(path)
 }
 
-
+/// `picture` averaged down to fit so many pixels; none when it is not larger.
+pub fn shrunk(picture: &slint::Image, width: f32, height: f32) -> Option<slint::Image> {
+    let from = picture.size();
+    let scale = (width / from.width as f32).min(height / from.height as f32);
+    if !(scale > 0. && scale < 1.) {
+        return None;
+    }
+    let source = picture.to_rgba8_premultiplied()?;
+    let side = |n: u32| ((n as f32 * scale).round() as u32).max(1);
+    let mut out = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(side(from.width), side(from.height));
+    let (columns, rows) = (from.width as f32 / out.width() as f32, from.height as f32 / out.height() as f32);
+    // How much of each source pixel is in the output pixel `n`.
+    let parts = |n: u32, step: f32, end: u32| {
+        let (start, stop) = (n as f32 * step, (n + 1) as f32 * step);
+        (start as u32..(stop.ceil() as u32).min(end)).map(move |i| (i, stop.min(i as f32 + 1.) - start.max(i as f32)))
+    };
+    let (wide, pixels) = (out.width(), source.as_slice());
+    for (i, pixel) in out.make_mut_slice().iter_mut().enumerate() {
+        let mut sum = [0f32; 4];
+        for (y, h) in parts(i as u32 / wide, rows, from.height) {
+            for (x, w) in parts(i as u32 % wide, columns, from.width) {
+                let p = pixels[(y * from.width + x) as usize];
+                for (sum, v) in sum.iter_mut().zip([p.r, p.g, p.b, p.a]) {
+                    *sum += v as f32 * w * h;
+                }
+            }
+        }
+        let [r, g, b, a] = sum.map(|v| (v / (columns * rows)).round() as u8);
+        *pixel = slint::Rgba8Pixel { r, g, b, a };
+    }
+    Some(slint::Image::from_rgba8_premultiplied(out))
+}

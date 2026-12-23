@@ -1,3 +1,5 @@
+import { Picture } from "picture.slint";
+import { Shadow } from "shadow.slint";
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Texts } from "texts.slint";
@@ -23,11 +25,10 @@ export component RasterIcon inherits Rectangle {
     height: root.size;
     clip: true;
 
-    Image {
+    Picture {
         width: 100%;
         height: 100%;
-        source: root.source;
-        image-fit: contain;
+        original: root.source;
     }
 }
 
@@ -40,11 +41,10 @@ export component EmojiGlyph inherits Rectangle {
     width: root.size;
     height: root.size;
 
-    if root.has-glyph: Image {
+    if root.has-glyph: Picture {
         width: 100%;
         height: 100%;
-        source: root.glyph;
-        image-fit: contain;
+        original: root.glyph;
     }
     if !root.has-glyph: Text {
         width: 100%;
@@ -110,9 +110,15 @@ export component EmojiPicker inherits Rectangle {
     border-width: 1px;
     border-color: Theme.border;
     border-radius: 10px;
-    drop-shadow-blur: 24px;
-    drop-shadow-offset-y: 6px;
-    drop-shadow-color: rgba(0, 0, 0, 0.2);
+    Shadow {
+        blur: 24px;
+        down: 6px;
+        strength: 0.2;
+        paper: parent.background;
+        radius: parent.border-radius;
+        line-width: parent.border-width;
+        line: parent.border-color;
+    }
 
     init => { key-scope.focus(); }
 

@@ -1,3 +1,5 @@
+import { Picture } from "picture.slint";
+import { Shadow } from "shadow.slint";
 import { Theme } from "theme.slint";
 import { Icon } from "icon.slint";
 
@@ -84,13 +86,12 @@ export component IconButton inherits Rectangle {
 
     animate background { duration: 100ms; }
 
-    if root.has-image: Image {
+    if root.has-image: Picture {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         width: root.icon-size;
         height: root.icon-size;
-        source: root.icon-image;
-        image-fit: contain;
+        original: root.icon-image;
     }
     if !root.has-image: Icon {
         x: (parent.width - self.width) / 2;
@@ -224,9 +225,15 @@ export component ContextMenuPanel inherits Rectangle {
     border-width: 1px;
     border-color: Theme.border;
     border-radius: 8px;
-    drop-shadow-blur: 16px;
-    drop-shadow-offset-y: 4px;
-    drop-shadow-color: rgba(0, 0, 0, 0.15);
+    Shadow {
+        blur: 16px;
+        down: 4px;
+        strength: 0.15;
+        paper: parent.background;
+        radius: parent.border-radius;
+        line-width: parent.border-width;
+        line: parent.border-color;
+    }
 
     VerticalLayout {
         padding: 4px;
