@@ -870,6 +870,11 @@ impl State {
                 _ => {}
             }
         }
+        for a in self.picture_bars() {
+            let at = |v: f32| v * zoom;
+            let (x, y, width, height) = (at(a.x), at(a.y), at(a.width), at(a.height));
+            bits.push(TableBit { kind: 13, lit: false, x, y, width, height, text: Default::default() });
+        }
         shell::set(&self.shell.shown_bits, bits);
     }
 

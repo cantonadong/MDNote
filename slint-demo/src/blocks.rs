@@ -821,6 +821,48 @@ const VOID: &[&str] = &[
     "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr",
 ];
 
+/// The parts of a paragraph that holds pictures and more: where each ends, and its markup.
+fn around_pictures(events: &[Event<'_>], ranges: &[std::ops::Range<usize>]) -> Vec<(usize, String)> {
+    let mut parts = Vec::new();
+    let picture = |e: &Event<'_>| matches!(e, Event::Start(Tag::Image { .. }));
+    if !matches!(events[0], Event::Start(Tag::Paragraph)) || !events.iter().any(picture) {
+        return parts;
+    }
+    let mut add = |end: usize, inside: &[Event<'_>]| {
+        if !inside.is_empty() {
+            let mut markup = String::from("<p>");
+            html::push_html(&mut markup, inside.iter().cloned());
+            parts.push((end, markup + "</p>\n"));
+        }
+    };
+    let last = events.len() - 1;
+    let (mut depth, mut from) = (0, 1);
+    for i in 1..last {
+        if depth == 0 && picture(&events[i]) {
+            add(ranges[i].start, &events[from..i]);
+            from = i;
+        }
+        match events[i] {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 && matches!(events[i], Event::End(TagEnd::Image)) {
+            add(ranges[i].end, &events[from..=i]);
+            from = i + 1;
+        }
+    }
+    add(ranges[last].end, &events[from..last]);
+    if parts.len() < 2 {
+        parts.clear();
+    }
+    // A line end after the last picture belongs to it.
+    if let Some(last_part) = parts.last_mut() {
+        last_part.0 = ranges[last].end;
+    }
+    parts
+}
+
 /// Splits a file into top-level pieces whose `prefix + text`, in order, plus the returned tail
 /// are the source again, byte for byte.
 pub fn split(source: &str) -> (Vec<Piece>, String) {
@@ -830,10 +872,13 @@ pub fn split(source: &str) -> (Vec<Piece>, String) {
         prefix: usize,
         markup: String,
         html: bool,
+        /// A paragraph with pictures in it: what stands between them and they themselves, each a
+        /// block. Where each ends, and its markup.
+        parts: Vec<(usize, String)>,
     }
     let mut raws: Vec<Raw> = Vec::new();
     let (mut depth, mut start, mut previous) = (0, 0, 0);
-    let mut pending = Vec::new();
+    let (mut pending, mut ranges) = (Vec::new(), Vec::new());
     // Elements a raw HTML block left open; the following blocks are their content.
     let mut open: Vec<String> = Vec::new();
     let mut trailing_inline = false;
@@ -850,10 +895,13 @@ pub fn split(source: &str) -> (Vec<Piece>, String) {
             _ => {}
         }
         pending.push(event);
+        ranges.push(range.clone());
         if depth > 0 {
             continue;
         }
         let is_html = matches!(pending[0], Event::Start(Tag::HtmlBlock) | Event::Html(_));
+        let parts = around_pictures(&pending, &ranges);
+        ranges.clear();
         let mut markup = String::new();
         html::push_html(&mut markup, pending.drain(..));
         let mut join = !open.is_empty();
@@ -892,8 +940,9 @@ pub fn split(source: &str) -> (Vec<Piece>, String) {
                 last.markup.push_str(&markup);
                 last.end = range.end;
                 last.html = true;
+                last.parts.clear();
             }
-            _ => raws.push(Raw { start, end: range.end, prefix: previous, markup, html: is_html }),
+            _ => raws.push(Raw { start, end: range.end, prefix: previous, markup, html: is_html, parts }),
         }
         previous = range.end;
     }
@@ -909,6 +958,7 @@ pub fn split(source: &str) -> (Vec<Piece>, String) {
                 prefix: raws[0].prefix,
                 markup: whole,
                 html: true,
+                parts: Vec::new(),
             }];
         }
     }
@@ -921,6 +971,15 @@ pub fn split(source: &str) -> (Vec<Piece>, String) {
         if !prefix.trim().is_empty() {
             pieces.push(hidden(prefix));
             prefix = "";
+        }
+        let parts: Option<Vec<Block>> = raw.parts.iter().map(|(_, markup)| read(markup)).collect();
+        if let Some(blocks) = parts.filter(|p| !p.is_empty()) {
+            let mut from = raw.start;
+            for (block, (to, _)) in blocks.into_iter().zip(&raw.parts) {
+                pieces.push(Piece { prefix: std::mem::take(&mut prefix).into(), text: source[from..*to].into(), block });
+                from = *to;
+            }
+            continue;
         }
         pieces.push(Piece {
             prefix: prefix.into(),

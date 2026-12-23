@@ -19,7 +19,7 @@ import { BlockMenu, SlashMenu, BlockMenuItem } from "block-menu.slint";
 import { SelectionToolbar, HighlightColorPicker } from "selection-toolbar.slint";
 import { DragGhost as BlockGhost, CodeLanguageSelect } from "overlays.slint";
 import { TableCellSelectionToolbar, TableRowMenu, TableColMenu, TableFloatingScrollbar, TableDimensionLabel } from "table-ui.slint";
-import { Icon } from "icon.slint";
+import { ImageMenu } from "image-menu.slint";
 
 export { Texts, TreeRow, TabItem, OutlineItem, EmojiItem, EmojiCategory, BlockMenuItem }
 
@@ -28,7 +28,8 @@ export struct Spot { x: float, y: float, width: float, height: float }
 
 // Something drawn around a table: 0 row grip, 1 column grip, 2 strip to add rows, 3 strip to add
 // columns, 4 blue line, 5 chosen cells, 6 their outline, 7 what comes, 8 what goes, 9 and 10 lines
-// in those, 11 size (at its middle), 12 the strip to add columns, close by.
+// in those, 11 size (at its middle), 12 the strip to add columns, close by, 13 a bar that sizes a
+// picture.
 export struct TableBit { kind: int, x: float, y: float, width: float, height: float, lit: bool, text: string }
 
 component TableMark inherits Rectangle {
@@ -43,12 +44,13 @@ component TableMark inherits Rectangle {
     width: root.bit.width * 1px;
     height: root.bit.height * 1px;
     opacity: root.kind == 3 ? 0.45 : 1;
-    border-radius: root.grip ? 5px * root.scale : root.kind == 4 ? 2px : root.kind == 2 ? 4px : 0px;
+    border-radius: root.kind == 13 ? self.width / 2 : root.grip ? 5px * root.scale : root.kind == 4 ? 2px : root.kind == 2 ? 4px : 0px;
     border-width: root.kind == 6 ? 2px : root.kind == 7 || root.kind == 8 ? 1px : 0px;
     border-color: root.kind == 8 ? #e03e3e : Theme.accent;
     background: root.grip ? (root.bit.lit ? Theme.hover-bg-strong : Theme.hover-bg)
         : root.strip ? (root.bit.lit ? Theme.hover-bg-strong : Theme.sidebar-bg)
         : root.kind == 4 ? Theme.accent
+        : root.kind == 13 ? rgba(55, 53, 47, 0.42)
         : root.kind == 5 || root.kind == 7 ? rgba(35, 131, 226, 0.12)
         : root.kind == 8 ? rgba(224, 62, 62, 0.16)
         : root.kind == 9 ? rgba(35, 131, 226, 0.36)
@@ -97,6 +99,9 @@ export component BlitzWindow inherits Window {
     in property <[TableBit]> table-bits;
     // (above | below | delete-row | left | right | delete-column | copy | merge | ...)
     callback table-command(string);
+    // (copy | center | reset | save-as | reveal | delete)
+    callback image-command(string);
+    in property <bool> image-centered;
     // Rows or columns, for the menu of one.
     in property <int> table-lines: 1;
     in property <bool> cell-menu;
@@ -746,6 +751,17 @@ export component BlitzWindow inherits Window {
         toggle-table-index-column => { root.block-command("index", ""); }
         fit-table-columns => { root.block-command("fit", ""); }
         distribute-table-columns => { root.block-command("distribute", ""); }
+    }
+    if root.popup == "image": ImageMenu {
+        anchor-x: root.popup-x;
+        anchor-y: root.popup-y;
+        centered: root.image-centered;
+        copy-clicked => { root.image-command("copy"); }
+        toggle-centered => { root.image-command("center"); }
+        reset-size-clicked => { root.image-command("reset"); }
+        save-as-clicked => { root.image-command("save-as"); }
+        reveal-clicked => { root.image-command("reveal"); }
+        delete-clicked => { root.image-command("delete"); }
     }
     if root.popup == "table-row": TableRowMenu {
         x: root.on-screen(root.popup-x, self.width, root.width);

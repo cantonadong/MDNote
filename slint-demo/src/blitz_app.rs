@@ -2,6 +2,7 @@
 //! result. What the model cannot hold is read-only. The rest of the window is in shell.rs.
 
 mod overlay;
+mod pictures;
 mod shell;
 mod tabling;
 
@@ -15,6 +16,7 @@ use crate::{
 };
 use overlay::{Overlay, Unit};
 use shell::{Shell, with_app};
+use pictures::{Resize, Source};
 use tabling::Tabling;
 use blitz_dom::NodeId;
 use slint::{
@@ -514,6 +516,7 @@ impl State {
         let marks = self.marks();
         let caret = self.document.find(self.document.selection.focus.block);
         let code = caret.is_some_and(|b| matches!(b.kind, Kind::Code(_)));
+        let mut sources = Vec::new();
         let Some(board) = &mut self.clipboard else { return };
         let paste = match &self.copied {
             Some((number, slice)) if !plain && !code && *number == clipboard_number() => Paste::Slice(slice.clone()),
@@ -528,17 +531,18 @@ impl State {
                 }
                 let html = board.get().html().unwrap_or_default();
                 let files = board.get().file_list().unwrap_or_default();
-                let pictures = files.iter().any(|f| clipboard::is_picture_path(&f.to_string_lossy()));
-                clipboard::choose(&text, &html, pictures, plain, &marks)
+                let paths = files.iter().map(|f| f.to_string_lossy().into_owned());
+                sources = paths.filter(|f| clipboard::is_picture_path(f)).map(Source::Path).collect();
+                if files.is_empty() && clipboard_has_pixels() {
+                    sources.extend(board.get_image().ok().map(Source::Pixels));
+                }
+                clipboard::choose(&text, &html, !sources.is_empty(), plain, &marks)
             }
         };
         let slice = match paste {
             Paste::Slice(slice) => slice,
-            Paste::Picture(src) => {
-                let picture = Picture { src, alt: String::new(), centered: false, width: 100. };
-                Slice::block(Kind::Image(picture))
-            }
-            Paste::Pictures => return,
+            Paste::Picture(src) => return self.insert_pictures(vec![Source::Path(src)]),
+            Paste::Pictures => return self.insert_pictures(sources),
         };
         if slice.blocks.is_empty() || self.paste_into_cells(&slice) {
             return;
@@ -599,6 +603,12 @@ impl State {
 /// Changes whenever any program writes to the clipboard.
 fn clipboard_number() -> u32 {
     unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+}
+
+/// Whether a picture as such is on the clipboard.
+fn clipboard_has_pixels() -> bool {
+    // CF_DIB and CF_DIBV5.
+    [8, 17].iter().any(|format| unsafe { windows::Win32::System::DataExchange::IsClipboardFormatAvailable(*format) }.is_ok())
 }
 
 /// Handles a pressed key; returns whether the editor used it.
@@ -1049,7 +1059,11 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
         let (x, y) = if kind == 4 { (x, y) } else { (x / state.zoom(), y / state.zoom()) };
         state.pointer = (x, y);
         if kind == 5 {
-            state.edit_link(&ui, x, y);
+            if state.open_picture_menu(&ui, x, y) {
+                refresh(&ui, state);
+            } else {
+                state.edit_link(&ui, x, y);
+            }
             return;
         }
         if let Ok(path) = std::env::var("MDNOTE_DEBUG_POINTER") {
@@ -1137,7 +1151,7 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
             if ui.get_popup().is_empty() {
                 state.hover_row(on_page);
                 state.place_handle(&ui);
-                if let Some(cursor) = state.hover_table(on_page) {
+                if let Some(cursor) = state.hover_picture(on_page).or(state.hover_table(on_page)) {
                     ui.set_page_cursor(cursor);
                 }
                 if let Some((x, y)) = on_page {
@@ -1154,10 +1168,15 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
             ui.window().request_redraw();
             return;
         }
+        if (kind == 1 || kind == 2) && (state.drag_picture(x, kind == 2) || state.picture_held(&ui, x, y, kind == 2)) {
+            state.dragging = false;
+            ui.window().request_redraw();
+            return;
+        }
         if hit.is_some() && !state.dragging {
             return;
         }
-        if kind == 0 && state.press_table(&ui, x, y) {
+        if kind == 0 && state.composition.is_none() && (state.press_picture(&ui, x, y) || state.press_table(&ui, x, y)) {
             ui.window().request_redraw();
             return;
         }
@@ -1297,6 +1316,7 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
         let free = !ui.get_confirm_visible() && !ui.get_link_open();
         let active = ui.get_editor_focused() && free && !ui.get_settings_active();
         match event {
+            WindowEvent::DroppedFile(path) => pictures::dropped(&ui, path.clone()),
             WindowEvent::RedrawRequested => flush(&ui, state),
             WindowEvent::ModifiersChanged(modifiers) => state.modifiers = modifiers.state(),
             WindowEvent::CloseRequested => {

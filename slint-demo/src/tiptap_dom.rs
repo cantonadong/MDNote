@@ -176,7 +176,31 @@ fn blocks(out: &mut String, parent: ElementRef<'_>) -> usize {
         if is_block(&node) {
             flush(out, &mut run);
             counted(out);
-            block(out, ElementRef::wrap(node).unwrap());
+            let element = ElementRef::wrap(node).unwrap();
+            let is_img = |n: &NodeRef<'_, Node>| ElementRef::wrap(*n).is_some_and(|e| name(e) == "img");
+            let img = element.children().find(is_img).and_then(ElementRef::wrap);
+            match img.filter(|img| name(element) == "p" && !textblock_is_empty_except(element, *img)) {
+                // The old app takes pictures out of paragraphs, which end and begin again there.
+                Some(_) => {
+                    let mut part = Vec::new();
+                    for child in element.children() {
+                        if !is_img(&child) {
+                            part.push(child);
+                            continue;
+                        }
+                        if !part.is_empty() {
+                            paragraph(out, "p", &attrs(element, &[]), part.drain(..));
+                            counted(out);
+                        }
+                        image(out, ElementRef::wrap(child).unwrap());
+                        counted(out);
+                    }
+                    if !part.is_empty() {
+                        paragraph(out, "p", &attrs(element, &[]), part.into_iter());
+                    }
+                }
+                None => block(out, element),
+            }
             counted(out);
         } else if ElementRef::wrap(node).is_some_and(|e| name(e) == "img") {
             flush(out, &mut run);
@@ -577,7 +601,7 @@ fn table(out: &mut String, element: ElementRef<'_>) {
                 attributes.push(("style", format!("text-align: {align};")));
             }
             open_tag(out, name(cell), &attributes);
-            if cell.children().filter_map(ElementRef::wrap).any(|c| BLOCK.contains(&name(c))) {
+            if cell.children().filter_map(ElementRef::wrap).any(|c| BLOCK.contains(&name(c)) || name(c) == "img") {
                 blocks(out, cell);
             } else if textblock_is_empty(cell) {
                 out.push_str("<p>");
@@ -647,14 +671,14 @@ pub fn picture(out: &mut String, picture: &Picture) {
     }
     open_tag(out, "figure", &figure);
     open_tag(out, "span", &frame);
-    out.push_str("<span class=\"image-resize-handle image-resize-left\" data-side=\"left\"></span>");
+
     open_tag(
         out,
         "img",
         &[("src", crate::image_net::image_url(&picture.src)), ("alt", picture.alt.clone())],
     );
     out.push_str("<figcaption data-role=\"missing\">图片已失效</figcaption>");
-    out.push_str("<span class=\"image-resize-handle image-resize-right\" data-side=\"right\"></span>");
+
     out.push_str("</span></figure>");
 }
 

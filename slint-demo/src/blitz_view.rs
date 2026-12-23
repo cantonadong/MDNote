@@ -769,6 +769,36 @@ impl BlitzView {
         !styles.is_empty()
     }
 
+    /// The picture at view coordinates, and whether the point is on what is shown of it.
+    pub fn picture_at(&mut self, x: f32, y: f32) -> Option<(BlockId, bool)> {
+        self.layout();
+        let mut id = self.doc.hit(x, y + self.scroll_y)?.node_id;
+        let mut on = false;
+        loop {
+            let node = self.doc.get_node(id)?;
+            on |= node.data.is_element_with_tag_name(&local_name!("img")) || node.attr(LocalName::from("data-role")) == Some("missing");
+            if node.attr(local_name!("class")).is_some_and(|c| c.split(' ').any(|c| c == "mdnote-image")) {
+                let (block, _) = self.elements.iter().find(|(_, n)| **n == id)?;
+                return Some((*block, on));
+            }
+            id = node.parent?;
+        }
+    }
+
+    /// The frame of a picture.
+    pub fn picture_area(&mut self, id: BlockId) -> Option<Area> {
+        self.layout();
+        self.block(id).filter(|b| matches!(b.kind, Kind::Image(_)))?;
+        let frame = self.children(*self.elements.get(&id)?).first().copied()?;
+        Some(self.element_area(frame))
+    }
+
+    pub fn size_picture(&mut self, id: BlockId, centered: bool, width: f64) {
+        if let Some(figure) = self.elements.get(&id).copied() {
+            self.resize_picture(figure, centered, width);
+        }
+    }
+
     /// Something was loaded for the page.
     pub fn invalidate(&mut self) {
         self.stale = true;

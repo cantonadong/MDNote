@@ -1095,12 +1095,10 @@ impl BaseDocument {
     }
 
     pub(crate) fn resolve_url(&self, raw: &str) -> url::Url {
-        self.url.resolve_relative(raw).unwrap_or_else(|| {
-            panic!(
-                "to be able to resolve {raw} with the base_url: {:?}",
-                *self.url
-            )
-        })
+        // MDNote: a note may hold any address; one that leads nowhere is not worth a crash.
+        self.url
+            .resolve_relative(raw)
+            .unwrap_or_else(|| url::Url::parse("about:invalid").unwrap())
     }
 
     pub fn print_tree(&self) {

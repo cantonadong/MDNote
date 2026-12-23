@@ -76,8 +76,8 @@ struct Chosen {
 enum Press {
     /// The margin beside the text: where, and the block there.
     Margin { at: (f32, f32), block: BlockId, started: bool },
-    /// The handle: the rows it drags.
-    Handle { at: (f32, f32), rows: (BlockId, BlockId), started: bool },
+    /// The handle, or a picture: the rows it drags. Without that, the handle opens its menu.
+    Handle { at: (f32, f32), rows: (BlockId, BlockId), started: bool, menu: bool },
 }
 
 /// How far a selection made with the mouse goes at a time.
@@ -110,6 +110,10 @@ pub struct Overlay {
     /// The selection and text the slash menu has seen.
     seen: Option<(Selection, u64)>,
     pub table: Tabling,
+    /// The picture under the pointer, the one that changes its size, and the one with a menu.
+    pub picture: Option<BlockId>,
+    pub resize: Option<Resize>,
+    pub menu_picture: Option<BlockId>,
 }
 
 impl Default for Overlay {
@@ -128,6 +132,9 @@ impl Default for Overlay {
             origin: None,
             seen: None,
             table: Tabling::default(),
+            picture: None,
+            resize: None,
+            menu_picture: None,
         }
     }
 }
@@ -400,10 +407,10 @@ impl State {
                         (row, row)
                     }
                 };
-                self.over.press = Some(Press::Handle { at: (x, y), rows, started: false });
+                self.over.press = Some(Press::Handle { at: (x, y), rows, started: false, menu: true });
             }
             2 => {
-                let Some(Press::Handle { at, rows, started }) = &mut self.over.press else { return };
+                let Some(Press::Handle { at, rows, started, .. }) = &mut self.over.press else { return };
                 if !*started {
                     if (x - at.0).hypot(y - at.1) < DRAG || rows.0 == BELOW {
                         return;
@@ -415,7 +422,7 @@ impl State {
                 self.moved = true;
             }
             _ => {
-                let Some(Press::Handle { rows, started, .. }) = self.over.press.take() else { return };
+                let Some(Press::Handle { rows, started, menu, .. }) = self.over.press.take() else { return };
                 let drop = self.over.drop.take();
                 self.repaint = true;
                 if started {
@@ -424,12 +431,27 @@ impl State {
                         self.over.chosen = None;
                         self.drop_rows(rows, target, after);
                     }
-                } else if step == 3 {
+                } else if step == 3 && menu {
                     let row = self.handle_row(true).map_or(rows.0, |r| r.0);
                     self.open_block_menu(ui, "block-actions", row);
                 }
             }
         }
+    }
+
+    /// A press on a picture, which may begin to drag it.
+    pub fn hold_row(&mut self, row: BlockId, x: f32, y: f32) {
+        self.over.chosen = None;
+        self.over.press = Some(Press::Handle { at: (x, y), rows: (row, row), started: false, menu: false });
+    }
+
+    /// A picture is held; the pointer moved or let go. Returns whether that is so.
+    pub fn picture_held(&mut self, ui: &BlitzWindow, x: f32, y: f32, done: bool) -> bool {
+        let held = matches!(self.over.press, Some(Press::Handle { menu: false, .. }));
+        if held {
+            self.handle_event(ui, if done { 3 } else { 2 }, x, y);
+        }
+        held
     }
 
     fn within(&self, row: BlockId, chosen: &Chosen) -> bool {
@@ -499,6 +521,7 @@ impl State {
         self.over.menu = None;
         self.over.hover = None;
         self.over.colors = None;
+        self.over.menu_picture = None;
         self.table_menu_closed();
         self.moved = true;
     }
@@ -995,7 +1018,7 @@ impl State {
         // The toolbar.
         let selection = self.document.selection;
         self.place_table(ui);
-        let busy = self.dragging || self.table_held() || self.composition.is_some() || self.over.press.is_some() || self.over.menu.is_some();
+        let busy = self.dragging || self.table_held() || self.over.resize.is_some() || self.composition.is_some() || self.over.press.is_some() || self.over.menu.is_some();
         let mut toolbar = None;
         if focused && !busy && !selection.collapsed() && self.foreign.is_none() && ui.get_popup().is_empty() {
             let span: Vec<_> = self.document.span(selection).iter().map(|(b, from, to)| (b.id, *from, *to)).collect();

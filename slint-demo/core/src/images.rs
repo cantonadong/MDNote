@@ -160,6 +160,13 @@ pub fn save_image_asset_from_data(root: &Path, data: &str, mime: &str) -> io::Re
             .map_err(io::Error::other)?,
     )
 }
+pub fn save_image_bytes(root: &Path, data: &[u8], mime: &str) -> io::Result<String> {
+    store(root, extension(mime), data)
+}
+/// A picture on the web, to be shown.
+pub fn fetch_image(url: &str) -> io::Result<Vec<u8>> {
+    Ok(download(url)?.0)
+}
 pub fn save_document_image(root: &Path, src: &str, mime: &str) -> io::Result<String> {
     if mime.is_empty() {
         save_image_asset_from_path(root, src)

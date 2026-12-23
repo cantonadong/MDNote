@@ -28,6 +28,9 @@ pub fn image_url(raw: &str) -> String {
     if raw.trim().to_ascii_lowercase().starts_with("data:") {
         return raw.trim().to_string();
     }
+    if let Some(url) = url::Url::parse(raw.trim()).ok().filter(|u| ["http", "https"].contains(&u.scheme())) {
+        return url.into();
+    }
     format!(
         "{SCHEME}:{}",
         percent_encoding::utf8_percent_encode(raw, percent_encoding::NON_ALPHANUMERIC)
@@ -87,6 +90,7 @@ pub struct ImageLoader {
     pub failed: Arc<Mutex<Vec<String>>>,
     /// URLs whose bytes reached Blitz; checked once for a decoded image.
     pub delivered: Arc<Mutex<Vec<String>>>,
+    shell: Arc<RedrawShell>,
 }
 
 impl ImageLoader {
@@ -96,6 +100,7 @@ impl ImageLoader {
         let failures = failed.clone();
         let delivered = Arc::new(Mutex::new(Vec::new()));
         let delivered_urls = delivered.clone();
+        let waker = shell.clone();
         // Exits when the loader (and its sender) is dropped with the document.
         std::thread::Builder::new()
             .name("mdnote-images".into())
@@ -145,15 +150,52 @@ impl ImageLoader {
             jobs: Mutex::new(tx),
             failed,
             delivered,
+            shell: waker,
         })
+    }
+
+    /// Pictures on the web come at their own pace, a few at a time, and hold up no others.
+    fn fetch_remote(&self, url: String, handler: Box<dyn NetHandler>) {
+        static WAITING: Mutex<Vec<Remote>> = Mutex::new(Vec::new());
+        static WORKERS: Mutex<usize> = Mutex::new(0);
+        struct Remote(String, Box<dyn NetHandler>, Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<String>>>, Arc<RedrawShell>);
+        WAITING.lock().unwrap().push(Remote(url, handler, self.failed.clone(), self.delivered.clone(), self.shell.clone()));
+        let mut workers = WORKERS.lock().unwrap();
+        if *workers >= 4 {
+            return;
+        }
+        *workers += 1;
+        std::thread::spawn(|| {
+            loop {
+                let next = {
+                    // Both locks, so that nothing is added when this worker has just given up.
+                    let mut workers = WORKERS.lock().unwrap();
+                    let next = WAITING.lock().unwrap().pop();
+                    if next.is_none() {
+                        *workers -= 1;
+                    }
+                    next
+                };
+                let Some(Remote(url, handler, failed, delivered, shell)) = next else { return };
+                match mdnote_core::images::fetch_image(&url) {
+                    Ok(bytes) => {
+                        handler.bytes(url.clone(), Bytes::from(bytes));
+                        delivered.lock().unwrap().push(url);
+                    }
+                    Err(_) => failed.lock().unwrap().push(url),
+                }
+                shell.request_redraw();
+            }
+        });
     }
 }
 
 impl NetProvider for ImageLoader {
     fn fetch(&self, _doc_id: usize, request: Request, handler: Box<dyn NetHandler>) {
         let url = request.url.to_string();
-        // TODO(remote-images): http(s) images need the HTTP client that arrives with WebDAV sync.
-        if url.starts_with(SCHEME) || url.starts_with("data:") {
+        if url.starts_with("http://") || url.starts_with("https://") {
+            self.fetch_remote(url, handler);
+        } else if url.starts_with(SCHEME) || url.starts_with("data:") {
             let _ = self.jobs.lock().unwrap().send(Job { url, handler });
         }
     }

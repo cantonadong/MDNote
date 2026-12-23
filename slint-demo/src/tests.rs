@@ -405,7 +405,7 @@ fn html_blocks_are_written_like_the_old_app() {
 fn what_marks_cannot_hold_is_read_only() {
     for source in [
         "a <kbd>b</kbd>", "<p style=\"text-align: center\">x</p>", "<span class=\"x\">a</span> b",
-        "<span style=\"color: red; font-size: 9px\">a</span> b", "a <!-- c --> b", "a ![](x.png)", "<u><span data-wavy=\"\">a</span></u> b",
+        "<span style=\"color: red; font-size: 9px\">a</span> b", "a <!-- c --> b", "a **![](x.png)**", "<u><span data-wavy=\"\">a</span></u> b",
         "<h2 id=\"x\">a</h2>", "a <br class=\"x\"> b", "<mark data-color=\"red\" style=\"background-color: blue\">a</mark> b",
         "<strong title=\"t\">a</strong> b", "a [](http://x.y) b", "a <u></u> b",
     ] {
@@ -817,6 +817,42 @@ fn incremental_layout_of_nested_blocks() {
 #[test]
 fn incremental_layout_of_nested_blocks_2() {
     incremental(NESTED, 102);
+}
+
+/// Pictures among text are blocks, as the old app has them, and the text around can be edited.
+#[test]
+fn pictures_in_paragraphs() {
+    let picture = |src: &str| format!("Image(Picture {{ src: \"{src}\", alt: \"\", centered: false, width: 100.0 }}) \n");
+    for (source, expected) in [
+        ("前 ![](a.png) 后\n", format!("Paragraph 前\n{}Paragraph 后\n", picture("a.png"))),
+        ("![](a.png)\n后", format!("{}Paragraph 后\n", picture("a.png"))),
+        ("![](a.png)\n![](b.png)\n\n尾", format!("{}Paragraph \n{}Paragraph 尾\n", picture("a.png"), picture("b.png"))),
+        ("- 甲 ![](a.png) 乙", format!("Bullet {{ tight: true }} \n Item \n  Paragraph 甲\n  {}  Paragraph 乙\n", picture("a.png"))),
+        (
+            "| x |\n| --- |\n| 甲 ![](a.png) |",
+            format!(
+                "Table {{ header_row: false, header_column: false, index: false }} \n Row \n  Cell(H) \n   Paragraph x\n Row \n  Cell(D) \n   Paragraph 甲\n   {}",
+                picture("a.png")
+            ),
+        ),
+    ] {
+        let document = Document::parse(source.into());
+        let cells = |s: String| s.lines().map(|l| match l.find("Cell(") {
+            Some(at) => format!("{}Cell({}) \n", &l[..at], if l.contains("header: true") { "H" } else { "D" }),
+            None => format!("{l}\n"),
+        }).collect::<String>();
+        assert_eq!(cells(outline(&document.blocks)), expected, "{source}");
+        assert_eq!(serialize(&document).unwrap(), source);
+        let texts: Vec<_> = leaves(&document.blocks).iter().filter(|b| b.kind.is_text()).map(|b| b.id).collect();
+        for id in texts {
+            let mut document = Document::parse(source.into());
+            let revision = document.replace(Selection::caret(id, 0), "新", &Marks::default()).unwrap();
+            document.commit(revision, false);
+            let saved = serialize(&document).unwrap();
+            let loose = |d: &Document| outline(&d.blocks).replace("tight: true", "tight: false");
+            assert_eq!(loose(&Document::parse(saved.clone())), loose(&document), "{saved}");
+        }
+    }
 }
 
 /// Text in cells is not broken where the column is as wide as the text.

@@ -1909,7 +1909,7 @@ pub(super) fn with_window(then: impl FnOnce(&BlitzWindow)) {
 }
 
 /// Shows a system dialog from a thread of its own; the window takes no input meanwhile.
-fn dialog<T: Send + 'static>(
+pub(super) fn dialog<T: Send + 'static>(
     show: impl FnOnce() -> T + Send + 'static,
     then: impl FnOnce(&BlitzWindow, &mut State, T) + Send + 'static,
 ) {
@@ -1985,6 +1985,7 @@ pub(super) fn connect(ui: &BlitzWindow, state: &Rc<RefCell<State>>) {
             state.handle_event(ui, step, (x - ui.get_area_x()) / zoom, (y - ui.get_area_y()) / zoom);
         });
     });
+    ui.on_image_command(|command| with_app(|ui, state| state.picture_command(ui, &command)));
     ui.on_table_command(|command| with_app(|ui, state| state.table_command(ui, &command)));
     ui.on_cell_menu_hovered(|over| with_app(|_, state| state.hover_cell_menu(over)));
     ui.on_table_scrolled(|offset| with_app(|_, state| state.scroll_table(offset)));
