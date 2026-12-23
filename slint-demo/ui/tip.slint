@@ -41,7 +41,7 @@ export global Tips {
 export component HintArea inherits TouchArea {
     in property <string> hint;
     changed has-hover => {
-        if self.has-hover && root.hint != "" {
+        if self.has-hover && !self.pressed && root.hint != "" {
             Tips.ask(root.hint, self.absolute-position.x, self.absolute-position.y,
                 self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
         } else {
