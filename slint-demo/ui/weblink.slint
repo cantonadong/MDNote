@@ -64,6 +64,8 @@ export component WebLinkDialog inherits Rectangle {
                 color: Theme.text-primary;
                 font-size: 14px;
                 font-weight: 600;
+                height: Theme.text-height(14px) + 2px;
+                vertical-alignment: top;
             }
 
             VerticalLayout {
@@ -73,6 +75,7 @@ export component WebLinkDialog inherits Rectangle {
                     text: Texts.get("weblink.url", Texts.language);
                     color: Theme.text-secondary;
                     font-size: 12.5px;
+                    height: Theme.text-height(12.5px);
                 }
                 url-field := AppInput {
                     text <=> root.url;
@@ -95,6 +98,7 @@ export component WebLinkDialog inherits Rectangle {
                     text: Texts.get("weblink.text", Texts.language);
                     color: Theme.text-secondary;
                     font-size: 12.5px;
+                    height: Theme.text-height(12.5px);
                 }
                 AppInput {
                     text <=> root.text;
@@ -108,9 +112,9 @@ export component WebLinkDialog inherits Rectangle {
 
             HorizontalLayout {
                 spacing: 8px;
-                padding-top: 4px;
 
                 if root.editing: AppButton {
+                    horizontal-stretch: 0;
                     text: Texts.get("weblink.unlink", Texts.language);
                     variant: 3;
                     clicked => { root.unlink(); }
@@ -119,11 +123,13 @@ export component WebLinkDialog inherits Rectangle {
                 Rectangle { horizontal-stretch: 1; }
 
                 AppButton {
+                    horizontal-stretch: 0;
                     text: Texts.get("weblink.cancel", Texts.language);
                     variant: 0;
                     clicked => { root.cancel(); }
                 }
                 AppButton {
+                    horizontal-stretch: 0;
                     text: Texts.get(root.editing ? "weblink.save" : "weblink.insert", Texts.language);
                     variant: 1;
                     clicked => { root.submit(root.url, root.text); }
