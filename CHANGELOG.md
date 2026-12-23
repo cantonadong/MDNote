@@ -2,9 +2,11 @@
 
 ## 3.0 — 2026-12-24
 
-- 用 Rust 重写，不再使用 WebView：打开笔记约占 33–39 MB 内存（2.5 约 351 MB）。
+- 用 Rust 重写，不再使用 WebView：打开笔记约占 33–60 MB 内存（2.5 约 351 MB）。
 - 沿用 2.5 的笔记、配置、历史副本和同步记录。
-- 已知差异见 docs/superpowers/plans/2026-11-10-rust-slint-rewrite.md。
+- 取消输入法组合、删除未保存的笔记、同步中途关窗，都不再丢内容。
+- 打印先显示预览。
+- 其余已知差异见 docs/superpowers/plans/2026-11-10-rust-slint-rewrite.md。
 
 ## 2.3 — 2026-10-20
 

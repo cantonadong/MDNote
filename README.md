@@ -165,6 +165,8 @@ The app is written in Rust, with Slint for the window and Blitz for the document
 WebView. The source is in `mdnote`; `mdnote/old` holds three files of the 2.5 frontend: the build
 takes the editor's styles from them, and tests the texts.
 
+Made with [Slint](https://slint.dev).
+
 ## License
 
 MIT
