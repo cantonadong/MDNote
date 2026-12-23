@@ -11,9 +11,9 @@ use std::sync::Arc;
 
 type Edit = Result<Revision, ReadOnly>;
 
-struct Draft<'a> {
+pub(crate) struct Draft<'a> {
     document: &'a Document,
-    blocks: Nodes,
+    pub(crate) blocks: Nodes,
 }
 
 fn joinable(a: &Block, b: &Block) -> bool {
@@ -38,23 +38,23 @@ pub fn sound(block: &Block) -> bool {
 }
 
 impl<'a> Draft<'a> {
-    fn new(document: &'a Document) -> Self {
+    pub(crate) fn new(document: &'a Document) -> Self {
         Self { document, blocks: document.blocks.clone() }
     }
 
-    fn block(&self, kind: Kind, text: Rich, children: Nodes) -> Arc<Block> {
+    pub(crate) fn block(&self, kind: Kind, text: Rich, children: Nodes) -> Arc<Block> {
         self.document.block(kind, text, children)
     }
 
-    fn paragraph(&self, text: Rich) -> Arc<Block> {
+    pub(crate) fn paragraph(&self, text: Rich) -> Arc<Block> {
         self.block(Kind::Paragraph, text, Vec::new())
     }
 
-    fn path(&self, id: BlockId) -> Result<Vec<usize>, ReadOnly> {
+    pub(crate) fn path(&self, id: BlockId) -> Result<Vec<usize>, ReadOnly> {
         find(&self.blocks, id).ok_or(ReadOnly)
     }
 
-    fn get(&self, path: &[usize]) -> &Block {
+    pub(crate) fn get(&self, path: &[usize]) -> &Block {
         at(&self.blocks, path)
     }
 
@@ -63,7 +63,7 @@ impl<'a> Draft<'a> {
         (!path.is_empty()).then(|| &self.get(path).kind)
     }
 
-    fn edit(&mut self, path: &[usize]) -> &mut Block {
+    pub(crate) fn edit(&mut self, path: &[usize]) -> &mut Block {
         let mut block = Arc::make_mut(&mut self.blocks[path[0]]);
         block.source = None;
         for i in &path[1..] {
@@ -72,23 +72,23 @@ impl<'a> Draft<'a> {
         block
     }
 
-    fn children(&mut self, path: &[usize]) -> &mut Nodes {
+    pub(crate) fn children(&mut self, path: &[usize]) -> &mut Nodes {
         if path.is_empty() { &mut self.blocks } else { &mut self.edit(path).children }
     }
 
-    fn remove(&mut self, path: &[usize]) -> Arc<Block> {
+    pub(crate) fn remove(&mut self, path: &[usize]) -> Arc<Block> {
         let (last, parent) = path.split_last().unwrap();
         self.children(parent).remove(*last)
     }
 
     /// Puts `blocks` in front of what is at `path` now.
-    fn insert(&mut self, path: &[usize], blocks: impl IntoIterator<Item = Arc<Block>>) {
+    pub(crate) fn insert(&mut self, path: &[usize], blocks: impl IntoIterator<Item = Arc<Block>>) {
         let (last, parent) = path.split_last().unwrap();
         self.children(parent).splice(*last..*last, blocks);
     }
 
     /// Both ends in document order, offsets kept inside the text.
-    fn ordered(&self, selection: Selection) -> Result<(Pos, Pos), ReadOnly> {
+    pub(crate) fn ordered(&self, selection: Selection) -> Result<(Pos, Pos), ReadOnly> {
         let leaves = leaves(&self.blocks);
         let resolve = |pos: Pos| {
             let index = leaves.iter().position(|b| b.id == pos.block).ok_or(ReadOnly)?;
@@ -116,7 +116,7 @@ impl<'a> Draft<'a> {
     }
 
     /// Where the caret goes when its block is gone: the next leaf, else the one before.
-    fn near(&self, before: Option<BlockId>, after: Option<BlockId>) -> Option<Pos> {
+    pub(crate) fn near(&self, before: Option<BlockId>, after: Option<BlockId>) -> Option<Pos> {
         if let Some(block) = after.filter(|id| find(&self.blocks, *id).is_some()) {
             return Some(Pos { block, offset: 0 });
         }
@@ -585,8 +585,10 @@ impl<'a> Draft<'a> {
         }
         let mut i = 1;
         while i < nodes.len() {
-            let untouched = nodes[i - 1].source.is_some() && nodes[i].source.is_some();
-            if !untouched && joinable(&nodes[i - 1], &nodes[i]) {
+            // Lists that were next to each other in the file are two lists there.
+            let index = |i: usize| nodes[i].source.as_ref().map(|s| s.index);
+            let before = index(i - 1).is_some_and(|a| index(i) == Some(a + 1));
+            if !before && joinable(&nodes[i - 1], &nodes[i]) {
                 let second = nodes.remove(i);
                 let first = Arc::make_mut(&mut nodes[i - 1]);
                 first.source = None;
@@ -598,7 +600,7 @@ impl<'a> Draft<'a> {
         }
     }
 
-    fn finish(mut self, after: Selection) -> Revision {
+    pub(crate) fn finish(mut self, after: Selection) -> Revision {
         let mut blocks = std::mem::take(&mut self.blocks);
         self.repair(&mut blocks);
         if blocks.is_empty() {
@@ -633,13 +635,13 @@ impl<'a> Draft<'a> {
         Revision { splices, before: self.document.selection, after }
     }
 
-    fn caret(self, pos: Pos) -> Revision {
+    pub(crate) fn caret(self, pos: Pos) -> Revision {
         self.finish(Selection { anchor: pos, focus: pos })
     }
 }
 
 impl Document {
-    fn unchanged(&self, after: Selection) -> Revision {
+    pub(crate) fn unchanged(&self, after: Selection) -> Revision {
         Revision { splices: Vec::new(), before: self.selection, after }
     }
 

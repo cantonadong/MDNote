@@ -9,7 +9,7 @@ use crate::{
 use std::path::Path;
 
 /// Every kind of block the notes have, editable or not.
-const SAMPLE: &str = r##"# 标题 1
+pub const SAMPLE: &str = r##"# 标题 1
 
 <p data-mdnote-empty="true"></p>
 
@@ -78,7 +78,7 @@ Setext
 "##;
 
 /// Containers in containers, as the old app writes them.
-const NESTED: &str = r##"- 一
+pub const NESTED: &str = r##"- 一
   - 二
     - 三
 
@@ -134,23 +134,23 @@ const NESTED: &str = r##"- 一
 "##;
 
 /// xorshift; the seed is in the failure message.
-struct Random(u64);
+pub struct Random(pub u64);
 
 impl Random {
-    fn below(&mut self, n: usize) -> usize {
+    pub fn below(&mut self, n: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         (self.0 % n.max(1) as u64) as usize
     }
 
-    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+    pub fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
         &items[self.below(items.len())]
     }
 }
 
 /// MDNOTE_TEST_ROUNDS multiplies the random tests for a longer search.
-fn rounds() -> usize {
+pub fn rounds() -> usize {
     std::env::var("MDNOTE_TEST_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
 }
 
@@ -337,7 +337,7 @@ fn unedited_files_keep_every_byte() {
 }
 
 /// Kinds and texts of a tree, indented by depth.
-fn outline(blocks: &Nodes) -> String {
+pub fn outline(blocks: &Nodes) -> String {
     fn write(blocks: &Nodes, depth: usize, out: &mut String) {
         for block in blocks {
             out.push_str(&format!("{}{:?} {}\n", " ".repeat(depth), block.kind, block.text.text().replace('\n', "⏎")));

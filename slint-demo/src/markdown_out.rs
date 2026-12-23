@@ -21,10 +21,14 @@ enum Mode {
 
 pub fn serialize(document: &Document) -> Result<String, String> {
     // Blocks can influence each other in ways one alone does not show; as HTML they do not.
-    write_all(document, false).or_else(|_| write_all(document, true))
+    // Nor do untouched ones always survive new neighbours: a list runs into the next one.
+    let attempts = [(true, false), (false, true), (true, true)];
+    let first = write_all(document, false, false);
+    attempts.iter().fold(first, |result, (html, rewrite)| result.or_else(|_| write_all(document, *html, *rewrite)))
 }
 
-fn write_all(document: &Document, html: bool) -> Result<String, String> {
+/// With `rewrite`, blocks that have come to stand next to others are written anew as well.
+fn write_all(document: &Document, html: bool, rewrite: bool) -> Result<String, String> {
     let newline = match document.saved.find('\n') {
         Some(i) if document.saved[..i].ends_with('\r') => "\r\n",
         _ => "\n",
@@ -33,11 +37,20 @@ fn write_all(document: &Document, html: bool) -> Result<String, String> {
     let mut previous: Option<(&Block, usize)> = None;
     let mut untouched = true;
     let index = |block: &Block| block.source.as_ref().map(|s| s.index);
+    let blocks = &document.blocks;
+    let moved = |i: usize| match i {
+        0 => index(&blocks[0]) != Some(0),
+        _ => index(&blocks[i - 1]).is_none_or(|p| index(&blocks[i]) != Some(p + 1)),
+    };
+    let fresh: Vec<bool> = (0..blocks.len())
+        .map(|i| {
+            let block = &blocks[i];
+            let apart = || moved(i) || (i + 1 < blocks.len() && moved(i + 1));
+            block.source.is_none() || (rewrite && block.editable() && apart())
+        })
+        .collect();
     for (i, block) in document.blocks.iter().enumerate() {
-        let follows = match previous {
-            None => index(block) == Some(0),
-            Some((previous, _)) => index(previous).is_some_and(|p| index(block) == Some(p + 1)),
-        };
+        let follows = !moved(i) && !fresh[i] && (i == 0 || !fresh[i - 1]);
         untouched &= follows;
         if !follows && i > 0 {
             while !blank_line_end(&out) {
@@ -46,19 +59,19 @@ fn write_all(document: &Document, html: bool) -> Result<String, String> {
         }
         let start = out.len();
         match &block.source {
-            Some(source) => {
+            Some(source) if !fresh[i] => {
                 if follows {
                     out.push_str(&source.prefix);
                 }
                 out.push_str(&source.text);
             }
-            None => {
+            _ => {
                 // Two lists in a row are only two if their markers differ.
                 let mut taken = Vec::new();
                 if let Some((previous, start)) = previous {
                     taken.extend(marker(previous, &out[start..]).filter(|_| family(previous) == family(block)));
                 }
-                if let Some(next) = document.blocks.get(i + 1).filter(|n| family(n) == family(block)) {
+                if let Some(next) = blocks.get(i + 1).filter(|n| !fresh[i + 1] && family(n) == family(block)) {
                     taken.extend(next.source.as_ref().and_then(|s| marker(next, &s.text)));
                 }
                 let text = emit(block, &taken, html).ok_or_else(|| {
@@ -73,13 +86,13 @@ fn write_all(document: &Document, html: bool) -> Result<String, String> {
     let last = previous.and_then(|(block, _)| index(block));
     if last.is_some_and(|i| i + 1 == document.count) {
         out.push_str(&document.tail);
-        if untouched {
+        if untouched && !rewrite {
             return Ok(out);
         }
     } else if document.saved.ends_with('\n') && !out.ends_with('\n') {
         out.push_str(newline);
     }
-    verify(document, &out)?;
+    verify(document, &out, &fresh)?;
     Ok(out)
 }
 
@@ -114,12 +127,12 @@ fn marker(block: &Block, text: &str) -> Option<char> {
 }
 
 /// Reads the result back: same blocks, same content, untouched ones shown exactly as before.
-fn verify(document: &Document, out: &str) -> Result<(), String> {
+fn verify(document: &Document, out: &str, fresh: &[bool]) -> Result<(), String> {
     let (pieces, _) = split(&out[document.head.len()..]);
     let same = pieces.len() == document.blocks.len()
-        && pieces.iter().zip(&document.blocks).all(|(piece, block)| match &block.source {
-            Some(source) => piece.text.trim() == source.text.trim() && alike(&piece.block, block),
-            None => alike(&normalized(&piece.block), &normalized(block)),
+        && pieces.iter().zip(&document.blocks).zip(fresh).all(|((piece, block), fresh)| match &block.source {
+            Some(source) if !fresh => piece.text.trim() == source.text.trim() && alike(&piece.block, block),
+            _ => alike(&normalized(&piece.block), &normalized(block)),
         });
     if same { Ok(()) } else { Err("保存前校验不一致，已阻止写入".into()) }
 }
@@ -312,7 +325,9 @@ fn stored(block: &Block, outermost: bool, clean: fn(&Rich) -> Rich) -> String {
                 .as_deref()
                 .map(|l| format!(" class=\"language-{}\"", tiptap_dom::escape_attr(l)))
                 .unwrap_or_default();
-            format!("<pre><code{class}>{}</code></pre>", text.replace('\n', "&#10;"))
+            // Reading takes one line break off the end.
+            let end = if text.ends_with('\n') { "&#10;" } else { "" };
+            format!("<pre><code{class}>{}{end}</code></pre>", text.replace('\n', "&#10;"))
         }
         Kind::Summary => format!("<summary>{}</summary>", text.html(None)),
         Kind::Toggle(open) => wrap(if *open { "<details open=\"\">" } else { "<details>" }, "</details>", inside()),
