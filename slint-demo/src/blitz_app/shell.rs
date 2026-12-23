@@ -247,7 +247,13 @@ impl Shell {
         let system = system_language();
         let read = config::load_settings(&config);
         let mut trouble = read.as_ref().err().map(ToString::to_string);
-        let settings = allowed(read.unwrap_or_default());
+        let read = read.unwrap_or_default();
+        let wanted = read.root_dir.clone();
+        let settings = allowed(read);
+        if settings.root_dir != wanted {
+            // Its drive may only be away: what was open must not be forgotten.
+            trouble = Some(format!("{wanted}: {READ_ONLY_COPY}"));
+        }
         if !settings.root_dir.is_empty() {
             // Moves the pictures of old versions.
             if let Err(error) = config::get_settings(&config, Lang::resolve("system", &system)) {
@@ -586,9 +592,10 @@ impl State {
 
     /// Shows a tab's note from the start.
     pub fn activate(&mut self, id: u64) {
-        if id == self.shell.active {
+        if id == self.shell.active || !self.shell.tabs.iter().any(|t| t.id == id) {
             return;
         }
+        self.compare();
         let Some(tab) = self.shell.tab_mut(id) else { return };
         let next = tab.parked.take().unwrap_or_else(|| Document::parse(std::mem::take(&mut tab.text)));
         let document = std::mem::replace(&mut self.document, next);
@@ -659,8 +666,8 @@ impl State {
         }
     }
 
-    /// Outline and word count, and whether the document is again what was saved.
-    fn derive(&mut self) {
+    /// Whether the active document is again what was saved.
+    fn compare(&mut self) {
         if self.document.dirty() {
             let blank = self.shell.path().is_none() && self.document.saved.is_empty();
             let same = |now: &String| *now == self.document.saved || (blank && now.trim().is_empty());
@@ -669,6 +676,11 @@ impl State {
                 self.document.mark_saved(saved, state);
             }
         }
+    }
+
+    /// Outline and word count, and whether the document is again what was saved.
+    fn derive(&mut self) {
+        self.compare();
         with_window(|ui| {
             let leaves = leaves(&self.document.blocks);
             let whole: Vec<String> = leaves.iter().map(|l| l.text.plain()).collect();
@@ -880,6 +892,7 @@ impl State {
 
     /// Closes tabs, asking about each that has something to lose.
     pub fn close(&mut self, mut ids: Vec<u64>) {
+        self.compare();
         while !ids.is_empty() {
             let id = ids.remove(0);
             let Some(tab) = self.shell.tab_mut(id) else { continue };
@@ -938,7 +951,9 @@ impl State {
 
     /// Saves before going on, once whatever is being saved already is.
     fn save_now(&mut self, id: u64) -> bool {
-        self.wait();
+        if !self.wait() {
+            return false;
+        }
         let Some(path) = self.shell.tabs.iter().find(|t| t.id == id).and_then(|t| t.path.clone()) else { return false };
         let result = self.content(id).and_then(|(content, expected, state)| {
             if !may_write(&path) {
@@ -964,14 +979,20 @@ impl State {
     }
 
     /// Until all work with notes that was begun is done, saves included.
-    fn wait(&mut self) {
+    /// False, and said so, if that takes too long: nothing is known about those saves then.
+    fn wait(&mut self) -> bool {
         let (done, wait) = mpsc::channel();
         let _ = self.shell.jobs.send(Box::new(move || {
             let _ = done.send(());
         }));
-        let _ = wait.recv_timeout(Duration::from_secs(20));
+        let done = wait.recv_timeout(Duration::from_secs(20)).is_ok();
         let ids: Vec<u64> = self.shell.tabs.iter().map(|t| t.id).collect();
         ids.into_iter().for_each(|id| self.settle(id));
+        if !done {
+            let message = self.shell.lang.pick("保存还没有完成，请稍后再试。", "Saving is not done yet. Try again in a moment.");
+            self.shell.say(message);
+        }
+        done
     }
 
     /// Saves everything that has a file and asks about what has none; whether the window may close.
@@ -979,7 +1000,10 @@ impl State {
         if self.shell.asking.is_some() {
             return false;
         }
-        self.wait();
+        if !self.wait() {
+            return false;
+        }
+        self.compare();
         let dirty: Vec<u64> = self.shell.tabs.iter().filter(|t| t.path.is_some()).map(|t| t.id).filter(|id| self.dirty(*id)).collect();
         let mut all = true;
         for id in dirty {
@@ -1000,8 +1024,9 @@ impl State {
             self.close(unnamed);
             return false;
         }
-        self.wait();
-        true
+        // Whatever the last round began or failed to save keeps the window open.
+        let ids: Vec<u64> = self.shell.tabs.iter().filter(|t| t.path.is_some()).map(|t| t.id).collect();
+        self.wait() && self.shell.tabs.iter().all(|t| t.saving.is_none()) && !ids.into_iter().any(|id| self.dirty(id))
     }
 
     pub fn before_exit(&self, ui: &BlitzWindow) {
@@ -1072,7 +1097,9 @@ impl State {
         if name == file_name(path) {
             return;
         }
-        self.wait();
+        if !self.wait() {
+            return;
+        }
         match workspace::rename_entry(&root, path, &name) {
             Ok(to) => self.relocated(path, &to),
             Err(error) => self.shell.fail("toast.renameFailed", error),
@@ -1081,7 +1108,9 @@ impl State {
 
     fn relocate(&mut self, path: &Path, dir: &Path) {
         let Some(root) = self.shell.root() else { return };
-        self.wait();
+        if !self.wait() {
+            return;
+        }
         match workspace::move_entry(&root, path, dir) {
             Ok(to) => {
                 self.relocated(path, &to);
@@ -1143,7 +1172,9 @@ impl State {
 
     fn delete(&mut self, path: &Path, folder: bool) {
         let Some(root) = self.shell.root() else { return };
-        self.wait();
+        if !self.wait() {
+            return;
+        }
         if let Err(error) = workspace::delete_entry(&root, path) {
             return self.shell.fail("toast.deleteFailed", error);
         }
@@ -1259,10 +1290,12 @@ impl State {
             let message = lang.pick("正在同步，请在同步完成后再试。", "A sync is running. Try again when it is done.");
             return self.shell.say(message);
         }
+        if !self.wait() {
+            return;
+        }
         self.shell.sync.held = true;
         let old = self.shell.root();
         let (from, manifest) = (old.clone(), self.shell.data.join("syncstate.json"));
-        self.wait();
         dialog(
             move || {
                 let kind = if migrate { workspace::Dialog::Migration } else { workspace::Dialog::Root };
@@ -1287,6 +1320,7 @@ impl State {
                 match result {
                     Ok(Some(settings)) => {
                         app.shell.settings = settings;
+                        app.shell.keep_session = false;
                         if let Some((old, new)) = old.zip(app.shell.root()).filter(|(old, new)| migrate && old != new) {
                             for tab in &mut app.shell.tabs {
                                 if let Some(path) = tab.path.as_deref().and_then(|p| moved(p, &old, &new)) {

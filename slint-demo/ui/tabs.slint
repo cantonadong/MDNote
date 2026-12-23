@@ -237,7 +237,9 @@ export component TabBar inherits Rectangle {
                                     root.is-dragging = true;
                                 }
                                 if root.is-dragging {
-                                    root.drag-x = self.mouse-y >= 0px && self.mouse-y < self.height ? parent.x + self.mouse-x : -1px;
+                                    root.drag-x = self.mouse-y >= 0px && self.mouse-y < self.height
+                                        && parent.x + self.mouse-x + tabs-scroll.content-x >= 0px
+                                        && parent.x + self.mouse-x + tabs-scroll.content-x < tabs-scroll.width ? parent.x + self.mouse-x : -1px;
                                 }
                             }
                         }
