@@ -34,6 +34,8 @@ pub struct Content<'a, T> {
     pub index_label: &'a str,
     pub text: &'a dyn Fn(&str) -> T,
     pub equal: &'a dyn Fn(&T, &T) -> bool,
+    /// The content of a cell of the index column with this label; None if it stays as it is.
+    pub labelled: &'a dyn Fn(&T, &str) -> Option<T>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -358,11 +360,11 @@ impl<T: Clone + Default> Table<T> {
             cell.header = y == 0;
             if self.show_index_column && r.left == 0 {
                 let value = if self.show_header_row && y == 0 {
-                    (content.text)(content.index_label)
+                    content.index_label.to_owned()
                 } else {
-                    (content.text)(&(y + usize::from(!self.show_header_row)).to_string())
+                    (y + usize::from(!self.show_header_row)).to_string()
                 };
-                if !(content.equal)(&cell.content, &value) {
+                if let Some(value) = (content.labelled)(&cell.content, &value) {
                     cell.content = value;
                     changed = true;
                 }
@@ -1128,7 +1130,7 @@ pub fn visible_table_width(width: f64, padding_left: f64, padding_right: f64, wi
 mod tests {
     use super::*;
 
-    const CTX: Content<String> = Content { index_label: "序", text: &str::to_owned, equal: &String::eq };
+    const CTX: Content<String> = Content { index_label: "序", text: &str::to_owned, equal: &String::eq, labelled: &|old, label| (old != label).then(|| label.to_owned()) };
     const MID: Rect = Rect::new(1, 1, 3, 3);
 
     fn empty(v: &String) -> bool {

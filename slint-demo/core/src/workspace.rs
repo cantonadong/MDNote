@@ -34,7 +34,9 @@ pub fn effective_root(s: &Settings, lang: Lang) -> io::Result<PathBuf> {
     Ok(parent.join("MDNote"))
 }
 pub(crate) fn markdown(p: &Path) -> bool {
-    p.extension().is_some_and(|s| s.eq_ignore_ascii_case("md"))
+    // Path::extension finds none in ".md".
+    let name = p.file_name().unwrap_or_default().as_encoded_bytes();
+    name.len() >= 3 && name[name.len() - 3..].eq_ignore_ascii_case(b".md")
 }
 fn valid_name(name: &str) -> io::Result<()> {
     let stem = name
@@ -247,8 +249,11 @@ fn copy_whole(src: &Path, dst: &Path) -> io::Result<()> {
     if dst.try_exists()? {
         return Err(io::ErrorKind::AlreadyExists.into());
     }
-    copy_tree(src, dst).and_then(|()| same_tree(src, dst)).inspect_err(|_| {
-        let _ = remove(dst);
+    // Under a name of its own until it is complete, so that only what was made here is removed.
+    let name = dst.file_name().unwrap_or_default().to_string_lossy();
+    let part = dst.with_file_name(format!("{name}.{}.part", config::random_hex::<8>()?));
+    copy_tree(src, &part).and_then(|()| same_tree(src, &part)).and_then(|()| move_new(&part, dst)).inspect_err(|_| {
+        let _ = remove(&part);
     })
 }
 // Never recursively discard changes made during a cross-volume copy.
@@ -296,18 +301,15 @@ fn change(root: &Path, src: &Path, dst: Option<&Path>) -> io::Result<()> {
     let original = icons::load(root)?;
     let mut state = original.clone();
     state.update(&old, new.as_deref());
-    let mut reg = links::load(root)?;
+    // A deleted note keeps its id, for when it is restored.
+    let mut reg = if dst.is_some() { links::load(root)? } else { Default::default() };
     let mut changed = false;
-    reg.retain(|_, p| {
+    for p in reg.values_mut() {
         if let Some(mapped) = remap(p, &old, new.as_deref()) {
             changed |= *p != mapped;
             *p = mapped;
-            true
-        } else {
-            changed = true;
-            false
         }
-    });
+    }
     if let Some(dst) = dst {
         relocate(src, dst)?
     } else {
@@ -421,7 +423,7 @@ pub fn migrate_root_dir(config: &Path, parent: &Path, lang: Lang) -> io::Result<
             s.root_dir = parent.to_string_lossy().into_owned()
         }) {
             if copied {
-                remove(&new)?
+                let _ = remove_copied(&new, &old);
             } else if exists {
                 relocate(&new, &old)?
             }
@@ -625,7 +627,7 @@ mod tests {
         );
         assert_eq!(entries[1].emoji, "📚");
         delete_entry(&root, &file)?;
-        assert!(links::resolve_link_id(&root, &id).is_err());
+        assert_eq!(links::resolve_link_id(&root, &id)?, file);
         assert!(icons::load(&root)?.icons.is_empty());
         assert_eq!(icons::get_recent_file_emojis(&root)?, ["📚"]);
         fs::remove_dir_all(root)
@@ -634,15 +636,22 @@ mod tests {
     fn damaged_registry_preserved() -> io::Result<()> {
         let root = temp();
         let p = create_entry(&root, &root, "a.md", false)?.path;
-        for name in [".mdnote-links.json", ".mdnote-icons.json"] {
-            let file = root.join(name);
-            fs::write(&file, "{")?;
-            assert!(rename_entry(&root, &p, "b.md").is_err());
-            assert!(p.exists());
-            assert_eq!(fs::read_to_string(&file)?, "{");
-            assert_eq!(list_dir(&root, &root)?.len(), 1);
-            fs::remove_file(file)?;
-        }
+        let file = root.join(".mdnote-icons.json");
+        fs::write(&file, "{")?;
+        assert!(rename_entry(&root, &p, "b.md").is_err());
+        assert!(p.exists());
+        assert_eq!(fs::read_to_string(&file)?, "{");
+        assert_eq!(list_dir(&root, &root)?.len(), 1);
+        fs::remove_file(file)?;
+        // Links go on with new ids; the damaged file is kept aside.
+        let file = root.join(".mdnote-links.json");
+        fs::write(&file, "{")?;
+        let p = rename_entry(&root, &p, "b.md")?;
+        assert_eq!(fs::read_to_string(&file)?, "{");
+        let id = links::ensure_link_id(&root, &p)?;
+        assert_eq!(links::resolve_link_id(&root, &id)?, p);
+        assert_eq!(fs::read_to_string(root.join(".mdnote-links.json.bak"))?, "{");
+        assert!(markdown(&root.join(".md")) && !markdown(&root.join("md")));
         fs::remove_dir_all(root)
     }
     #[test]

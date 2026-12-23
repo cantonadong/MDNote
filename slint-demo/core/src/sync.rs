@@ -94,6 +94,15 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+/// The name as Windows compares it: letter by letter, so `ß` is not `SS`.
+fn folded(rel: &str) -> String {
+    let one = |c: char| {
+        let mut upper = c.to_uppercase();
+        if upper.len() == 1 { upper.next().unwrap_or(c) } else { c }
+    };
+    rel.chars().map(one).collect()
+}
+
 fn valid_name(s: &str) -> bool {
     let stem = s
         .split('.')
@@ -111,7 +120,7 @@ fn valid_name(s: &str) -> bool {
         )
         && !["COM", "LPT"].iter().any(|prefix| {
             stem.strip_prefix(prefix)
-                .is_some_and(|n| n.chars().count() == 1 && n.starts_with(|c: char| c.is_numeric()))
+                .is_some_and(|n| n.chars().count() == 1 && "123456789¹²³".contains(n))
         })
 }
 
@@ -724,7 +733,8 @@ impl Pass<'_> {
                     self.agree(rel, a, info);
                     return Ok(false);
                 }
-                if Some(hash(b).as_str()) == base {
+                // What an upload that broke off left behind is the beginning of the local file.
+                if Some(hash(b).as_str()) == base || (Some(hash(a).as_str()) != base && a.starts_with(b)) {
                     self.cloud(rel, Some(b), Some(a))?;
                 } else {
                     if Some(hash(a).as_str()) != base {
@@ -855,7 +865,7 @@ impl Pass<'_> {
             .chain(remote.keys().map(|rel| (1, rel)))
             .chain(self.manifest.keys().map(|rel| (2, rel)))
         {
-            names.entry(rel.to_uppercase()).or_default()[i].push(rel.clone());
+            names.entry(folded(rel)).or_default()[i].push(rel.clone());
         }
         let mut clash = Vec::new();
         for [here, there, known] in names.into_values() {
@@ -1462,6 +1472,10 @@ pub(crate) mod tests {
                 assert_eq!(s.cloud_text("a.md"), "racing cloud");
             }
             s.recover("a.md", &["original", "new local"]);
+            if f == Fault::HalfPut {
+                assert_eq!((s.local_text("a.md"), s.cloud_text("a.md")), ("new local".into(), "new local".into()));
+                assert_eq!(names(&s.h.root), ["a.md"]);
+            }
             if f == Fault::Race {
                 assert_eq!(s.local_text("a.md"), "racing cloud");
             }
@@ -1602,6 +1616,20 @@ pub(crate) mod tests {
         );
         assert!(r.success);
         assert_eq!(s.sync(), 0);
+    }
+
+    #[test]
+    fn names_that_only_uppercase_makes_equal_are_two_notes() {
+        let s = Site::new();
+        s.seed("straße.md", "same");
+        fs::remove_file(s.h.root.join("straße.md")).unwrap();
+        fs::remove_file(s.dav.join("straße.md")).unwrap();
+        s.cloud("STRASSE.md", "same");
+        s.local("COM٤.md", "a digit, but no device");
+        s.sync();
+        assert_eq!(s.local_text("STRASSE.md"), "same");
+        assert_eq!(s.cloud_text("STRASSE.md"), "same");
+        assert_eq!(s.cloud_text("COM٤.md"), "a digit, but no device");
     }
 
     #[test]

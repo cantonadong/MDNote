@@ -1,3 +1,4 @@
+import { TextMenu } from "text-menu.slint";
 import { Shrink } from "picture.slint";
 import { Shadow } from "shadow.slint";
 // The main window: the shell around the note. The note itself is an image painted by Blitz; the
@@ -121,6 +122,9 @@ export component BlitzWindow inherits Window {
     in property <[string]> suggestions;
     callback word-picked(string);
     callback word-known();
+    in property <bool> text-menu-selected;
+    in property <bool> text-menu-editable;
+    callback text-command(string);
     // Rows or columns, for the menu of one.
     in property <int> table-lines: 1;
     in property <bool> cell-menu;
@@ -522,6 +526,8 @@ export component BlitzWindow inherits Window {
                                     root.pointer(self.mouse-x / 1px, self.mouse-y / 1px, 5, false);
                                 } else if event.kind == PointerEventKind.up && event.button == PointerEventButton.left {
                                     root.pointer(self.mouse-x / 1px, self.mouse-y / 1px, 2, false);
+                                } else if event.kind == PointerEventKind.cancel {
+                                    root.pointer(self.mouse-x / 1px, self.mouse-y / 1px, 6, false);
                                 }
                             }
                             moved => {
@@ -807,6 +813,15 @@ export component BlitzWindow inherits Window {
         suggestions: root.suggestions;
         suggestion-clicked(word) => { root.word-picked(word); }
         add-to-dictionary-clicked => { root.word-known(); }
+    }
+    if root.popup == "text": TextMenu {
+        x: root.on-screen(root.popup-x, self.width, root.width);
+        y: root.on-screen(root.popup-y, self.height, root.height);
+        can-undo: root.can-undo;
+        can-redo: root.can-redo;
+        selected: root.text-menu-selected;
+        editable: root.text-menu-editable;
+        picked(what) => { root.text-command(what); }
     }
     if root.popup == "image": ImageMenu {
         anchor-x: root.popup-x;

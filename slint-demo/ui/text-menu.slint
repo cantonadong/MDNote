@@ -1,0 +1,65 @@
+import { Theme } from "theme.slint";
+import { Texts } from "texts.slint";
+import { MenuSurface, MenuItem, MenuSeparator } from "overlay-controls.slint";
+
+component Entry inherits Rectangle {
+    in property <string> label;
+    in property <string> keys;
+    in property <bool> enabled: true;
+    callback clicked();
+    preferred-width: name.preferred-width + hint.preferred-width + 44px;
+    height: item.height;
+    item := MenuItem {
+        width: parent.width;
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+    name := Text {
+        x: 10px;
+        height: parent.height;
+        text: root.label;
+        color: Theme.text-primary;
+        opacity: root.enabled ? 1 : 0.4;
+        font-size: 13px;
+        vertical-alignment: center;
+    }
+    hint := Text {
+        x: parent.width - self.width - 10px;
+        height: parent.height;
+        text: root.keys;
+        color: Theme.text-secondary;
+        opacity: root.enabled ? 1 : 0.4;
+        font-size: 12px;
+        vertical-alignment: center;
+    }
+}
+
+// The right-click menu of the text, with the entries that the browser's had.
+export component TextMenu {
+    in property <bool> can-undo;
+    in property <bool> can-redo;
+    in property <bool> selected;
+    in property <bool> editable;
+    callback picked(string);
+
+    width: max(220px, layout.preferred-width);
+    height: layout.preferred-height;
+
+    MenuSurface {
+        width: parent.width;
+        height: parent.height;
+        layout := VerticalLayout {
+            padding: 4px;
+            spacing: 1px;
+            Entry { label: Texts.get("toolbar.undo", Texts.language); keys: "Ctrl+Z"; enabled: root.can-undo; clicked => { root.picked("undo"); } }
+            Entry { label: Texts.get("toolbar.redo", Texts.language); keys: "Ctrl+Y"; enabled: root.can-redo; clicked => { root.picked("redo"); } }
+            MenuSeparator {}
+            Entry { label: Texts.get("textMenu.cut", Texts.language); keys: "Ctrl+X"; enabled: root.selected && root.editable; clicked => { root.picked("cut"); } }
+            Entry { label: Texts.get("textMenu.copy", Texts.language); keys: "Ctrl+C"; enabled: root.selected; clicked => { root.picked("copy"); } }
+            Entry { label: Texts.get("textMenu.paste", Texts.language); keys: "Ctrl+V"; enabled: root.editable; clicked => { root.picked("paste"); } }
+            Entry { label: Texts.get("textMenu.pastePlain", Texts.language); keys: "Ctrl+Shift+V"; enabled: root.editable; clicked => { root.picked("paste-plain"); } }
+            MenuSeparator {}
+            Entry { label: Texts.get("textMenu.selectAll", Texts.language); keys: "Ctrl+A"; clicked => { root.picked("select-all"); } }
+        }
+    }
+}

@@ -13,6 +13,7 @@ use crate::{
     blitz_view::{BarHit, BlitzView, Caret, Control, Hit, Place, ScrollbarPart},
     blocks::{self, BlockId, Document, Kind, Mark, Marks, Picture, Pos, ReadOnly, Revision, Selection, Underline},
     clipboard::{self, Paste, Slice},
+    joining::Switch,
     markdown_out,
     typing::Typed,
 };
@@ -23,6 +24,7 @@ use spelling::Spelling;
 use tabling::Tabling;
 pub use window::prepare_update;
 use blitz_dom::NodeId;
+use mdnote_core::table::Rect;
 use slint::{
     ComponentHandle,
     winit_030::{
@@ -165,7 +167,7 @@ impl State {
         }
         let focus = self.document.selection.focus;
         let block = self.document.find(focus.block)?;
-        (self.foreign.is_none() && block.editable()).then(|| Place {
+        (self.foreign.is_none() && block.editable() && !block.kind.container()).then(|| Place {
             block: focus.block,
             offset: focus.offset.min(block.text.len()),
             upstream: self.upstream,
@@ -176,12 +178,14 @@ impl State {
     fn atom(&self) -> Option<BlockId> {
         let selection = self.document.selection;
         let block = self.document.find(selection.focus.block)?;
-        (selection.collapsed() && self.foreign.is_none() && block.kind.atom()).then_some(block.id)
+        let whole = block.kind.atom() || block.kind.container();
+        (selection.collapsed() && self.foreign.is_none() && whole).then_some(block.id)
     }
 
     /// Paints the current selection. Node ids change with edits, so this follows every one.
     fn show_selection(&mut self) {
-        let range = if self.composition.is_some() {
+        let range = if self.composition.is_some() || self.chosen_rows().is_some() {
+            // Chosen rows are marked as such.
             None
         } else if let Some((anchor, focus)) = self.foreign {
             let point = |state: &mut Self, end: End| match end {
@@ -225,6 +229,9 @@ impl State {
             }
         };
         self.document.commit(revision, merge);
+        if std::mem::take(&mut self.over.cleared) {
+            self.document.fuse();
+        }
         self.changed();
         self.follow();
         if let Some(timing) = &mut self.timing {
@@ -289,7 +296,7 @@ impl State {
             return;
         }
         let revision = self.document.delete_backward(self.document.selection);
-        self.edit(revision, false);
+        self.edit(revision, true);
     }
 
     /// Ctrl+Backspace and Ctrl+Delete: the word beside the caret. Returns whether there is one.
@@ -306,13 +313,74 @@ impl State {
         let word = Selection { anchor: selection.focus, focus: Pos { offset: to, ..selection.focus } };
         self.literal = None;
         let revision = self.document.delete_backward(word);
-        self.edit(revision, false);
+        self.edit(revision, true);
         true
     }
 
     fn insert(&mut self, text: &str, merge: bool) {
         let revision = self.document.replace(self.document.selection, text, &self.marks());
         self.edit(revision, merge);
+    }
+
+    /// Cuts or, without `copy`, only deletes what is selected.
+    fn cut(&mut self) {
+        if !self.copy() {
+            return;
+        }
+        if self.cells().is_some() {
+            return self.clear_cells();
+        }
+        match self.chosen_rows() {
+            Some((first, last)) => self.delete_rows(first, last),
+            None => {
+                let revision = self.document.delete_backward(self.document.selection);
+                self.edit(revision, false);
+            }
+        }
+    }
+
+    fn copy_and_say(&mut self) {
+        if self.copy() {
+            let message = self.shell.lang.text("block.copied");
+            self.shell.say(message);
+        }
+    }
+
+    /// Shift+Enter and Ctrl+Enter.
+    fn break_line(&mut self) {
+        self.replace_cells();
+        let typing = self.typing.take();
+        let revision = self.document.break_line(self.document.selection);
+        if self.edit(revision, false) {
+            self.typing = typing;
+        }
+    }
+
+    fn switch(&mut self, to: Switch) {
+        let revision = self.document.switch_block(self.document.selection, to);
+        self.edit(revision, false);
+    }
+
+    /// Formatting without a mark of its own in the model's list.
+    fn toggle_other(&mut self, has: fn(&Marks) -> bool, set: fn(&mut Marks, bool)) {
+        let selection = self.document.selection;
+        if selection.collapsed() && self.foreign.is_none() && self.cells().is_none() {
+            let mut marks = self.marks();
+            let on = !has(&marks);
+            set(&mut marks, on);
+            self.typing = Some(marks);
+            return;
+        }
+        let spans = match self.cell_spans() {
+            Some(spans) => spans,
+            None => self.document.selected(selection).unwrap_or_default(),
+        };
+        let all = !spans.is_empty()
+            && spans.iter().all(|(id, from, to)| {
+                self.document.find(*id).is_some_and(|b| b.text.slice(*from, *to).0.iter().all(|(_, m)| has(m)))
+            });
+        let revision = self.document.format_parts(selection, &spans, &|marks| set(marks, !all));
+        self.edit(revision, false);
     }
 
     fn enter(&mut self) {
@@ -390,6 +458,9 @@ impl State {
             selection.anchor = pos;
         }
         selection.focus = pos;
+        if extend {
+            self.document.selection = self.document.settled(self.document.selection);
+        }
         self.foreign = None;
         self.upstream = place.upstream;
         self.typing = None;
@@ -421,7 +492,22 @@ impl State {
             let target = if key == NamedKey::Home { order.first().map(|b| start(b)) } else { order.last().map(|b| end(b)) };
             return target.into_iter().for_each(|p| self.go(p, extend));
         }
-        let Some(index) = order.iter().position(|b| b.id == selection.focus.block) else { return };
+        let Some(index) = order.iter().position(|b| b.id == selection.focus.block) else {
+            // From a block that is selected as a whole, to what is before or after it.
+            let Some(block) = self.document.find(selection.focus.block) else { return };
+            let inside = blocks::leaves_of(block);
+            let back = matches!(key, NamedKey::ArrowLeft | NamedKey::ArrowUp | NamedKey::Home | NamedKey::PageUp);
+            let edge = if back { inside.first() } else { inside.last() }.and_then(|l| order.iter().position(|b| b.id == l.id));
+            let Some(edge) = edge else { return };
+            let next = if back { edge.checked_sub(1) } else { Some(edge + 1).filter(|i| *i < order.len()) };
+            let place = match next {
+                Some(i) if back => end(order[i]),
+                Some(i) => start(order[i]),
+                None if back => start(order[edge]),
+                None => end(order[edge]),
+            };
+            return self.go(place, false);
+        };
         let block = order[index];
         let place = Place {
             block: block.id,
@@ -474,6 +560,7 @@ impl State {
 
     fn select_all(&mut self) {
         self.document.select_all();
+        self.over.all = Some(self.document.selection);
         self.foreign = None;
         // A read-only block has no text in the model; alone, it would look like a caret.
         if let [only] = self.document.blocks.as_slice() {
@@ -555,8 +642,17 @@ impl State {
         if slice.blocks.is_empty() || self.paste_into_cells(&slice) {
             return;
         }
+        if self.over.all == Some(self.document.selection) {
+            self.replace_cells();
+        }
+        let target = slice.grid_size().zip(self.document.cell_rect(self.document.selection.focus.block));
         let revision = self.document.paste(self.document.selection, &slice);
-        self.edit(revision, false);
+        if self.edit(revision, false)
+            && let Some(((height, width), (table, at))) = target
+        {
+            // The cells that were filled are chosen.
+            self.choose_rect(table, Rect { top: at.top, left: at.left, bottom: at.top + height, right: at.left + width });
+        }
     }
 
     fn undo(&mut self, redo: bool) {
@@ -575,13 +671,14 @@ impl State {
 
     /// Tab and Shift+Tab.
     fn indent(&mut self, out: bool) {
+        // In a table it goes to the next cell, also from a list.
+        let caret = self.document.selection.focus.block;
+        if let Some(revision) = self.document.next_cell(caret, out).filter(|_| self.foreign.is_none()) {
+            self.edit(Ok(revision), false);
+            return;
+        }
         match self.document.indent(self.document.selection, out) {
-            Ok(None) => {
-                let caret = self.document.selection.focus.block;
-                if let Some(revision) = self.document.next_cell(caret, out).filter(|_| self.foreign.is_none()) {
-                    self.edit(Ok(revision), false);
-                }
-            }
+            Ok(None) => {}
             Ok(Some(revision)) => {
                 self.edit(Ok(revision), false);
             }
@@ -625,37 +722,53 @@ fn key(state: &mut State, logical: &Key, text: Option<&str>) -> bool {
     if state.composition.is_some() {
         return false;
     }
-    if state.overlay_key(logical) {
-        return true;
-    }
     let (ctrl, shift, alt) =
         (state.modifiers.control_key(), state.modifiers.shift_key(), state.modifiers.alt_key());
+    // The older keys for the clipboard.
+    match logical {
+        Key::Named(NamedKey::Delete) if shift && !ctrl && !alt => {
+            state.cut();
+            return true;
+        }
+        Key::Named(NamedKey::Insert) if ctrl != shift && !alt => {
+            if ctrl { state.copy_and_say() } else { state.paste(false) }
+            return true;
+        }
+        _ => {}
+    }
+    if state.overlay_key(logical) || (shift && !ctrl && !alt && state.cells_from_caret(logical)) {
+        return true;
+    }
+    // Where AltGr types something else with these, that is meant.
+    if ctrl && alt && !shift
+        && let Key::Character(letter) = logical
+    {
+        let to = match letter.to_lowercase().as_str() {
+            "0" => Some(Switch::Paragraph),
+            "c" => Some(Switch::Code),
+            digit => digit.parse().ok().filter(|n| (1..=6).contains(n)).map(Switch::Heading),
+        };
+        if let Some(to) = to {
+            state.switch(to);
+            return true;
+        }
+    }
     if ctrl && !alt {
         if let Key::Character(letter) = logical {
             match (letter.to_lowercase().as_str(), shift) {
                 ("z", redo) => state.undo(redo),
                 ("y", _) => state.undo(true),
+                ("b", true) => state.switch(Switch::Quote),
+                ("7", true) => state.switch(Switch::Ordered),
+                ("8", true) => state.switch(Switch::Bullet),
+                ("9", true) => state.switch(Switch::Tasks),
+                ("e", false) => state.toggle_other(|m| m.code, |m, on| if on { *m = Marks { code: true, ..Marks::default() } } else { m.code = false }),
                 ("b", _) => state.toggle(Mark::Bold),
                 ("i", _) => state.toggle(Mark::Italic),
                 ("u", _) => state.toggle(Mark::Underline(Underline::Solid)),
                 ("a", _) => state.select_all(),
-                ("c", _) => {
-                    if state.copy() {
-                        let message = state.shell.lang.text("block.copied");
-                        state.shell.say(message);
-                    }
-                }
-                ("x", _) => {
-                    if state.copy() && !state.cell_key(&Key::Named(NamedKey::Delete)) {
-                        match state.chosen_rows() {
-                            Some((first, last)) => state.delete_rows(first, last),
-                            None => {
-                                let revision = state.document.delete_backward(state.document.selection);
-                                state.edit(revision, false);
-                            }
-                        }
-                    }
-                }
+                ("c", _) => state.copy_and_say(),
+                ("x", _) => state.cut(),
                 ("v", plain) => state.paste(plain),
                 _ => return false,
             }
@@ -672,10 +785,10 @@ fn key(state: &mut State, logical: &Key, text: Option<&str>) -> bool {
             Some((first, last)) => state.delete_rows(first, last),
             None => {
                 let revision = state.document.delete_forward(state.document.selection);
-                state.edit(revision, false);
+                state.edit(revision, true);
             }
         },
-        Key::Named(NamedKey::Enter) if shift => state.insert("\n", false),
+        Key::Named(NamedKey::Enter) if shift || ctrl => state.break_line(),
         Key::Named(NamedKey::Enter) => state.enter(),
         Key::Named(NamedKey::Tab) if !ctrl && !alt => state.indent(shift),
         Key::Named(
@@ -911,6 +1024,7 @@ fn scripted(ui: &BlitzWindow, state: &mut State, command: &str, rest: &str) -> u
             while let Some((modifier, tail)) = name.split_once('+') {
                 modifiers |= match modifier {
                     "ctrl" => ModifiersState::CONTROL,
+                    "alt" => ModifiersState::ALT,
                     _ => ModifiersState::SHIFT,
                 };
                 name = tail;
@@ -920,6 +1034,8 @@ fn scripted(ui: &BlitzWindow, state: &mut State, command: &str, rest: &str) -> u
                 "Tab" => Key::Named(NamedKey::Tab),
                 "Backspace" => Key::Named(NamedKey::Backspace),
                 "Delete" => Key::Named(NamedKey::Delete),
+                "Insert" => Key::Named(NamedKey::Insert),
+                "Escape" => Key::Named(NamedKey::Escape),
                 "Left" => Key::Named(NamedKey::ArrowLeft),
                 "Right" => Key::Named(NamedKey::ArrowRight),
                 "Up" => Key::Named(NamedKey::ArrowUp),
@@ -1098,11 +1214,19 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
         let (x, y) = if kind == 4 { (x, y) } else { (x / state.zoom(), y / state.zoom()) };
         state.pointer = (x, y);
         state.shell.pointed = (kind != 4).then_some((x, y));
+        if kind == 6 {
+            // The press was taken away.
+            state.bar_press = None;
+            state.repeat.stop();
+            state.dragging = false;
+            return;
+        }
         if kind == 5 {
-            if state.open_picture_menu(&ui, x, y) {
+            if state.view.bar_at(x, y).is_some() {
+            } else if state.open_picture_menu(&ui, x, y) {
                 refresh(&ui, state);
-            } else if !state.open_word_menu(&ui, x, y) {
-                state.edit_link(&ui, x, y);
+            } else if !state.edit_link(&ui, x, y) && !state.open_word_menu(&ui, x, y) {
+                state.open_text_menu(&ui, x, y);
             }
             return;
         }
@@ -1241,6 +1365,12 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
         match kind {
             2 => {
                 if std::mem::take(&mut state.dragging) {
+                    let settled = state.document.settled(state.document.selection);
+                    if state.foreign.is_none() && settled != state.document.selection {
+                        state.document.selection = settled;
+                        state.show_selection();
+                        refresh(&ui, state);
+                    }
                     if state.document.selection.collapsed() && state.is_click(x, y) {
                         state.follow_link(x, y);
                     }
@@ -1273,6 +1403,7 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
             return;
         }
         if kind == 0 {
+            state.over.all = None;
             state.count_click(x, y);
             state.margin_press(x, y);
             if !shift && state.press_cell(x, y) {
@@ -1322,7 +1453,7 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
                 } else if kind == 0 {
                     let unit = state.unit_at(focus);
                     state.over.origin = Some(unit);
-                    unit
+                    state.with_spaces(unit)
                 } else {
                     state.grown(focus)
                 };
@@ -1393,7 +1524,12 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
                 state.dragging = false;
                 if !focused {
                     state.close_slash();
+                    state.bar_press = None;
+                    state.repeat.stop();
                 }
+                blitz_paint::SELECTION_ACTIVE.store(*focused && ui.get_editor_focused(), std::sync::atomic::Ordering::Relaxed);
+                state.repaint = true;
+                ui.window().request_redraw();
                 if !focused {
                     state.modifiers = ModifiersState::default();
                     if state.cancel_composition() {
@@ -1437,6 +1573,15 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
                 return EventResult::PreventDefault;
             }
             WindowEvent::KeyboardInput { event, .. }
+                if event.state.is_pressed()
+                    && event.logical_key == Key::Named(NamedKey::Escape)
+                    && ["colors", "word", "text"].contains(&ui.get_popup().as_str()) =>
+            {
+                ui.set_popup(Default::default());
+                refresh_caret(&ui, state);
+                return EventResult::PreventDefault;
+            }
+            WindowEvent::KeyboardInput { event, .. }
                 if event.state.is_pressed() && free && state.shortcut(&ui, &event.logical_key, event.physical_key) =>
             {
                 state.show_shell(&ui);
@@ -1445,7 +1590,14 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
             }
             WindowEvent::KeyboardInput { event, .. } if active && event.state.is_pressed() => {
                 let started = Instant::now();
-                if key(state, &event.logical_key, event.text.as_deref()) {
+                // Shift makes other characters of the digits.
+                let digit = match event.physical_key {
+                    winit::keyboard::PhysicalKey::Code(code) if state.modifiers.control_key() && !state.modifiers.alt_key() => {
+                        format!("{code:?}").strip_prefix("Digit").map(|d| Key::Character(d.into()))
+                    }
+                    _ => None,
+                };
+                if key(state, digit.as_ref().unwrap_or(&event.logical_key), event.text.as_deref()) {
                     if let Some(timing) = &mut state.timing {
                         timing.input.get_or_insert(started);
                     }

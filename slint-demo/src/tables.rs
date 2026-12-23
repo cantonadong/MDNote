@@ -45,13 +45,23 @@ pub fn grid(table: &Block) -> Grid {
 
 /// Whether nothing in a cell would be lost with it.
 pub fn is_empty(content: &Nodes) -> bool {
-    leaves(content).iter().all(|leaf| leaf.kind.is_text() && leaf.text.is_empty())
+    let blank = |text: &str| text.chars().all(|c| c != '\n' && c.is_whitespace());
+    leaves(content).iter().all(|leaf| leaf.kind.is_text() && blank(&leaf.text.text()))
 }
 
-fn same_text(a: &Nodes, b: &Nodes) -> bool {
+/// Whether merging leaves a cell out: only an empty line, not an empty task.
+pub fn is_blank(content: &Nodes) -> bool {
+    match content.as_slice() {
+        [] => true,
+        [only] => only.kind.is_text() && only.text.is_empty(),
+        _ => false,
+    }
+}
+
+fn alike_text(a: &Nodes, b: &Nodes) -> bool {
     let text = |nodes: &Nodes| match nodes.as_slice() {
-        [] => Some(String::new()),
-        [only] if only.kind == Kind::Paragraph => Some(only.text.text()),
+        [] => Some(Rich::default()),
+        [only] if only.kind == Kind::Paragraph => Some(only.text.clone()),
         _ => None,
     };
     text(a).is_some_and(|a| Some(a) == text(b))
@@ -61,7 +71,17 @@ impl Document {
     /// Runs an operation that needs to fill generated cells.
     pub(crate) fn with_content<R>(&self, run: impl FnOnce(&Content<Nodes>) -> R) -> R {
         let text = |text: &str| vec![self.block(Kind::Paragraph, Rich::new(text, Marks::default()), Vec::new())];
-        run(&Content { index_label: INDEX_LABEL, text: &text, equal: &same_text })
+        // Only the first line is the label; what somebody added below stays.
+        let labelled = |old: &Nodes, label: &str| {
+            let Some(first) = old.first() else { return Some(text(label)) };
+            if first.kind != Kind::Paragraph || first.text.text() == label {
+                return None;
+            }
+            let mut new = old.clone();
+            new[0] = Arc::new(Block { text: Rich::new(label, first.text.marks_after(0)), source: None, ..Block::clone(first) });
+            Some(new)
+        };
+        run(&Content { index_label: INDEX_LABEL, text: &text, equal: &alike_text, labelled: &labelled })
     }
 
     /// The table `old` with the content of `grid`. Rows and cells that go on existing keep their
@@ -315,6 +335,38 @@ mod tests {
         let indexed = changed(PLAIN, |g, c| g.set_show_index_column(true, c));
         assert!(indexed.contains("colwidth=\"40\"><p>3</p>"), "{indexed}");
         assert_eq!(changed(PLAIN, |g, _| g.delete_table()).trim(), "<p data-mdnote-empty=\"true\"></p>");
+    }
+
+    #[test]
+    fn nothing_in_a_cell_is_lost_on_the_way() {
+        const EXTRA: &str = "<table data-show-index-column=\"true\"><tbody><tr><th><p>1</p><p>note</p></th><th><p>a</p></th></tr><tr><th><p>7</p></th><td><ul data-type=\"taskList\"><li data-type=\"taskItem\" data-checked=\"true\"><p></p></li></ul></td></tr></tbody></table>\n";
+        let mut document = Document::parse(String::new());
+        let pasted = document.paste(document.selection, &crate::clipboard::parse_html(EXTRA)).unwrap();
+        document.commit(pasted, false);
+        let table = document.blocks.iter().find(|b| matches!(b.kind, Kind::Table { .. })).unwrap().id;
+        let edit = |document: &mut Document, change: &dyn Fn(&mut Grid, &Content<Nodes>) -> bool| {
+            let revision = document.change_table(table, |g, c| (change(g, c), None)).unwrap();
+            document.commit(revision.unwrap_or_else(|| panic!("{:?}", grid(document.find(table).unwrap()))), false);
+            serialize(document).unwrap()
+        };
+        let saved = edit(&mut document, &|g, c| g.add_row(2, c));
+        assert!(saved.contains("<p>1</p><p>note</p>") && saved.contains("<p>2</p>") && saved.contains("<p>3</p>"), "{saved}");
+        let merged = Rect { top: 0, left: 1, bottom: 2, right: 2 };
+        let saved = edit(&mut document, &|g, _| g.merge_cells(merged, is_blank, |into, from| into.extend(from.iter().cloned())));
+        assert!(saved.contains("data-checked=\"true\""), "{saved}");
+        // The same words, but bold.
+        let bold = |old: &Nodes| {
+            let text = Rich::new(&old[0].text.text(), Marks { bold: true, ..Marks::default() });
+            vec![Arc::new(Block { text, source: None, ..Block::clone(&old[0]) })]
+        };
+        let saved = changed(PLAIN, |g, c| {
+            let mut source = g.clone();
+            source.rows.truncate(1);
+            source.rows[0].truncate(1);
+            source.rows[0][0].content = bold(&source.rows[0][0].content);
+            g.paste((0, 0), &source, c)
+        });
+        assert!(saved.starts_with("| **a** | b |"), "{saved}");
     }
 
     #[test]

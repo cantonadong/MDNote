@@ -33,8 +33,11 @@ fn image_type(path: &Path) -> Option<(&'static str, &'static str)> {
 fn directory(root: &Path) -> io::Result<PathBuf> {
     let dir = root.join("Images");
     check_path(&dir)?;
-    fs::create_dir_all(&dir)?;
-    Ok(dir)
+    // Never the notes folder itself: when that is gone, the sync has to see it.
+    match fs::create_dir(&dir) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e),
+        _ => Ok(dir),
+    }
 }
 fn allocate(dir: &Path, ext: &str) -> io::Result<PathBuf> {
     for _ in 0..16 {
@@ -373,9 +376,12 @@ fn file_url(path: &str) -> String {
 }
 pub fn migrate_legacy_pic(root: &Path, pic: &Path) -> io::Result<()> {
     let _guard = lock()?;
-    let dir = directory(root)?;
     check_path(pic)?;
-    if !pic.try_exists()? || fs::canonicalize(pic)? == fs::canonicalize(&dir)? {
+    if !pic.try_exists()? || !root.try_exists()? {
+        return Ok(());
+    }
+    let dir = directory(root)?;
+    if fs::canonicalize(pic)? == fs::canonicalize(&dir)? {
         return Ok(());
     }
     let mut moved = Vec::new();
@@ -450,6 +456,7 @@ mod tests {
     fn cleanup_unused_images_keeps_references() -> io::Result<()> {
         let d = temp();
         let root = d.join("MDNote");
+        fs::create_dir(&root)?;
         let dir = directory(&root)?;
         let ini = d.join("config.ini");
         for name in [
@@ -482,6 +489,7 @@ mod tests {
     fn read_failure_aborts_cleanup() -> io::Result<()> {
         let d = temp();
         let root = d.join("MDNote");
+        fs::create_dir(&root)?;
         let dir = directory(&root)?;
         let ini = d.join("config.ini");
         let p = dir.join("unused.png");
@@ -503,6 +511,7 @@ mod tests {
     fn corrupt_external_registry_aborts_cleanup() -> io::Result<()> {
         let d = temp();
         let root = d.join("MDNote");
+        fs::create_dir(&root)?;
         let dir = directory(&root)?;
         let ini = d.join("config.ini");
         let p = dir.join("unused.png");
@@ -518,6 +527,8 @@ mod tests {
     fn save_resolve_migrate() -> io::Result<()> {
         let d = temp();
         let root = d.join("MDNote");
+        assert!(directory(&root).is_err() && !root.exists());
+        fs::create_dir(&root)?;
         let reference = save_document_image(&root, "data:image/jpeg;base64,YWJj", "image/png")?;
         assert_eq!(reference.len(), 43);
         assert!(reference.ends_with(".jpg"));

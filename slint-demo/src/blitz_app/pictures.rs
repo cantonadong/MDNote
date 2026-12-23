@@ -176,7 +176,17 @@ impl State {
 
     /// Stores pictures with the notes and puts them where the selection is.
     pub fn insert_pictures(&mut self, sources: Vec<Source>) {
-        let Some(root) = self.shell.root() else { return };
+        self.insert_pictures_and_open(sources, Vec::new());
+    }
+
+    /// The files are opened when the pictures are in the note that they were dropped on.
+    fn insert_pictures_and_open(&mut self, sources: Vec<Source>, files: Vec<PathBuf>) {
+        let Some(root) = self.shell.root().filter(|_| !sources.is_empty()) else {
+            for path in &files {
+                self.open(path, false, true, true);
+            }
+            return;
+        };
         let tab = self.shell.active;
         self.shell.storing += 1;
         shell::aside(
@@ -214,6 +224,9 @@ impl State {
                         Err(error) => state.shell.fail("toast.insertImageFailed", error),
                     }
                 }
+                for path in &files {
+                    state.open(path, false, true, true);
+                }
                 refresh(ui, state);
             },
         );
@@ -234,14 +247,11 @@ impl State {
                 self.go(place, false);
                 self.repaint = true;
             }
-            self.insert_pictures(pictures);
         }
-        for path in paths {
-            let text = path.extension().and_then(|e| e.to_str()).is_some_and(|e| ["md", "txt"].iter().any(|t| e.eq_ignore_ascii_case(t)));
-            if text {
-                self.open(&path, false, true, true);
-            }
-        }
+        let text = |path: &PathBuf| {
+            path.extension().and_then(|e| e.to_str()).is_some_and(|e| ["md", "txt"].iter().any(|t| e.eq_ignore_ascii_case(t)))
+        };
+        self.insert_pictures_and_open(pictures, paths.into_iter().filter(text).collect());
     }
 
     /// The bars of the picture under the pointer, for `place_table`.

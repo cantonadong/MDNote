@@ -54,7 +54,7 @@ mod tests {
 
     #[test]
     fn texts_are_complete() {
-        assert_eq!(TEXTS.len(), 247);
+        assert_eq!(TEXTS.len(), 252);
         assert!(TEXTS.windows(2).all(|w| w[0].0 < w[1].0));
         for (key, zh, en) in TEXTS {
             assert!(!zh.is_empty() && !en.is_empty(), "{key}");

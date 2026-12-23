@@ -467,7 +467,7 @@ impl State {
             "clear" => self.clear_cells(),
             "merge" | "split" => {
                 self.work_on(table, |grid, _| match command {
-                    "merge" => grid.merge_cells(rect, tables::is_empty, |into, from| into.extend(from.iter().cloned())),
+                    "merge" => grid.merge_cells(rect, tables::is_blank, |into, from| into.extend(from.iter().cloned())),
                     _ => grid.split_cell((rect.top, rect.left)),
                 });
                 self.choose_rect(table, rect);
@@ -528,7 +528,7 @@ impl State {
         self.repaint = true;
     }
 
-    fn choose_rect(&mut self, table: BlockId, rect: Rect) {
+    pub fn choose_rect(&mut self, table: BlockId, rect: Rect) {
         let Some(block) = self.document.find(table) else { return };
         let map = Map::new(&tables::grid(block));
         let id = |at| map.owner(at).and_then(|(row, i)| Some(block.children.get(row)?.children.get(i)?.id));
@@ -651,7 +651,55 @@ impl State {
         Some(Area { x, y, width: shape.xs.get(rect.right)? - x, height: shape.ys.get(rect.bottom)? - y })
     }
 
-    fn clear_cells(&mut self) {
+    pub fn in_cells(&mut self, x: f32, y: f32) -> bool {
+        self.cells().and_then(|(table, rect)| self.cells_area(table, rect)).is_some_and(|area| contains(area, x, y))
+    }
+
+    /// Shift and an arrow at the edge of a cell choose it and the next one.
+    pub fn cells_from_caret(&mut self, logical: &Key) -> bool {
+        let direction = match logical {
+            Key::Named(NamedKey::ArrowLeft) => Direction::Left,
+            Key::Named(NamedKey::ArrowRight) => Direction::Right,
+            Key::Named(NamedKey::ArrowUp) => Direction::Up,
+            Key::Named(NamedKey::ArrowDown) => Direction::Down,
+            _ => return false,
+        };
+        let focus = self.document.selection.focus;
+        if self.foreign.is_some() {
+            return false;
+        }
+        let Some((table, (row, i))) = self.document.cell_of(focus.block) else { return false };
+        let Some(block) = self.document.find(table) else { return false };
+        let cell = &block.children[row].children[i];
+        let cell_id = cell.id;
+        let inside = leaves(&cell.children);
+        let back = matches!(direction, Direction::Left | Direction::Up);
+        let Some(edge) = (if back { inside.first() } else { inside.last() }) else { return false };
+        if edge.id != focus.block {
+            return false;
+        }
+        let map = Map::new(&tables::grid(block));
+        let next = map.find_cell((row, i)).and_then(|r| map.next_cell((r.top, r.left), direction)).and_then(|at| map.owner(at));
+        let next = next.and_then(|(row, i)| Some(block.children.get(row)?.children.get(i)?.id));
+        let end = if back { 0 } else { edge.text.len() };
+        if matches!(direction, Direction::Left | Direction::Right) {
+            if focus.offset != end {
+                return false;
+            }
+        } else {
+            // On the first or last line of the cell.
+            let place = Place { block: focus.block, offset: focus.offset, upstream: self.upstream };
+            let x = self.view.column(place).unwrap_or(0.);
+            if self.view.line_move(place, back, x).is_some_and(|p| p.block == focus.block && p.offset != focus.offset) {
+                return false;
+            }
+        }
+        let Some(next) = next else { return false };
+        self.choose_cells(table, cell_id, next);
+        true
+    }
+
+    pub fn clear_cells(&mut self) {
         if let Some((table, rect)) = self.cells() {
             self.work_on(table, |grid, content| grid.clear(rect, content));
             self.choose_rect(table, rect);
@@ -660,12 +708,21 @@ impl State {
 
     /// Something else takes the place of the chosen cells' content.
     pub fn replace_cells(&mut self) {
-        if let Some((table, rect)) = self.cells() {
+        let whole = self.over.all == Some(self.document.selection);
+        let block = self.document.find(self.document.selection.focus.block);
+        if whole || (self.document.selection.collapsed() && block.is_some_and(|b| b.kind.container())) {
+            let revision = self.document.delete_backward(self.document.selection);
+            self.over.cleared = self.edit(revision, false);
+            self.over.all = None;
+        } else if let Some((table, _)) = self.cells() {
+            let head = self.over.table.cells.map(|c| c.head);
+            let before = self.document.state();
             self.clear_cells();
-            let block = self.document.find(table);
-            let first = block.and_then(|t| {
-                let (row, i) = Map::new(&tables::grid(t)).owner((rect.top, rect.left))?;
-                Some(leaves(&t.children.get(row)?.children.get(i)?.children).first()?.id)
+            self.over.cleared = self.document.state() != before;
+            // It goes where the choosing ended.
+            let first = self.document.find(table).and_then(|t| {
+                let cell = t.children.iter().flat_map(|row| &row.children).find(|c| Some(c.id) == head)?;
+                Some(leaves(&cell.children).first()?.id)
             });
             self.over.table.cells = None;
             if let Some(first) = first {
@@ -679,6 +736,7 @@ impl State {
         match self.document.paste_cells(table, rect, slice) {
             Ok(Some(revision)) => {
                 self.edit(Ok(revision), false);
+                self.choose_rect(table, rect);
             }
             Ok(None) => {}
             Err(ReadOnly) => self.notice = Some(READ_ONLY.into()),
@@ -701,7 +759,16 @@ impl State {
         let Some((table, _)) = self.cells() else { return false };
         let direction = match logical {
             Key::Named(NamedKey::Backspace | NamedKey::Delete) => {
-                self.clear_cells();
+                let all = self.cells().is_some_and(|(_, rect)| {
+                    let map = self.document.find(table).map(|t| Map::new(&tables::grid(t)));
+                    map.is_some_and(|m| rect == Rect { top: 0, left: 0, bottom: m.height, right: m.width })
+                });
+                if all {
+                    self.over.table.cells = None;
+                    self.work_on(table, |grid, _| grid.delete_table());
+                } else {
+                    self.clear_cells();
+                }
                 return true;
             }
             Key::Named(NamedKey::ArrowLeft) => Direction::Left,
@@ -767,7 +834,7 @@ impl State {
             if let Some(block) = self.document.find(table).filter(|_| menu.is_some()) {
                 let grid = tables::grid(block);
                 let first = Map::new(&grid).rect_at((rect.top, rect.left));
-                merge = grid.clone().merge_cells(rect, tables::is_empty, |_, _| {});
+                merge = grid.clone().merge_cells(rect, tables::is_blank, |_, _| {});
                 split = first == Some(rect) && grid.clone().split_cell((rect.top, rect.left));
             }
         }

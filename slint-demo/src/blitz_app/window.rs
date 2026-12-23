@@ -15,7 +15,12 @@ pub fn only_instance(data: &std::path::Path, initial: Option<&std::path::Path>) 
     let port = std::env::var("MDNOTE_PORT").ok().and_then(|p| p.parse().ok());
     // Checks run many at a time, each with a folder of its own.
     if port.is_none() && std::env::var_os("MDNOTE_DATA_DIR").is_some() {
-        return Ok(Some(None));
+        let lock = platform::lock_data(&data.join("MDNote.lock"))?;
+        // Held until the program ends.
+        return Ok(lock.map(|lock| {
+            std::mem::forget(lock);
+            None
+        }));
     }
     let instance = platform::acquire_single_instance(&data.join("MDNote.lock"), port.unwrap_or(PORT), initial, |file| {
         on_ui(move |ui, state| {
@@ -143,8 +148,16 @@ impl State {
 /// What `main` does before there is a window; whether that was all.
 pub fn prepare_update(args: &[OsString]) -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
-    if !matches!(update::run_update_helper(&exe, args), Ok(false)) {
-        return true;
+    match update::run_update_helper(&exe, args) {
+        Ok(false) => {}
+        Ok(true) => return true,
+        Err(_) => {
+            // The old program is still there: back to it.
+            if let Some(current) = args.get(3).map(std::path::Path::new).filter(|p| p.is_file()) {
+                let _ = std::process::Command::new(current).spawn();
+            }
+            return true;
+        }
     }
     let args = args.to_vec();
     if args.len() == 4 {

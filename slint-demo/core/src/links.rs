@@ -11,10 +11,18 @@ use std::{
 const FILE: &str = ".mdnote-links.json";
 pub(crate) type Registry = BTreeMap<String, String>;
 pub(crate) fn load(root: &Path) -> io::Result<Registry> {
-    read_json(&root.join(FILE))
+    match read_json(&root.join(FILE)) {
+        // Damaged: `save` keeps it aside.
+        Err(e) if matches!(e.kind(), io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof) => Ok(Registry::new()),
+        other => other,
+    }
 }
 pub(crate) fn save(root: &Path, m: &Registry) -> io::Result<()> {
-    atomic_write(&root.join(FILE), &serde_json::to_vec_pretty(m)?)
+    let path = root.join(FILE);
+    if path.try_exists()? && read_json::<Registry>(&path).is_err() {
+        std::fs::copy(&path, root.join(format!("{FILE}.bak")))?;
+    }
+    atomic_write(&path, &serde_json::to_vec_pretty(m)?)
 }
 pub fn ensure_link_id(root: &Path, path: &Path) -> io::Result<String> {
     let _guard = lock()?;

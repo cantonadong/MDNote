@@ -986,15 +986,23 @@ impl ElementCx<'_, '_> {
             self.draw_inline_element_boxes(scene, &text_layout.layout, transform);
 
             // Render text selection highlight (if any) using cached selection ranges
-            if let Some(&(sel_start, sel_end)) = self.context.selection_ranges.get(&self.node.id) {
-                crate::text::draw_text_selection(
-                    scene,
-                    &text_layout.layout,
-                    transform,
-                    sel_start,
-                    sel_end,
-                );
-            }
+            // MDNote patch: in Chromium's colours, with the text over it in another.
+            let selected = self.context.selection_ranges.get(&self.node.id).map(|&(sel_start, sel_end)| {
+                let mut node = Some(self.node);
+                let mut code = false;
+                while let Some(n) = node.filter(|_| !code) {
+                    code = n.element_data().is_some_and(|e| &*e.name.local == "pre");
+                    node = n.parent.and_then(|id| self.context.dom.get_node(id));
+                }
+                let active = crate::SELECTION_ACTIVE.load(std::sync::atomic::Ordering::Relaxed);
+                let (back, front) = match (code, active) {
+                    (true, _) => (Color::from_rgb8(0x37, 0x6b, 0xce), Color::WHITE),
+                    (_, true) => (Color::from_rgb8(0x33, 0x67, 0xd1), Color::WHITE),
+                    _ => (Color::from_rgb8(0xc8, 0xc8, 0xc8), Color::from_rgb8(0x32, 0x32, 0x32)),
+                };
+                let boxes = crate::text::draw_text_selection(scene, &text_layout.layout, transform, sel_start, sel_end, back);
+                (front, boxes)
+            });
 
             // Render text
             let mut draw_text_context = self.context.draw_text_context.borrow_mut();
@@ -1006,6 +1014,7 @@ impl ElementCx<'_, '_> {
                 self.scale,
                 self.node.id,
                 &mut draw_text_context,
+                selected.as_ref(),
             );
         }
     }
@@ -1072,6 +1081,7 @@ impl ElementCx<'_, '_> {
                 self.scale,
                 self.node.id,
                 &mut draw_text_context,
+                None,
             );
         }
     }
@@ -1127,6 +1137,7 @@ impl ElementCx<'_, '_> {
                 self.scale,
                 self.node.id,
                 &mut draw_text_context,
+                None,
             );
         }
     }

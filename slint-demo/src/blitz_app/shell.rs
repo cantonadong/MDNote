@@ -1801,7 +1801,13 @@ impl State {
             "o" => "open",
             "n" => "new",
             "f" => "find",
-            "h" => "replace",
+            "h" => {
+                // The old editor also saw it as its own key.
+                if self.modifiers.shift_key() && ui.get_editor_focused() && !self.shell.settings_active {
+                    self.toggle_other(|m| m.highlight.is_some(), |m, on| m.highlight = on.then(String::new));
+                }
+                "replace"
+            }
             "w" => {
                 self.close(vec![self.shell.active]);
                 return true;
@@ -2333,6 +2339,7 @@ pub(super) fn connect(ui: &BlitzWindow, state: &Rc<RefCell<State>>) {
         });
     });
     ui.on_word_picked(|word| with_app(|ui, state| state.word_picked(ui, Some(&word))));
+    ui.on_text_command(|command| with_app(|ui, state| state.text_command(ui, &command)));
     ui.on_word_known(|| with_app(|ui, state| state.word_picked(ui, None)));
     ui.on_resize_window(|edge| {
         use winit::window::ResizeDirection::*;
@@ -2388,6 +2395,8 @@ pub(super) fn connect(ui: &BlitzWindow, state: &Rc<RefCell<State>>) {
                 if !focused {
                     state.close_slash();
                 }
+                let before = blitz_paint::SELECTION_ACTIVE.swap(focused, std::sync::atomic::Ordering::Relaxed);
+                state.repaint |= before != focused && !state.document.selection.collapsed();
                 state.moved = true;
             });
         });

@@ -33,6 +33,8 @@ const FONT_EMBOLDEN_ENABLED: bool = cfg!(any(
 
 /// The default color for text selection highlights
 const SELECTION_COLOR: Color = Color::from_rgb8(180, 213, 255);
+/// MDNote patch: whether the page has the focus; Chromium shows the selection grey without.
+pub static SELECTION_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Pre-computed `Scene`s for each CustomWidget, keyed by `(document id, node id)`
 type CustomWidgetSceneMap = HashMap<(usize, NodeId), Scene>;

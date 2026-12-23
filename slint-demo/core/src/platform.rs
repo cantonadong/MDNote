@@ -78,6 +78,15 @@ impl Drop for SingleInstance {
     }
 }
 
+/// Takes the lock alone, without a port to be told of files; `None` if another instance has it.
+pub fn lock_data(lock: &Path) -> io::Result<Option<File>> {
+    match OpenOptions::new().read(true).write(true).create(true).truncate(false).share_mode(0).open(lock) {
+        Ok(f) => Ok(Some(f)),
+        Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 fn read_line(stream: &mut TcpStream, max: u64) -> io::Result<String> {
     let mut s = String::new();
     if BufReader::new(stream.take(max)).read_line(&mut s)? == 0 || s.len() as u64 >= max {

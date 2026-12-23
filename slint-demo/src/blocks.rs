@@ -1465,7 +1465,7 @@ impl Document {
             merge
                 && last.merge
                 && before != self.saved_state
-                && last.when.elapsed() < Duration::from_millis(750)
+                && last.when.elapsed() < Duration::from_millis(500)
                 && last.revision.after == revision.before
                 && last.revision.after.focus.block == revision.after.focus.block
                 && single(&last.revision).is_some()
@@ -1485,6 +1485,19 @@ impl Document {
         while self.undo.len() > 256 || (total > 8 * 1024 * 1024 && self.undo.len() > 1) {
             total -= self.undo.pop_front().map_or(0, |step| cost(&step)).min(total);
         }
+    }
+
+    /// Makes one step of the last two.
+    pub fn fuse(&mut self) {
+        // Never across a save, as in `commit`.
+        if self.undo.len() < 2 || self.undo.back().is_some_and(|s| s.states.0 == self.saved_state) {
+            return;
+        }
+        let last = self.undo.pop_back().unwrap();
+        let step = self.undo.back_mut().unwrap();
+        step.revision.splices.extend(last.revision.splices);
+        step.revision.after = last.revision.after;
+        (step.when, step.merge, step.states.1) = (last.when, false, last.states.1);
     }
 
     /// Returns whether there was anything to undo.

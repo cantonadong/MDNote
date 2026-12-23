@@ -677,6 +677,13 @@ impl Document {
         Ok(draft.caret(caret))
     }
 
+    /// Whether some text is all that there is.
+    fn whole(&self, a: Pos, b: Pos) -> bool {
+        let order = leaves(&self.blocks);
+        let ends = order.first().zip(order.last());
+        a != b && ends.is_some_and(|(f, l)| a == Pos { block: f.id, offset: 0 } && b == Pos { block: l.id, offset: l.text.len() })
+    }
+
     /// The block that is selected as a whole, other than a rule or picture.
     pub fn taken(&self, selection: Selection) -> Option<BlockId> {
         let block = self.find(selection.focus.block)?;
@@ -716,6 +723,12 @@ impl Document {
             return Ok(draft.caret(caret));
         }
         let path = draft.path(a.block)?;
+        if a.block == b.block && self.whole(a, b) {
+            let block = draft.paragraph(Rich::default());
+            let caret = Pos { block: block.id, offset: 0 };
+            draft.blocks = vec![block];
+            return Ok(draft.caret(caret));
+        }
         if a != b || draft.get(&path).kind.atom() {
             let caret = draft.delete(a, b)?;
             return Ok(draft.caret(caret));
@@ -821,7 +834,7 @@ impl Document {
         self.format_parts(selection, &self.selected(selection)?, change)
     }
 
-    fn format_parts(&self, selection: Selection, parts: &[(BlockId, usize, usize)], change: &dyn Fn(&mut Marks)) -> Edit {
+    pub fn format_parts(&self, selection: Selection, parts: &[(BlockId, usize, usize)], change: &dyn Fn(&mut Marks)) -> Edit {
         let mut draft = Draft::new(self);
         for (id, from, to) in parts.iter().copied() {
             let path = draft.path(id)?;
@@ -879,7 +892,11 @@ impl Document {
     /// Puts `with` in place of each of `ranges` (block, from, to), which are in document order.
     pub fn replace_ranges(&self, ranges: &[(BlockId, usize, usize)], with: &str) -> Edit {
         let mut draft = Draft::new(self);
+        let mut after = self.selection;
         for (id, from, to) in ranges.iter().rev() {
+            for pos in [&mut after.anchor, &mut after.focus].into_iter().filter(|p| p.block == *id && p.offset > *from) {
+                pos.offset = if pos.offset >= *to { pos.offset - (to - from) } else { *from } + with.len();
+            }
             let path = draft.path(*id)?;
             let block = draft.edit(&path);
             let mut text = block.text.slice(0, *from);
@@ -887,7 +904,7 @@ impl Document {
             text.append(&block.text.slice(*to, block.text.len()));
             block.text = text;
         }
-        Ok(draft.finish(self.selection))
+        Ok(draft.finish(after))
     }
 
     /// Changes the page and file links for which `change` returns another; `None` without any.

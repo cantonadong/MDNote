@@ -306,10 +306,15 @@ fn replace(
     start: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
     let old = old_path(current);
+    let mut src = File::open(staged)?;
+    // Left by an update whose clean-up did not come about.
+    match fs::remove_file(&old) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
     move_new(current, &old)?;
     let mut created = false;
     let result = (|| {
-        let mut src = File::open(staged)?;
         let mut dst = File::create_new(current)?;
         created = true;
         io::copy(&mut src, &mut dst)?;
@@ -546,7 +551,13 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert!(replace(&exe, &staged, |_| panic!()).is_err());
+        // A backup that was left over is in nobody's way.
+        fs::write(&exe, b"newer").unwrap();
+        replace(&exe, &staged, |backup| {
+            assert_eq!(fs::read(backup)?, b"newer");
+            Ok(())
+        })
+        .unwrap();
         let mut cleanup = [
             exe.clone().into_os_string(),
             "--cleanup-update".into(),

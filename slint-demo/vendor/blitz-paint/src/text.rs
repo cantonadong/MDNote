@@ -11,7 +11,7 @@ use style::values::computed::{
 use style::values::generics::text::{GenericTextDecorationInset, GenericTextDecorationLength};
 
 use crate::color::{Color, ToColorColor as _};
-use crate::{FONT_EMBOLDEN_ENABLED, SELECTION_COLOR};
+use crate::FONT_EMBOLDEN_ENABLED;
 
 /// One line-box fragment of a non-atomic inline element, in the inline layout's (scaled)
 /// coordinates: the horizontal extent of its glyphs and the content area (font ascent to
@@ -723,6 +723,7 @@ pub(crate) fn stroke_text<'a>(
     scale: f64,
     inline_root_id: NodeId,
     context: &mut DrawTextContext,
+    selected: Option<&(Color, Vec<(usize, f64, f64)>)>,
 ) {
     let DrawTextContext {
         stack,
@@ -741,7 +742,7 @@ pub(crate) fn stroke_text<'a>(
     // ancestor chain on every run, we cache each node's resolved values here and,
     // for each run, only resolve styles for the nodes newly descended into (popping
     // as we ascend). `path_scratch` is a reusable buffer for the run's node path.
-    for line in lines {
+    for (line_index, line) in lines.enumerate() {
         // Decorations accumulated for this line, keyed by decorating box, so each box is
         // painted once (spanning all its runs) using its own font — matching Firefox, which
         // draws one decoration per box rather than one stepped segment per differently-sized
@@ -801,6 +802,15 @@ pub(crate) fn stroke_text<'a>(
                 };
 
                 let normalized_coords: &[i16] = bytemuck::cast_slice(run.normalized_coords());
+                // MDNote patch: selected glyphs have a colour of their own.
+                let chosen = |glyph: &parley::Glyph| {
+                    let middle = (glyph.x + glyph.advance / 2.) as f64;
+                    selected.is_some_and(|(_, boxes)| {
+                        boxes.iter().any(|(line, x0, x1)| *line == line_index && (*x0..*x1).contains(&middle))
+                    })
+                };
+                let passes = [(false, text_color), (true, selected.map_or(text_color, |s| s.0))];
+                for (wanted, color) in passes.into_iter().take(1 + usize::from(selected.is_some())) {
                 scene.draw_glyphs(
                     font,
                     font_size,
@@ -808,16 +818,17 @@ pub(crate) fn stroke_text<'a>(
                     normalized_coords,
                     embolden,
                     Fill::NonZero,
-                    &anyrender::Paint::from(text_color),
+                    &anyrender::Paint::from(color),
                     1.0, // alpha
                     transform,
                     glyph_xform,
-                    glyph_run.positioned_glyphs().map(|glyph| anyrender::Glyph {
+                    glyph_run.positioned_glyphs().filter(|g| chosen(g) == wanted).map(|glyph| anyrender::Glyph {
                         id: glyph.id as _,
                         x: glyph.x,
                         y: glyph.y,
                     }),
                 );
+                }
 
                 // Accumulate this run's contribution to each decorating box on its ancestor
                 // path. The decoration is drawn once per box after the whole line has been
@@ -891,13 +902,17 @@ pub(crate) fn draw_text_selection(
     transform: Affine,
     selection_start: usize,
     selection_end: usize,
-) {
+    color: Color,
+) -> Vec<(usize, f64, f64)> {
     let anchor = Cursor::from_byte_index(layout, selection_start, Affinity::Downstream);
     let focus = Cursor::from_byte_index(layout, selection_end, Affinity::Downstream);
     let selection = Selection::new(anchor, focus);
 
-    selection.geometry_with(layout, |rect, _line_idx| {
+    let mut boxes = Vec::new();
+    selection.geometry_with(layout, |rect, line_idx| {
         let rect = kurbo::Rect::new(rect.x0, rect.y0, rect.x1, rect.y1);
-        scene.fill(Fill::NonZero, transform, SELECTION_COLOR, None, &rect);
+        scene.fill(Fill::NonZero, transform, color, None, &rect);
+        boxes.push((line_idx, rect.x0, rect.x1));
     });
+    boxes
 }

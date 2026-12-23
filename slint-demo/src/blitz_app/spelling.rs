@@ -14,7 +14,7 @@ pub struct Spelling {
     /// What was found in blocks that have not changed since.
     found: RefCell<HashMap<BlockId, (Arc<Block>, Vec<(usize, usize)>)>>,
     /// The word with a menu.
-    menu: Option<(BlockId, usize, usize)>,
+    menu: Option<(BlockId, usize, usize, String)>,
 }
 
 impl State {
@@ -110,7 +110,7 @@ impl State {
         let suggestions = checker.suggest(&word, &self.shell.settings.custom_dictionary);
         let suggestions: Vec<SharedString> = suggestions.into_iter().map(Into::into).collect();
         ui.set_suggestions(ModelRc::new(VecModel::from(suggestions)));
-        self.shell.spelling.menu = Some((place.block, from, to));
+        self.shell.spelling.menu = Some((place.block, from, to, word));
         let zoom = self.zoom();
         ui.set_popup_x(ui.get_area_x() + x * zoom);
         ui.set_popup_y(ui.get_area_y() + y * zoom);
@@ -122,8 +122,11 @@ impl State {
     pub fn word_picked(&mut self, ui: &BlitzWindow, suggestion: Option<&str>) {
         let menu = self.shell.spelling.menu.take();
         ui.set_popup(Default::default());
-        let Some((block, from, to)) = menu else { return };
-        let Some(word) = self.document.find(block).map(|b| b.text.slice(from, to).text()) else { return };
+        let Some((block, from, to, word)) = menu else { return };
+        // The note may have been loaded anew in the meantime.
+        if self.document.find(block).is_none_or(|b| b.text.slice(from.min(b.text.len()), to.min(b.text.len())).text() != word) {
+            return;
+        }
         match suggestion {
             Some(suggestion) => {
                 let revision = self.document.replace_ranges(&[(block, from, to)], suggestion);
@@ -132,7 +135,7 @@ impl State {
             }
             None => {
                 match config::add_dictionary_word(&self.shell.config_path(), word) {
-                    Ok(settings) => self.shell.settings = settings,
+                    Ok(settings) => self.shell.settings = shell::allowed(settings),
                     Err(error) => self.shell.fail("toast.saveSettingsFailed", error),
                 }
                 self.shell.spelling.found.take();

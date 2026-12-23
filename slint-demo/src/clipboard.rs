@@ -130,6 +130,12 @@ impl Slice {
     }
 
     /// One whole block without text.
+    /// Rows and columns, if it is cells.
+    pub fn grid_size(&self) -> Option<(usize, usize)> {
+        let map = mdnote_core::table::Map::new(&tables::grid(self.table()?));
+        Some((map.height, map.width))
+    }
+
     pub fn block(kind: Kind) -> Self {
         Self { blocks: vec![block(kind, Rich::default(), Vec::new())], open: (false, false) }
     }
@@ -534,6 +540,7 @@ impl Reader {
         if let Some(chip) = Chip::read(element) {
             return self.line.push(&CHIP.to_string(), &Marks { chip: Some(Arc::new(chip)), ..marks.clone() });
         }
+        let marks = &marks_in(marks, element);
         // A block between runs of text.
         let holder = |reader: &mut Self, kind: Kind| {
             let mut children = reader.inside(&mut element.children(), marks);
@@ -693,7 +700,7 @@ impl Reader {
                             widths: widths.and_then(|w| w.split(',').map(|w| w.trim().parse().ok()).collect()),
                             align: align.filter(|a| matches!(*a, "left" | "center" | "right")).map(String::from),
                         };
-                        (attrs, self.inside(&mut cell.children(), marks))
+                        (attrs, self.inside(&mut cell.children(), &marks_in(marks, cell)))
                     };
                     cells.map(cell).collect()
                 });
@@ -708,18 +715,15 @@ impl Reader {
             "address" | "article" | "canvas" | "dd" | "div" | "dl" | "dt" | "fieldset" | "figcaption" | "figure"
             | "footer" | "form" | "header" | "hgroup" | "main" | "nav" | "output" | "section" | "summary" | "tr" => {
                 self.flush();
-                let marks = marks_in(marks, element);
-                element.children().for_each(|n| self.node(n, &marks));
+                element.children().for_each(|n| self.node(n, marks));
                 self.flush();
             }
-            _ => {
-                let marks = marks_in(marks, element);
-                element.children().for_each(|n| self.node(n, &marks));
-            }
+            _ => element.children().for_each(|n| self.node(n, marks)),
         }
     }
 
     fn item(&self, li: ElementRef<'_>, marks: &Marks) -> Arc<Block> {
+        let marks = &marks_in(marks, li);
         let checkbox = li
             .descendants()
             .filter_map(ElementRef::wrap)
@@ -922,6 +926,40 @@ mod tests {
     fn copied(source: &str) -> Clip {
         let document = marked(source);
         document.copy(document.selection).unwrap()
+    }
+
+    #[test]
+    fn blocks_pass_their_own_style_on() {
+        let red = pasted("|", &parse_html("<p style=\"color: red\">重要</p>"));
+        assert!(red.contains("color: red") && red.contains("重要"), "{red}");
+        let items = pasted("|", &parse_html("<ul><li style=\"font-weight: bold\">一</li><li>二</li></ul>"));
+        assert_eq!(items, "- **一**\n- 二");
+    }
+
+    #[test]
+    fn everything_selected_goes_as_a_whole() {
+        let mut document = marked("## ⟦标题⟧");
+        document.commit(document.delete_backward(document.selection).unwrap(), false);
+        assert_eq!(document.blocks[0].kind, Kind::Paragraph);
+        // The two steps are one to undo.
+        document.commit(document.replace(document.selection, "x", &Marks::default()).unwrap(), true);
+        document.fuse();
+        assert!(document.undo());
+        assert_eq!(serialize(&document).unwrap().trim_end(), "## 标题");
+        assert!(document.redo());
+        assert_eq!(serialize(&document).unwrap().trim_end(), "x");
+        let part = marked("## 标⟦题⟧");
+        assert_eq!(part.preview(&part.delete_backward(part.selection).unwrap())[0].kind, Kind::Heading(2));
+    }
+
+    #[test]
+    fn replacing_words_takes_the_selection_along() {
+        let mut document = marked("abc ⟦abc⟧ d");
+        let id = document.blocks[0].id;
+        let revision = document.replace_ranges(&[(id, 0, 3), (id, 4, 7)], "x").unwrap();
+        document.commit(revision, false);
+        let at = |offset| Pos { block: id, offset };
+        assert_eq!(document.selection, Selection { anchor: at(2), focus: at(3) });
     }
 
     #[test]

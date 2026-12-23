@@ -114,6 +114,10 @@ pub struct Overlay {
     pub picture: Option<BlockId>,
     pub resize: Option<Resize>,
     pub menu_picture: Option<BlockId>,
+    /// What Ctrl+A selected.
+    pub all: Option<Selection>,
+    /// What was selected has just been cleared for what comes next; both are one step to undo.
+    pub cleared: bool,
 }
 
 impl Default for Overlay {
@@ -135,6 +139,8 @@ impl Default for Overlay {
             picture: None,
             resize: None,
             menu_picture: None,
+            all: None,
+            cleared: false,
         }
     }
 }
@@ -679,6 +685,63 @@ impl State {
         Selection { anchor: Pos { offset: from, ..pos }, focus: Pos { offset: to, ..pos } }
     }
 
+    /// On Windows, a double click takes the spaces after the word along.
+    pub fn with_spaces(&self, unit: Selection) -> Selection {
+        if self.over.unit != Unit::Word {
+            return unit;
+        }
+        let text = self.document.find(unit.focus.block).map(|b| b.text.text()).unwrap_or_default();
+        let rest = text.get(unit.focus.offset..).unwrap_or("");
+        let spaces = rest.len() - rest.trim_start_matches([' ', '\t', '\u{a0}']).len();
+        Selection { focus: Pos { offset: unit.focus.offset + spaces, ..unit.focus }, ..unit }
+    }
+
+    /// The menu of the text, which the old program had from the browser.
+    pub fn open_text_menu(&mut self, ui: &BlitzWindow, x: f32, y: f32) {
+        let hit = self.view.hit(x, y);
+        // The caret goes to the pointer, unless that is in what is selected.
+        if let Some(Hit::Text(place)) = hit
+            && self.foreign.is_none()
+            && self.chosen_rows().is_none()
+            && !self.cells().is_some_and(|_| self.in_cells(x, y))
+        {
+            let within = self.document.span(self.document.selection).iter().any(|(b, from, to)| {
+                b.id == place.block && from < to && (*from..=*to).contains(&place.offset)
+            });
+            if !within {
+                self.over.all = None;
+                self.go(place, false);
+                self.reveal = false;
+            }
+        }
+        let some = !self.document.selection.collapsed() || self.foreign.is_some() || self.atom().is_some() || self.cells().is_some();
+        ui.set_text_menu_selected(some);
+        ui.set_text_menu_editable(self.foreign.is_none());
+        ui.set_can_undo(self.document.can_undo());
+        ui.set_can_redo(self.document.can_redo());
+        let zoom = self.zoom();
+        ui.set_popup_x(ui.get_area_x() + x * zoom);
+        ui.set_popup_y(ui.get_area_y() + y * zoom);
+        ui.set_popup("text".into());
+        self.moved = true;
+        ui.window().request_redraw();
+    }
+
+    pub fn text_command(&mut self, ui: &BlitzWindow, command: &str) {
+        ui.set_popup(Default::default());
+        ui.invoke_focus_editor();
+        match command {
+            "undo" => self.undo(false),
+            "redo" => self.undo(true),
+            "cut" => self.cut(),
+            "copy" => self.copy_and_say(),
+            "paste" => self.paste(false),
+            "paste-plain" => self.paste(true),
+            _ => self.select_all(),
+        }
+        self.moved = true;
+    }
+
     /// The selection from the first word or paragraph to the one at `pos`.
     pub fn grown(&self, pos: Pos) -> Selection {
         let here = self.unit_at(pos);
@@ -1020,7 +1083,7 @@ impl State {
         self.place_table(ui);
         let busy = self.dragging || self.table_held() || self.over.resize.is_some() || self.composition.is_some() || self.over.press.is_some() || self.over.menu.is_some();
         let mut toolbar = None;
-        if focused && !busy && !selection.collapsed() && self.foreign.is_none() && ui.get_popup().is_empty() {
+        if focused && !busy && self.over.all != Some(selection) && !selection.collapsed() && self.foreign.is_none() && ui.get_popup().is_empty() {
             let span: Vec<_> = self.document.span(selection).iter().map(|(b, from, to)| (b.id, *from, *to)).collect();
             if let Some((left, right)) = self.view.text_extent(&span) {
                 let start = span.iter().find(|(_, from, to)| from < to).map(|(id, from, _)| (*id, *from));
