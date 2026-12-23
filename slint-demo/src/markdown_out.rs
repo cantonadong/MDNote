@@ -210,7 +210,7 @@ fn leaf(block: &Block, modes: &[Mode]) -> Option<String> {
 fn write(block: &Block, rich: &Rich, mode: Mode) -> Option<String> {
     if mode == Mode::Html {
         let (open, close) = block.frame();
-        return Some(format!("{open}{}{close}", rich.html(None)));
+        return Some(format!("{open}{}{close}", rich.html()));
     }
     Some(match block.kind {
         Kind::Heading(level) => {
@@ -253,7 +253,7 @@ fn gfm(table: &Block) -> Option<String> {
             };
             // A line break only exists as a tag here.
             let modes = [Mode::Markdown, Mode::Tags];
-            modes.iter().find_map(whole).unwrap_or_else(|| text.html(None).replace('|', "&#124;"))
+            modes.iter().find_map(whole).unwrap_or_else(|| text.html().replace('|', "&#124;"))
         });
         format!("| {} |", cells.collect::<Vec<_>>().join(" | "))
     });
@@ -365,7 +365,7 @@ pub(crate) fn stored(block: &Block, outermost: bool, clean: fn(&Rich) -> Rich) -
             let end = if text.ends_with('\n') { "&#10;" } else { "" };
             format!("<pre><code{class}>{}{end}</code></pre>", text.replace('\n', "&#10;"))
         }
-        Kind::Summary => format!("<summary>{}</summary>", text.html(None)),
+        Kind::Summary => format!("<summary>{}</summary>", text.html()),
         Kind::Table { .. } => {
             let (tag, columns) = tables::table_open(block, false);
             wrap(&tag, "</table>", format!("{columns}<tbody>{}</tbody>", inside()))
@@ -382,7 +382,7 @@ pub(crate) fn stored(block: &Block, outermost: bool, clean: fn(&Rich) -> Rich) -
         ),
         _ => {
             let (open, close) = block.frame();
-            format!("{open}{}{}{close}", text.html(None), inside())
+            format!("{open}{}{}{close}", text.html(), inside())
         }
     }
 }
@@ -526,6 +526,7 @@ fn delimiters(marks: &Marks, mode: Mode, text: &str) -> Vec<Delimiter> {
         underline: marks.underline.filter(|u| *u != crate::blocks::Underline::Wavy),
         color: marks.color.clone(),
         highlight: marks.highlight.clone(),
+        mention: marks.mention,
         ..Marks::default()
     };
     result.extend(html(&inner));
@@ -557,7 +558,7 @@ fn inline(text: &Rich, mode: Mode, block_start: bool) -> Option<String> {
     };
     let mut active: Vec<Delimiter> = Vec::new();
     let mut line_start = block_start;
-    for (run, marks) in &rich(chars).0 {
+    for (run, marks) in &rich(chars).mentions().0 {
         let mut want = delimiters(marks, mode, run);
         // Keep what is open and still wanted, whatever the order, to avoid closing and
         // reopening formatting in the middle of a word.
@@ -573,6 +574,11 @@ fn inline(text: &Rich, mode: Mode, block_start: bool) -> Option<String> {
             put(&mut out, &delimiter.open, true);
             line_start = false;
             active.push(delimiter);
+        }
+        if marks.chip.is_some() {
+            out.push_str(&Rich::new(run, Marks { chip: marks.chip.clone(), ..Marks::default() }).html());
+            line_start = false;
+            continue;
         }
         let autolink = active.last().is_some_and(|d| d.link && d.open == "<");
         for (i, line) in run.split('\n').enumerate() {

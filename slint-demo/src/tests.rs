@@ -361,14 +361,14 @@ fn sample_kinds() {
         texts,
         [
             "标题 1", "", "标题 二 code", "纯文本，粗体、斜体、删除线、代码 和 链接。", "第一行\n第二行",
-            "　　全角缩进 下划线 波浪", "橙高亮彩色", "int a = 1;\n\nint b = 2;", "缩进代码", "Setext", "结尾",
+            "　　全角缩进 下划线 波浪", "橙高亮彩色", "int a = 1;\n\nint b = 2;", "缩进代码", "\u{fffc}", "Setext", "结尾",
         ]
     );
     let read_only: Vec<&str> = document.blocks.iter().filter(|b| !b.editable()).map(|b| b.source.as_ref().unwrap().text.trim()).collect();
-    assert_eq!(read_only.len(), 4, "{read_only:?}");
+    assert_eq!(read_only.len(), 3, "{read_only:?}");
     // One Markdown list with and without check boxes.
     assert!(read_only[0].starts_with("- 列表"));
-    assert!(read_only[1].starts_with("<a data-path") && read_only[2].starts_with("[ref]:") && read_only[3].contains("<kbd>"));
+    assert!(read_only[1].starts_with("[ref]:") && read_only[2].contains("<kbd>"));
 }
 
 #[test]
@@ -414,6 +414,33 @@ fn what_marks_cannot_hold_is_read_only() {
         let pos = Selection::caret(document.blocks[0].id, 0);
         assert!(document.replace(pos, "x", &Marks::default()).is_err());
     }
+}
+
+#[test]
+fn chips_and_mentions() {
+    let chip = |path: &str, label: &str| {
+        format!("<a data-path=\"{path}\" data-id=\"1f\" data-type=\"page-link\" href=\"#\" class=\"link-chip\" title=\"{path}\"><span class=\"link-chip-icon\">📄</span>{label}</a>")
+    };
+    let source = format!("见 {} 和 @张三 说@李@王 `@码`", chip("D:\\a\\页.md", "页"));
+    let mut document = only_block(&source);
+    assert_eq!(document.blocks[0].text.text(), "见 \u{fffc} 和 @张三 说@李@王 @码");
+    let end = document.blocks[0].text.len();
+    let caret = Selection::caret(document.blocks[0].id, end);
+    let revision = document.replace(caret, "。", &Marks::default()).unwrap();
+    document.commit(revision, false);
+    let saved = serialize(&document).unwrap();
+    let (before, after) = saved.split_once("</a>").unwrap();
+    assert!(source.starts_with(before), "{saved}");
+    let mentions: Vec<&str> = after.split("data-type=\"mention\">").skip(1).map(|p| p.split("</span>").next().unwrap()).collect();
+    // Code is not marked, but does not end one either.
+    assert_eq!(mentions, ["@张三", "@李", "@王", "。"]);
+    // What is typed next to a chip is text, and text can replace it.
+    let id = document.blocks[0].id;
+    let at = "见 \u{fffc}".len();
+    assert_eq!(document.marks_for(Selection::caret(id, at)), Marks::default());
+    let revision = document.delete_backward(Selection::caret(id, at)).unwrap();
+    document.commit(revision, false);
+    assert!(document.blocks[0].text.text().starts_with("见  和"));
 }
 
 #[test]

@@ -91,7 +91,7 @@ impl Draft<'_> {
             BlockType::Callout => holder(Kind::Callout, vec![self.paragraph(text)]),
             BlockType::Quote => holder(Kind::Quote, vec![self.paragraph(text)]),
             BlockType::Code => {
-                let text = Rich::new(&text.text(), Marks::default());
+                let text = Rich::new(&text.plain(), Marks::default());
                 self.block(Kind::Code(Some("plaintext".into())), text, Vec::new())
             }
             BlockType::Columns(count) => {
@@ -268,15 +268,20 @@ impl Document {
     pub fn clear_row(&self, row: BlockId) -> Edit {
         let draft = Draft::new(self);
         let path = draft.path(row)?;
-        let mut text = Vec::new();
+        let mut text = Rich::default();
+        let mut first = true;
         for leaf in leaves_of(draft.get(&path)) {
             match leaf.kind {
                 Kind::Opaque => return Err(ReadOnly),
                 Kind::Rule | Kind::Image(_) => {}
-                _ => text.push(leaf.text.text()),
+                _ => {
+                    text.push(if first { "" } else { "\n" }, &Marks::default());
+                    text.append(&leaf.text.cleared());
+                    first = false;
+                }
             }
         }
-        let nodes = vec![draft.paragraph(Rich::new(&text.join("\n"), Marks::default()))];
+        let nodes = vec![draft.paragraph(text)];
         self.placed(draft, &path, nodes, true)
     }
 
@@ -287,7 +292,7 @@ impl Document {
             let path = draft.path(id)?;
             let block = draft.edit(&path);
             let mut text = block.text.slice(0, from);
-            text.push(&block.text.slice(from, to).text(), &Marks::default());
+            text.append(&block.text.slice(from, to).cleared());
             text.append(&block.text.slice(to, block.text.len()));
             block.text = text;
         }

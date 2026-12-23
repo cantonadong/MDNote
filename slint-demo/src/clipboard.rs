@@ -3,7 +3,7 @@
 
 use crate::{
     blocks::{
-        Block, BlockId, CellAttrs, Document, Kind, Marks, Nodes, Picture, Pos, ReadOnly, Revision, Rich, Selection, Underline,
+        Block, BlockId, CHIP, CellAttrs, Chip, Document, Kind, Marks, Nodes, Picture, Pos, ReadOnly, Revision, Rich, Selection, Underline,
         events, leaves, leaves_of, with_element,
     },
     edit::Draft,
@@ -97,7 +97,7 @@ fn plain(blocks: &[Arc<Block>], indent: usize) -> String {
             }
             Kind::Table { .. } => out.push(tables::tsv(block, |cell| plain(cell, 0))),
             _ if block.kind.container() => out.push(plain(&block.children, indent)),
-            _ => out.push(block.text.text()),
+            _ => out.push(block.text.plain()),
         }
     }
     out.join("\n")
@@ -157,7 +157,7 @@ impl Document {
             // Part of one block is just text.
             let text = block.text.slice(*from, *to);
             let slice = Slice { blocks: vec![Arc::new(Block::new(Kind::Paragraph, text, Vec::new()))], open: (true, true) };
-            return (from != to).then(|| Clip { text: slice.blocks[0].text.text(), html: slice.html(), slice });
+            return (from != to).then(|| Clip { text: slice.blocks[0].text.plain(), html: slice.html(), slice });
         }
         let (first, last) = (span.first()?.0, span.last()?.0);
         let draft = Draft::new(self);
@@ -251,6 +251,9 @@ impl Document {
                     text.push("\n", &Marks::default());
                 }
                 text.append(&leaf.text);
+            }
+            if matches!(target.kind, Kind::Code(_)) {
+                text = Rich::new(&text.plain(), Marks::default());
             }
             draft.type_text(caret, &text)?;
             return Ok(draft.caret(Pos { offset: caret.offset + text.len(), ..caret }));
@@ -495,6 +498,9 @@ impl Reader {
         let Some(element) = ElementRef::wrap(node) else { return };
         let attr = |name: &str| element.value().attr(name);
         let kind = attr("data-type");
+        if let Some(chip) = Chip::read(element) {
+            return self.line.push(&CHIP.to_string(), &Marks { chip: Some(Arc::new(chip)), ..marks.clone() });
+        }
         // A block between runs of text.
         let holder = |reader: &mut Self, kind: Kind| {
             let mut children = reader.inside(&mut element.children(), marks);

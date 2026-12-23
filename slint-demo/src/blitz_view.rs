@@ -29,7 +29,7 @@ pub struct BarHit {
     pub target: BarTarget,
     pub part: ScrollbarPart,
 }
-use crate::blocks::{Block, BlockId, Kind, Nodes, at, find, leaves_of, visible};
+use crate::blocks::{CHIP, Block, BlockId, Kind, Nodes, at, find, leaves_of, visible};
 use crate::image_net::{ImageLoader, RedrawShell};
 use crate::tiptap_dom;
 use blitz_dom::{DocumentConfig, LocalName, NodeId, Point, QualName, local_name, node::TextLayout, ns};
@@ -919,18 +919,78 @@ impl BlitzView {
         Cursor::from_byte_index(&text.layout, place.offset.min(text.text.len()), affinity)
     }
 
+    /// The chips in a text block: where they are in the text, and their elements.
+    fn chips(&self, block: &Block) -> Vec<(usize, NodeId)> {
+        let mut at = 0;
+        let mut offsets = Vec::new();
+        for (text, marks) in &block.text.0 {
+            if marks.chip.is_some() {
+                offsets.extend((0..text.len()).step_by(CHIP.len_utf8()).map(|i| at + i));
+            }
+            at += text.len();
+        }
+        if offsets.is_empty() {
+            return Vec::new();
+        }
+        let mut nodes = Vec::new();
+        let mut open: Vec<NodeId> = self.elements.get(&block.id).copied().into_iter().collect();
+        while let Some(id) = open.pop() {
+            let Some(node) = self.doc.get_node(id) else { continue };
+            if node.attr(local_name!("class")).is_some_and(|c| c.split(' ').any(|c| c == "link-chip")) {
+                nodes.push(id);
+            } else {
+                open.extend(node.children.iter().rev());
+            }
+        }
+        offsets.into_iter().zip(nodes).collect()
+    }
+
     /// The caret position in a text block nearest to a point relative to its text.
     fn place_at(&self, block: &Block, x: f32, y: f32) -> Option<Place> {
-        let (text, ..) = self.text_of(block)?;
+        let (text, left, top) = self.text_of(block)?;
+        // The layout knows a chip only as a gap in the text.
+        for (offset, node) in self.chips(block) {
+            let ((x0, x1), (y0, y1)) = (self.extent(node, false), self.extent(node, true));
+            if (x0..x1).contains(&(x + left)) && (y0..y1).contains(&(y + top)) {
+                let after = x + left > (x0 + x1) / 2.;
+                let offset = offset + if after { CHIP.len_utf8() } else { 0 };
+                return Some(Place { block: block.id, offset, upstream: false });
+            }
+        }
         let scale = text.layout.scale();
         let cursor = Cursor::from_point(&text.layout, x * scale, y * scale);
         // The layout may hold one more line break than the text.
         let len = block.text.len();
-        Some(Place {
-            block: block.id,
-            offset: cursor.index().min(len),
-            upstream: cursor.affinity() == Affinity::Upstream && cursor.index() < len,
-        })
+        let mut offset = cursor.index().min(len);
+        // Next to a chip, the side it is on tells.
+        for (at, node) in self.chips(block) {
+            let (y0, y1) = self.extent(node, true);
+            if (at..=at + CHIP.len_utf8()).contains(&offset) && (y0..y1).contains(&(y + top)) {
+                let before = x + left <= self.extent(node, false).0;
+                offset = if before { offset.min(at) } else { offset.max(at + CHIP.len_utf8()) };
+            }
+        }
+        let upstream = cursor.affinity() == Affinity::Upstream && offset < len && offset == cursor.index();
+        Some(Place { block: block.id, offset, upstream })
+    }
+
+    /// The link at view coordinates: its element and the text block it is in.
+    pub fn link_at(&mut self, x: f32, y: f32) -> Option<(NodeId, BlockId)> {
+        self.layout();
+        let mut id = self.doc.hit(x, y + self.scroll_y)?.node_id;
+        let mut link = None;
+        loop {
+            let node = self.doc.get_node(id)?;
+            if node.data.is_element_with_tag_name(&local_name!("a")) {
+                link = link.or(Some(id));
+            }
+            if link.is_some()
+                && let Some((block, _)) = self.elements.iter().find(|(_, n)| **n == id)
+            {
+                return link.map(|l| (l, *block));
+            }
+            id = node.parent?;
+        }
     }
 
     /// Where an element is along one axis, in document coordinates.
@@ -1027,9 +1087,11 @@ impl BlitzView {
         let block = self.block(place.block)?;
         if let Some((text, left, top)) = self.text_of(block) {
             let scale = text.layout.scale();
+            let chip = self.chips(block).into_iter().find(|c| c.0 == place.offset);
+            let place = Place { upstream: place.upstream && chip.is_none(), ..place };
             let rect = self.cursor(text, place).geometry(&text.layout, scale);
             return Some(Caret {
-                x: left + rect.x0 as f32 / scale,
+                x: chip.map_or(left + rect.x0 as f32 / scale, |(_, node)| self.extent(node, false).0),
                 y: top + rect.y0 as f32 / scale - self.scroll_y,
                 height: ((rect.y1 - rect.y0) as f32 / scale).max(1.),
             });

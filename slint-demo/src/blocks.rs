@@ -122,6 +122,60 @@ pub struct Marks {
     pub highlight: Option<String>,
     /// Every attribute of the `<a>`.
     pub link: Option<Vec<(String, String)>>,
+    /// Makes each `CHIP` character a page or file link; never together with a link or code.
+    pub chip: Option<Arc<Chip>>,
+    /// Where the "@" of a mention is. Only `Rich::mentions` sets it, for output.
+    pub mention: Option<usize>,
+}
+
+/// Stands for a chip in the text.
+pub const CHIP: char = '\u{fffc}';
+/// Follows a chip on screen and is as long as `CHIP`, so that offsets there are those of the
+/// text: the layout has no text for the chip itself.
+const AFTER_CHIP: &str = "\u{200b}";
+
+/// A link to a page or file, shown with its name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Chip {
+    /// Opens in the editor rather than in another program.
+    pub page: bool,
+    pub path: String,
+    /// In the link registry.
+    pub id: Option<String>,
+}
+
+impl Chip {
+    fn html(&self) -> String {
+        let name = self.path.rsplit(['\\', '/']).next().unwrap_or_default();
+        let end = name.len().wrapping_sub(3);
+        let page = self.page && name.get(end..).is_some_and(|e| e.eq_ignore_ascii_case(".md"));
+        let mut label = String::new();
+        escape_text(if page { &name[..end] } else { name }, &mut label);
+        let path = escape_attr(&self.path);
+        let id = self.id.as_ref().map_or(String::new(), |id| format!(" data-id=\"{}\"", escape_attr(id)));
+        let (kind, icon) = if self.page { ("page-link", "📄") } else { ("file-link", "📎") };
+        format!(
+            "<a data-path=\"{path}\"{id} data-type=\"{kind}\" href=\"#\" class=\"link-chip\" title=\"{path}\"><span class=\"link-chip-icon\">{icon}</span>{label}</a>"
+        )
+    }
+
+    pub(crate) fn read(element: ElementRef<'_>) -> Option<Self> {
+        let value = element.value();
+        let page = match value.attr("data-type") {
+            Some("page-link") => true,
+            Some("file-link") => false,
+            _ => return None,
+        };
+        let known = ["data-path", "data-id", "data-type", "href", "class", "title"];
+        let whole = value.attrs().all(|(k, _)| known.contains(&k))
+            && element.descendants().skip(1).all(|n| match n.value() {
+                Node::Text(_) => true,
+                Node::Element(e) => e.name() == "span" && e.attr("class") == Some("link-chip-icon"),
+                _ => false,
+            });
+        let path = value.attr("data-path").filter(|p| whole && value.name() == "a" && !p.is_empty())?;
+        Some(Self { page, path: path.into(), id: value.attr("data-id").filter(|i| !i.is_empty()).map(String::from) })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,7 +207,8 @@ impl Marks {
 
     fn cost(&self) -> usize {
         let text = |s: &Option<String>| s.as_ref().map_or(0, String::capacity);
-        text(&self.underline_color)
+        self.chip.as_ref().map_or(0, |c| c.path.capacity() + 64)
+            + text(&self.underline_color)
             + text(&self.color)
             + text(&self.highlight)
             + self.link.iter().flatten().map(|(k, v)| k.capacity() + v.capacity()).sum::<usize>()
@@ -218,6 +273,9 @@ impl Marks {
         }
         if self.code {
             tags.push(("<code>".into(), "</code>"));
+        }
+        if let Some(at) = self.mention {
+            tags.push((format!("<span data-mention-token=\"mention-{at}\" data-type=\"mention\">"), "</span>"));
         }
         tags
     }
@@ -285,10 +343,54 @@ impl Rich {
         if text.is_empty() {
             return;
         }
+        if marks.chip.is_some() && (marks.link.is_some() || marks.code) {
+            return self.push(text, &Marks { link: None, code: false, ..marks.clone() });
+        }
         match self.0.last_mut() {
             Some((last, m)) if m == marks => last.push_str(text),
             _ => self.0.push((text.into(), marks.clone())),
         }
+    }
+
+    pub fn chip(chip: Chip) -> Self {
+        Self::new(CHIP.encode_utf8(&mut [0; 4]), Marks { chip: Some(Arc::new(chip)), ..Marks::default() })
+    }
+
+    /// The text without chips, for where there can only be text.
+    pub fn plain(&self) -> String {
+        self.0.iter().filter(|(_, m)| m.chip.is_none()).map(|(t, _)| t.as_str()).collect()
+    }
+
+    /// The same without formatting.
+    pub fn cleared(&self) -> Self {
+        let mut result = Self::default();
+        for (text, marks) in &self.0 {
+            result.push(text, &Marks { chip: marks.chip.clone(), ..Marks::default() });
+        }
+        result
+    }
+
+    /// With the marks of mentions: from every "@" to the next space, line break or chip.
+    pub fn mentions(&self) -> std::borrow::Cow<'_, Self> {
+        if !self.0.iter().any(|(t, m)| t.contains('@') && !m.code) {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut result = Self::default();
+        let (mut at, mut token) = (0, None);
+        for (text, marks) in &self.0 {
+            for ch in text.chars() {
+                match ch {
+                    '@' => token = Some(at),
+                    ' ' | '\n' => token = None,
+                    _ if marks.chip.is_some() => token = None,
+                    _ => {}
+                }
+                at += ch.len_utf8();
+                let mention = token.filter(|_| !marks.code);
+                result.push(ch.encode_utf8(&mut [0; 4]), &Marks { mention, ..marks.clone() });
+            }
+        }
+        std::borrow::Cow::Owned(result)
     }
 
     pub fn append(&mut self, other: &Rich) {
@@ -318,25 +420,35 @@ impl Rich {
         for (text, marks) in &self.0 {
             end += text.len();
             if offset <= end {
-                return marks.clone();
+                return Marks { chip: None, ..marks.clone() };
             }
         }
-        self.0.last().map(|(_, m)| m.clone()).unwrap_or_default()
+        self.0.last().map(|(_, m)| Marks { chip: None, ..m.clone() }).unwrap_or_default()
     }
 
     /// Formatting of the character that starts at `offset`.
     pub fn marks_after(&self, offset: usize) -> Marks {
-        self.slice(offset, self.len()).0.into_iter().next().map(|(_, m)| m).unwrap_or_default()
+        let first = self.slice(offset, self.len()).0.into_iter().next();
+        first.map(|(_, m)| Marks { chip: None, ..m }).unwrap_or_default()
     }
 
-    /// Inline HTML in the old editor's DOM shape. `composing` underlines an input method's
-    /// pending text.
-    pub fn html(&self, composing: Option<(usize, usize)>) -> String {
+    /// Inline HTML as files hold it.
+    pub fn html(&self) -> String {
+        self.write_html(None, false)
+    }
+
+    /// Inline HTML in the old editor's DOM shape, to be shown. `composing` underlines an input
+    /// method's pending text.
+    pub fn shown_html(&self, composing: Option<(usize, usize)>) -> String {
+        self.write_html(composing, true)
+    }
+
+    fn write_html(&self, composing: Option<(usize, usize)>, shown: bool) -> String {
         const COMPOSING: &str = "<span class=\"mdnote-composing\">";
         let mut out = String::new();
         let mut active: Vec<(String, &str)> = Vec::new();
         let mut at = 0;
-        for (text, marks) in &self.0 {
+        for (text, marks) in &self.mentions().0 {
             let (start, end) = (at, at + text.len());
             at = end;
             let mut cuts = vec![start, end];
@@ -357,6 +469,13 @@ impl Rich {
                 for tag in want.drain(keep..) {
                     out.push_str(&tag.0);
                     active.push(tag);
+                }
+                if let Some(chip) = &marks.chip {
+                    for _ in text[cut[0] - start..cut[1] - start].chars() {
+                        out.push_str(&chip.html());
+                        out.push_str(if shown { AFTER_CHIP } else { "" });
+                    }
+                    continue;
                 }
                 for (i, line) in text[cut[0] - start..cut[1] - start].split('\n').enumerate() {
                     if i > 0 {
@@ -427,7 +546,7 @@ impl Block {
     /// Adds text at the end, in the formatting this block can hold.
     pub fn append(&mut self, text: &Rich) {
         if matches!(self.kind, Kind::Code(_)) {
-            self.text.push(&text.text(), &Marks::default());
+            self.text.push(&text.plain(), &Marks::default());
         } else {
             self.text.append(text);
         }
@@ -439,7 +558,7 @@ impl Block {
         if let Kind::Code(language) = &self.kind {
             return tiptap_dom::code_text(language.as_deref(), &self.text.text(), composing);
         }
-        let mut html = self.text.html(composing);
+        let mut html = self.text.shown_html(composing);
         if self.text.is_empty() || self.text.0.last().is_some_and(|(t, _)| t.ends_with('\n')) {
             html.push_str(TRAILING_BREAK);
         }
@@ -1067,6 +1186,12 @@ fn inline(parent: ElementRef<'_>, marks: &Marks, out: &mut Rich, spaces: &mut Sp
                     continue;
                 }
                 let element = ElementRef::wrap(node)?;
+                if let Some(chip) = Chip::read(element) {
+                    // Which is something, so a space after it stays.
+                    spaces.element("img");
+                    out.push(&CHIP.to_string(), &Marks { chip: Some(Arc::new(chip)), ..marks.clone() });
+                    continue;
+                }
                 let before = out.len();
                 inline(element, &with_element(marks, element)?, out, spaces)?;
                 // Formatting belongs to text here: an empty link would be lost.
@@ -1108,6 +1233,10 @@ pub(crate) fn with_element(marks: &Marks, element: ElementRef<'_>) -> Option<Mar
             marks.highlight = Some(color.into());
         }
         "span" => {
+            // Mentions are found again in the text.
+            if attr("data-type") == Some("mention") && only(&["data-type", "data-mention-token"]) {
+                return Some(marks);
+            }
             if attr("data-wavy") == Some("") && attrs.len() == 1 {
                 if marks.underline.is_some_and(|u| u != Underline::Wavy) {
                     return None;

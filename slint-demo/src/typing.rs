@@ -264,7 +264,7 @@ impl Draft<'_> {
             Start::Code(language) => {
                 let block = self.edit(path);
                 block.kind = Kind::Code(Some(language));
-                block.text = Rich::new(&rest.text(), Marks::default());
+                block.text = Rich::new(&rest.plain(), Marks::default());
                 return true;
             }
             Start::Rule => {
