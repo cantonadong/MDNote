@@ -18,6 +18,8 @@ export component BlockMenu {
     in property <bool> table-has-index-column: false;
     in property <bool> is-code-block: false;
     in property <bool> submenu-on-left: false;
+    // From the menu's top to where its submenu has to end.
+    in property <length> space-below: 10000px;
 
     callback item-clicked(string);
     callback copy-clicked();
@@ -138,7 +140,7 @@ export component BlockMenu {
 
     if root.mode == "actions" && root.format-menu-open: MenuSurface {
         x: root.submenu-on-left ? -(self.width) : parent.width;
-        y: format-entry.y - 4px;
+        y: min(format-entry.y - 4px, root.space-below - self.height);
         width: max(160px, root.menu-width);
         height: max(38px, root.submenu-height);
         shadow-blur: 20px;
@@ -196,33 +198,8 @@ export component SlashMenu {
         ? 40px
         : min(320px, root.items.length * 30px + 8px);
 
-    FocusScope {
-        key-pressed(event) => {
-            if event.text == Key.DownArrow {
-                if root.items.length > 0 {
-                    root.highlight-changed(root.highlight-index + 1 >= root.items.length ? 0 : root.highlight-index + 1);
-                }
-                return accept;
-            }
-            if event.text == Key.UpArrow {
-                if root.items.length > 0 {
-                    root.highlight-changed(root.highlight-index - 1 < 0 ? root.items.length - 1 : root.highlight-index - 1);
-                }
-                return accept;
-            }
-            if event.text == Key.Return {
-                if root.items.length > 0 && root.highlight-index >= 0 && root.highlight-index < root.items.length {
-                    root.item-clicked(root.items[root.highlight-index].key);
-                }
-                return accept;
-            }
-            if event.text == Key.Escape {
-                root.close-requested();
-                return accept;
-            }
-            return reject;
-        }
-
+    // The keys come from the editor, which keeps the focus.
+    Rectangle {
         MenuSurface {
             width: parent.width;
             height: parent.height;

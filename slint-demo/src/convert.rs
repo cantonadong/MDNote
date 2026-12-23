@@ -4,15 +4,15 @@
 //! They act on rows: a list item, or else a whole top-level block.
 
 use crate::{
-    blocks::{Block, BlockId, Document, Kind, Marks, Nodes, Pos, ReadOnly, Revision, Rich, Selection, leaves, leaves_of},
+    blocks::{Block, BlockId, CellAttrs, Chip, Document, Kind, Marks, Nodes, Pos, ReadOnly, Revision, Rich, Selection, leaves, leaves_of},
     edit::Draft,
 };
 use std::sync::Arc;
 
 type Edit = Result<Revision, ReadOnly>;
 
-/// The block types on offer that need nothing but the text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The block types on offer.
+#[derive(Clone, Debug, PartialEq)]
 pub enum BlockType {
     Paragraph,
     Heading(u8),
@@ -25,6 +25,12 @@ pub enum BlockType {
     Code,
     Columns(u32),
     Rule,
+    /// Three rows, with columns of these widths.
+    Table(Vec<u32>),
+    /// A link to a page or file, on a line of its own.
+    Chip(Chip),
+    /// A web link: address and title.
+    Link(String, String),
 }
 
 /// Lists that become one when they come to stand next to each other here.
@@ -73,14 +79,16 @@ fn is_empty(block: &Block) -> bool {
 }
 
 impl Draft<'_> {
-    /// Blocks of type `to` holding `text`. What has no place to write after it, or in it, comes
-    /// with a paragraph.
-    fn build(&self, to: BlockType, text: Rich) -> Nodes {
+    /// Blocks of type `to` holding `text`, or new ones. What has no place to write after it, or
+    /// in it, comes with a paragraph.
+    fn build(&self, to: &BlockType, text: Option<Rich>) -> Nodes {
+        let new = text.is_none();
+        let text = text.unwrap_or_default();
         let holder = |kind: Kind, children: Nodes| self.block(kind, Rich::default(), children);
         let list = |list: Kind, item: Kind, text: Rich| holder(list, vec![holder(item, vec![self.paragraph(text)])]);
         vec![match to {
             BlockType::Paragraph => self.paragraph(text),
-            BlockType::Heading(level) => self.block(Kind::Heading(level), text, Vec::new()),
+            BlockType::Heading(level) => self.block(Kind::Heading(*level), text, Vec::new()),
             BlockType::Bullet => list(Kind::Bullet { tight: true }, Kind::Item, text),
             BlockType::Ordered => list(Kind::Ordered { start: 1, tight: true }, Kind::Item, text),
             BlockType::Tasks => list(Kind::Tasks, Kind::Task(false), text),
@@ -97,8 +105,35 @@ impl Draft<'_> {
             BlockType::Columns(count) => {
                 let mut text = Some(text);
                 let column = |_| holder(Kind::Column, vec![self.paragraph(text.take().unwrap_or_default())]);
-                let columns = holder(Kind::Columns(count), (0..count).map(column).collect());
+                let columns = holder(Kind::Columns(*count), (0..*count).map(column).collect());
                 return vec![columns, self.paragraph(Rich::default())];
+            }
+            BlockType::Table(widths) => {
+                let mut text = Some(text);
+                let mut row = |header: bool| {
+                    let cell = |width: &u32| {
+                        let attrs = CellAttrs { header, colspan: 1, rowspan: 1, widths: Some(vec![*width]), align: None };
+                        holder(Kind::Cell(attrs), vec![self.paragraph(text.take().unwrap_or_default())])
+                    };
+                    holder(Kind::Row, widths.iter().map(cell).collect())
+                };
+                let rows = vec![row(true), row(false), row(false)];
+                holder(Kind::Table { header_row: false, header_column: false, index: false }, rows)
+            }
+            BlockType::Chip(chip) => {
+                let link = self.paragraph(Rich::chip(chip.clone()));
+                return if new { vec![link] } else { vec![link, self.paragraph(text)] };
+            }
+            BlockType::Link(href, title) => {
+                let link = Some(vec![("href".to_owned(), href.clone())]);
+                let mut linked = Rich::default();
+                if new {
+                    linked.push(title, &Marks { link: link.clone(), ..Marks::default() });
+                }
+                for (text, marks) in &text.0 {
+                    linked.push(text, &Marks { link: link.clone(), ..marks.clone() });
+                }
+                self.paragraph(linked)
             }
             BlockType::Rule => return vec![self.block(Kind::Rule, Rich::default(), Vec::new()), self.paragraph(text)],
         }]
@@ -175,6 +210,7 @@ impl Document {
                 Kind::Code(_) => BlockType::Code,
                 Kind::Columns(count) => BlockType::Columns(*count),
                 Kind::Rule => BlockType::Rule,
+                Kind::Table { .. } => BlockType::Table(Vec::new()),
                 _ => return None,
             })
         };
@@ -202,7 +238,7 @@ impl Document {
         let draft = Draft::new(self);
         let path = draft.path(row)?;
         inline(draft.get(&path))?;
-        let nodes = draft.build(to, Rich::default());
+        let nodes = draft.build(&to, None);
         self.placed(draft, &path, nodes, true)
     }
 
@@ -210,19 +246,20 @@ impl Document {
     pub fn add_block(&self, row: BlockId, to: BlockType) -> Edit {
         let draft = Draft::new(self);
         let path = draft.path(row)?;
-        let nodes = draft.build(to, Rich::default());
-        let empty = is_empty(draft.get(&path));
+        let nodes = draft.build(&to, None);
+        let empty = is_empty(draft.get(&path)) && !matches!(draft.get(&path).kind, Kind::Table { .. });
         self.placed(draft, &path, nodes, empty)
     }
 
     /// "Turn into" for one row.
     pub fn convert_row(&self, row: BlockId, to: BlockType) -> Edit {
-        if self.block_type(row) == Some(to) {
+        let now = self.block_type(row);
+        if now.as_ref() == Some(&to) || matches!((&now, &to), (Some(BlockType::Table(_)), BlockType::Table(_))) {
             return Ok(self.unchanged(self.selection));
         }
         let draft = Draft::new(self);
         let path = draft.path(row)?;
-        let nodes = draft.build(to, inline(draft.get(&path))?);
+        let nodes = draft.build(&to, Some(inline(draft.get(&path))?));
         self.placed(draft, &path, nodes, true)
     }
 
@@ -242,7 +279,7 @@ impl Document {
             let block = draft.blocks[i].clone();
             if !block.kind.is_list() {
                 for line in lines(&block)? {
-                    draft.build(to, line).into_iter().for_each(|b| append(&mut out, b));
+                    draft.build(&to, Some(line)).into_iter().for_each(|b| append(&mut out, b));
                 }
                 continue;
             }
@@ -251,7 +288,7 @@ impl Document {
             for (j, item) in block.children.iter().enumerate() {
                 if (first..=last).contains(&j) {
                     for line in lines(item)? {
-                        draft.build(to, line).into_iter().for_each(|b| append(&mut out, b));
+                        draft.build(&to, Some(line)).into_iter().for_each(|b| append(&mut out, b));
                     }
                 } else {
                     append(&mut out, draft.block(block.kind.clone(), Rich::default(), vec![item.clone()]));
@@ -424,6 +461,13 @@ mod tests {
         BlockType::Rule,
     ];
 
+    /// Those and the ones that carry something.
+    fn types() -> Vec<BlockType> {
+        let chip = Chip { page: true, path: "C:\\a\\页 面.md".into(), id: Some("x1".into()) };
+        let link = BlockType::Link("https://a.b/c?d=1&e=2".into(), "标题".into());
+        TYPES.iter().cloned().chain([BlockType::Table(vec![291, 291, 290]), BlockType::Chip(chip), link]).collect()
+    }
+
     fn leaf(document: &Document, text: &str) -> BlockId {
         leaves(&document.blocks).iter().find(|b| b.text.text() == text).unwrap_or_else(|| panic!("no {text}")).id
     }
@@ -484,6 +528,27 @@ mod tests {
     }
 
     #[test]
+    fn links_and_tables() {
+        let chip = Chip { page: false, path: "D:\\x.pdf".into(), id: None };
+        let link = BlockType::Link("https://a.b".into(), "站点".into());
+        let mut document = Document::parse("甲 **乙**\n\n尾\n".into());
+        let revision = document.convert_row(row(&document, "甲 乙"), link.clone()).unwrap();
+        after(&mut document, revision);
+        assert!(serialize(&document).unwrap().starts_with("[甲 **乙**](https://a.b)\n"));
+        let revision = document.add_block(row(&document, "尾"), link).unwrap();
+        let (_, caret, _) = after(&mut document, revision);
+        assert_eq!(caret, "站点");
+        let revision = document.convert_row(row(&document, "尾"), BlockType::Chip(chip)).unwrap();
+        let (tree, ..) = after(&mut document, revision);
+        assert!(tree.contains("Paragraph \u{fffc}\nParagraph 尾"), "{tree}");
+        let revision = document.convert_row(row(&document, "尾"), BlockType::Table(vec![100, 100, 99])).unwrap();
+        let (tree, caret, _) = after(&mut document, revision);
+        assert_eq!((tree.matches("Row").count(), tree.matches("Cell(").count(), caret.as_str()), (3, 9, "尾"), "{tree}");
+        let same = document.convert_row(row(&document, "尾"), BlockType::Table(Vec::new())).unwrap();
+        assert!(same.splices.is_empty());
+    }
+
+    #[test]
     fn converting_a_selection_goes_line_by_line() {
         let mut document = Document::parse("- 一\n- 二\n- 三\n\n甲\\\n乙\n\n尾\n".into());
         let selection = Selection {
@@ -541,7 +606,7 @@ mod tests {
         let mut document = Document::parse(source.into());
         let table = document.blocks[1].id;
         for to in TYPES {
-            assert!(document.convert_row(table, *to).is_err() && document.replace_row(table, *to).is_err());
+            assert!(document.convert_row(table, to.clone()).is_err() && document.replace_row(table, to.clone()).is_err());
         }
         assert!(document.clear_row(table).is_err());
         assert!(document.move_rows(table, table, row(&document, "乙"), true).is_err());
@@ -571,13 +636,13 @@ mod tests {
                     let ids: Vec<BlockId> = leaves(&document.blocks).iter().map(|b| b.id).collect();
                     let (a, b) = (*random.pick(&ids), *random.pick(&ids));
                     let (row_a, row_b) = (document.row(a).unwrap(), document.row(b).unwrap());
-                    let to = *random.pick(TYPES);
+                    let to = random.pick(&types()).clone();
                     let selection = Selection { anchor: Pos { block: a, offset: 0 }, focus: Pos { block: b, offset: 0 } };
                     let choice = random.below(8);
                     let revision = match choice {
-                        0 => document.add_block(row_a, to),
-                        1 => document.convert_row(row_a, to),
-                        2 => document.convert_selection(selection, to),
+                        0 => document.add_block(row_a, to.clone()),
+                        1 => document.convert_row(row_a, to.clone()),
+                        2 => document.convert_selection(selection, to.clone()),
                         3 => document.clear_row(row_a),
                         4 => document.delete_rows(row_a, row_a),
                         _ => match document.move_rows(row_a, row_a, row_b, random.below(2) == 0) {

@@ -1,6 +1,7 @@
 //! `--blitz` entry: the native editor. Input goes to the block model (blocks.rs); Blitz shows the
 //! result. What the model cannot hold is read-only. The rest of the window is in shell.rs.
 
+mod overlay;
 mod shell;
 
 use crate::{
@@ -11,6 +12,7 @@ use crate::{
     markdown_out,
     typing::Typed,
 };
+use overlay::{Overlay, Unit};
 use shell::{Shell, with_app};
 use blitz_dom::NodeId;
 use slint::{
@@ -50,6 +52,7 @@ struct State {
     document: Document,
     view: BlitzView,
     shell: Shell,
+    over: Overlay,
     /// Set while the selection has an end in read-only content; the model's selection is then
     /// not what is shown.
     foreign: Option<(End, End)>,
@@ -263,6 +266,9 @@ impl State {
     }
 
     fn backspace(&mut self) {
+        if let Some((first, last)) = self.chosen_rows() {
+            return self.delete_rows(first, last);
+        }
         // Right after a shortcut, it brings back what was typed.
         if let Some(literal) = self.literal.take() {
             self.document.undo();
@@ -271,6 +277,24 @@ impl State {
         }
         let revision = self.document.delete_backward(self.document.selection);
         self.edit(revision, false);
+    }
+
+    /// Ctrl+Backspace and Ctrl+Delete: the word beside the caret. Returns whether there is one.
+    fn delete_word(&mut self, back: bool) -> bool {
+        let selection = self.document.selection;
+        let Some(block) = self.document.find(selection.focus.block) else { return false };
+        let at = selection.focus.offset;
+        let edge = if back { 0 } else { block.text.len() };
+        if !selection.collapsed() || self.foreign.is_some() || !block.kind.is_text() || at == edge {
+            return false;
+        }
+        let text = block.text.text();
+        let to = if back { crate::words::before(&text, at) } else { crate::words::after(&text, at, false) };
+        let word = Selection { anchor: selection.focus, focus: Pos { offset: to, ..selection.focus } };
+        self.literal = None;
+        let revision = self.document.delete_backward(word);
+        self.edit(revision, false);
+        true
     }
 
     fn insert(&mut self, text: &str, merge: bool) {
@@ -386,11 +410,18 @@ impl State {
         };
         let target = match key {
             NamedKey::ArrowLeft if place.offset > 0 => {
-                Some(Place { offset: blocks::previous_grapheme(&block.text.text(), place.offset), upstream: false, ..place })
+                let step = if ctrl { crate::words::before } else { blocks::previous_grapheme };
+                Some(Place { offset: step(&block.text.text(), place.offset), upstream: false, ..place })
             }
             NamedKey::ArrowLeft => index.checked_sub(1).map(|i| end(order[i])),
             NamedKey::ArrowRight if place.offset < block.text.len() => {
-                Some(Place { offset: blocks::next_grapheme(&block.text.text(), place.offset), upstream: false, ..place })
+                let text = block.text.text();
+                let offset = if ctrl {
+                    crate::words::after(&text, place.offset, true)
+                } else {
+                    blocks::next_grapheme(&text, place.offset)
+                };
+                Some(Place { offset, upstream: false, ..place })
             }
             NamedKey::ArrowRight => order.get(index + 1).map(|b| start(b)),
             NamedKey::Home => self.view.line_edge(place, false),
@@ -438,7 +469,16 @@ impl State {
     }
 
     fn copy(&mut self) -> bool {
-        let clip = if self.foreign.is_none() { self.document.copy(self.document.selection) } else { None };
+        let clip = match self.chosen_rows() {
+            Some((first, last)) => self.document.copy_rows(first, last),
+            None if self.foreign.is_none() => self.document.copy(self.document.selection),
+            None => None,
+        };
+        self.put(clip)
+    }
+
+    /// Writes to the clipboard: `clip`, or else the text that is shown as selected.
+    fn put(&mut self, clip: Option<clipboard::Clip>) -> bool {
         let crlf = |text: &str| text.replace("\r\n", "\n").replace('\n', "\r\n");
         let done = match (&clip, &mut self.clipboard) {
             (Some(clip), Some(board)) => board.set().html(&clip.html, Some(&crlf(&clip.text))).is_ok(),
@@ -510,7 +550,12 @@ impl State {
     /// Tab and Shift+Tab.
     fn indent(&mut self, out: bool) {
         match self.document.indent(self.document.selection, out) {
-            Ok(None) => {}
+            Ok(None) => {
+                let caret = self.document.selection.focus.block;
+                if let Some(revision) = self.document.next_cell(caret, out).filter(|_| self.foreign.is_none()) {
+                    self.edit(Ok(revision), false);
+                }
+            }
             Ok(Some(revision)) => {
                 self.edit(Ok(revision), false);
             }
@@ -548,6 +593,9 @@ fn key(state: &mut State, logical: &Key, text: Option<&str>) -> bool {
     if state.composition.is_some() {
         return false;
     }
+    if state.overlay_key(logical) {
+        return true;
+    }
     let (ctrl, shift, alt) =
         (state.modifiers.control_key(), state.modifiers.shift_key(), state.modifiers.alt_key());
     if ctrl && !alt {
@@ -564,8 +612,13 @@ fn key(state: &mut State, logical: &Key, text: Option<&str>) -> bool {
                 }
                 ("x", _) => {
                     if state.copy() {
-                        let revision = state.document.delete_backward(state.document.selection);
-                        state.edit(revision, false);
+                        match state.chosen_rows() {
+                            Some((first, last)) => state.delete_rows(first, last),
+                            None => {
+                                let revision = state.document.delete_backward(state.document.selection);
+                                state.edit(revision, false);
+                            }
+                        }
                     }
                 }
                 ("v", plain) => state.paste(plain),
@@ -575,13 +628,18 @@ fn key(state: &mut State, logical: &Key, text: Option<&str>) -> bool {
         }
     }
     match logical {
+        Key::Named(NamedKey::Backspace) if ctrl && !alt && state.delete_word(true) => {}
+        Key::Named(NamedKey::Delete) if ctrl && !alt && state.delete_word(false) => {}
         Key::Named(NamedKey::Backspace) => {
             state.backspace();
         }
-        Key::Named(NamedKey::Delete) => {
-            let revision = state.document.delete_forward(state.document.selection);
-            state.edit(revision, false);
-        }
+        Key::Named(NamedKey::Delete) => match state.chosen_rows() {
+            Some((first, last)) => state.delete_rows(first, last),
+            None => {
+                let revision = state.document.delete_forward(state.document.selection);
+                state.edit(revision, false);
+            }
+        },
         Key::Named(NamedKey::Enter) if shift => state.insert("\n", false),
         Key::Named(NamedKey::Enter) => state.enter(),
         Key::Named(NamedKey::Tab) if !ctrl && !alt => state.indent(shift),
@@ -614,6 +672,7 @@ fn flush(ui: &BlitzWindow, state: &mut State) {
         return;
     }
     let started = Instant::now();
+
     state.view.layout();
     let place = state.place();
     let scrolled = std::mem::take(&mut state.reveal) && place.is_some_and(|p| state.view.reveal(p));
@@ -639,6 +698,7 @@ fn flush(ui: &BlitzWindow, state: &mut State) {
         }
     }
     show_caret(ui, state, place);
+    state.place_overlays(ui);
     if state.shell_behind() {
         state.show_shell(ui);
     }
@@ -899,6 +959,7 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
         view: BlitzView::new(&document.blocks, None),
         document,
         shell,
+        over: Overlay::default(),
         foreign: None,
         upstream: false,
         goal_x: None,
@@ -971,6 +1032,7 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
         let (x, y) = if kind == 4 { (x, y) } else { (x / state.zoom(), y / state.zoom()) };
         state.pointer = (x, y);
         if kind == 5 {
+            state.edit_link(&ui, x, y);
             return;
         }
         if let Ok(path) = std::env::var("MDNOTE_DEBUG_POINTER") {
@@ -1049,7 +1111,17 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
         }
         if kind == 3 || kind == 4 {
             let hit = if kind == 4 { None } else { hit };
-            if hover_bar(&ui, state, hit) {
+            let on_page = (kind == 3 && hit.is_none()).then_some((x, y));
+            let changed = hover_bar(&ui, state, hit) | state.view.hover(on_page);
+            match on_page {
+                Some((x, y)) => state.point(&ui, x, y),
+                None => ui.set_tip(Default::default()),
+            }
+            if ui.get_popup().is_empty() {
+                state.hover_row(on_page);
+                state.place_handle(&ui);
+            }
+            if changed {
                 refresh(&ui, state);
             }
             return;
@@ -1057,9 +1129,24 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
         if hit.is_some() && !state.dragging {
             return;
         }
+        if kind == 1 && state.margin_drag(x, y, false) {
+            refresh_caret(&ui, state);
+            return;
+        }
+        if kind == 2 && state.margin_drag(x, y, true) {
+            state.dragging = false;
+            refresh(&ui, state);
+            return;
+        }
         match kind {
             2 => {
-                state.dragging = false;
+                if std::mem::take(&mut state.dragging) {
+                    if state.document.selection.collapsed() && state.is_click(x, y) {
+                        state.follow_link(x, y);
+                    }
+                    // The toolbar was waiting for this.
+                    refresh_caret(&ui, state);
+                }
                 return;
             }
             // While composing, the view's blocks are not the model's.
@@ -1077,9 +1164,17 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
         }
         if let Some((control, id)) = (kind == 0).then(|| state.view.control_at(x, y)).flatten() {
             state.dragging = false;
+            if control == Control::Language {
+                state.open_languages(&ui, id);
+                return;
+            }
             state.press(control, id);
             refresh(&ui, state);
             return;
+        }
+        if kind == 0 {
+            state.count_click(x, y);
+            state.margin_press(x, y);
         }
         if kind == 1 {
             // Selecting past the edge scrolls.
@@ -1094,7 +1189,9 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
                 if kind == 0 || state.foreign.is_none() {
                     state.upstream = place.upstream;
                 }
-                End::Text(Pos { block: place.block, offset: place.offset })
+                let word = state.over.unit == Unit::Word && !shift;
+                let offset = if word { state.under(place, x) } else { place.offset };
+                End::Text(Pos { block: place.block, offset })
             }
             Some(Hit::ReadOnly(node, offset)) => End::ReadOnly(node, offset),
             Some(Hit::Trailing) if kind == 0 && !shift => {
@@ -1116,7 +1213,15 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
         let atom = state.atom();
         match (anchor, end) {
             (End::Text(anchor), End::Text(focus)) => {
-                state.document.selection = Selection { anchor, focus };
+                state.document.selection = if state.over.unit == Unit::Character || shift {
+                    Selection { anchor, focus }
+                } else if kind == 0 {
+                    let unit = state.unit_at(focus);
+                    state.over.origin = Some(unit);
+                    unit
+                } else {
+                    state.grown(focus)
+                };
                 state.foreign = None;
             }
             ends => state.foreign = Some(ends),
@@ -1160,6 +1265,9 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
             }
             WindowEvent::Focused(focused) => {
                 state.dragging = false;
+                if !focused {
+                    state.close_slash();
+                }
                 if !focused {
                     state.modifiers = ModifiersState::default();
                     if state.cancel_composition() {

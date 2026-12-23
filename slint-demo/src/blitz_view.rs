@@ -63,12 +63,32 @@ html, body { height: auto; overflow: visible; }
    the editor pane that is this document's viewport; the host sets the variable. */
 .editor-content-col-wrapper { padding-bottom: var(--mdnote-30vh, 30vh); }
 .tiptap .mdnote-composing { text-decoration: underline; }
+
+/* A mark stands around a chip here, not on it. */
+.tiptap .link-chip-invalid a.link-chip { background: rgba(224, 62, 62, 0.12); border-color: rgba(224, 62, 62, 0.35); }
+.tiptap .link-chip-invalid a.link-chip:hover { background: rgba(224, 62, 62, 0.2); }
 ";
 
 pub struct Caret {
     pub x: f32,
     pub y: f32,
     pub height: f32,
+}
+
+/// A rectangle in view coordinates.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Area {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// What a link in the text leads to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Target {
+    Chip { page: bool, path: String, id: Option<String> },
+    Web(String),
 }
 
 /// Colour pictures of `emojis`, `size` device pixels each: Slint's software renderer has no
@@ -162,9 +182,13 @@ pub struct BlitzView {
     elements: HashMap<BlockId, NodeId>,
     /// The rule or picture shown as selected.
     marked: Option<BlockId>,
+
+    /// The element under the pointer that looks different there.
+    hovered: Option<NodeId>,
     trailing: Option<NodeId>,
     /// Style and layout are behind the DOM.
     stale: bool,
+
     failed_images: Arc<Mutex<Vec<String>>>,
     delivered_images: Arc<Mutex<Vec<String>>>,
     /// Every image that could not be shown; Blitz does not ask for one twice.
@@ -228,8 +252,11 @@ impl BlitzView {
             notes: Notes::new(),
             elements: HashMap::new(),
             marked: None,
+
+            hovered: None,
             trailing: None,
             stale: true,
+
             failed_images: failed,
             delivered_images: delivered,
             bad_images: HashSet::new(),
@@ -346,6 +373,7 @@ impl BlitzView {
             }
         }
         self.new_pictures |= html.contains("<figure");
+
         if self.marked.is_some_and(|id| leaves_of(block).iter().any(|b| b.id == id)) {
             self.marked = None;
         }
@@ -518,6 +546,37 @@ impl BlitzView {
         }
     }
 
+    /// Size and weight of a block's text.
+    pub fn font(&mut self, id: BlockId) -> Option<(f32, f32)> {
+        self.layout();
+        let styles = self.doc.get_node(*self.elements.get(&id)?)?.primary_styles()?;
+        Some((styles.clone_font_size().used_size().px(), styles.clone_font_weight().value()))
+    }
+
+    /// Follows the pointer (`None`: it left) for what looks different under it. Returns whether
+    /// that changed.
+    pub fn hover(&mut self, at: Option<(f32, f32)>) -> bool {
+        self.layout();
+        let mut id = at.and_then(|(x, y)| self.doc.hit(x, y + self.scroll_y)).map(|h| h.node_id);
+        while let Some(node) = id.and_then(|id| self.doc.get_node(id)) {
+            let class = node.attr(local_name!("class")).unwrap_or("");
+            if class.split(' ').any(|c| ["link-chip", "toggle-icon", "mdnote-image"].contains(&c)) {
+                break;
+            }
+            id = node.parent;
+        }
+        if id == self.hovered {
+            return false;
+        }
+        self.hovered = id;
+        match at.filter(|_| id.is_some()) {
+            Some((x, y)) => self.doc.set_hover_to(x, y + self.scroll_y),
+            None => self.doc.clear_hover(),
+        };
+        self.stale = true;
+        true
+    }
+
     fn block(&self, id: BlockId) -> Option<&Block> {
         find(&self.shown, id).map(|path| at(&self.shown, &path))
     }
@@ -551,6 +610,7 @@ impl BlitzView {
         self.fit_scrollbar();
         self.scroll_by(0.);
     }
+
 
     /// Something was loaded for the page.
     pub fn invalidate(&mut self) {
@@ -1085,6 +1145,133 @@ impl BlitzView {
         }
     }
 
+    /// What a link's element leads to.
+    pub fn target(&self, link: NodeId) -> Option<Target> {
+        let node = self.doc.get_node(link)?;
+        let get = |name: &str| node.attr(LocalName::from(name)).map(str::to_owned);
+        if node.attr(local_name!("class")).is_some_and(|c| c.split(' ').any(|c| c == "link-chip")) {
+            let page = get("data-type").as_deref() == Some("page-link");
+            return Some(Target::Chip { page, path: get("data-path")?, id: get("data-id") });
+        }
+        get("href").filter(|h| !h.is_empty() && h != "#").map(Target::Web)
+    }
+
+    /// Where an element is, as far as its first line goes for one that wraps.
+    pub fn element_area(&self, node: NodeId) -> Area {
+        let ((left, right), (top, bottom)) = (self.extent(node, false), self.extent(node, true));
+        Area { x: left, y: top - self.scroll_y, width: right - left, height: bottom - top }
+    }
+
+    /// The text column.
+    pub fn column_area(&mut self) -> Area {
+        self.layout();
+        self.element_area(self.root)
+    }
+
+    /// The whole of a block; a table with the space its scrollbar has.
+    pub fn area(&mut self, id: BlockId) -> Option<Area> {
+        self.layout();
+        if let Some(node) = self.elements.get(&id) {
+            return Some(self.element_area(*node));
+        }
+        let top = &self.tops[self.shown.iter().position(|b| b.id == id)?];
+        let areas = top.nodes.iter().map(|n| self.element_area(*n));
+        areas.reduce(|a, b| {
+            let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+            let (right, bottom) = ((a.x + a.width).max(b.x + b.width), (a.y + a.height).max(b.y + b.height));
+            Area { x, y, width: right - x, height: bottom - y }
+        })
+    }
+
+    /// The table itself, without what is around it.
+    pub fn table_area(&mut self, id: BlockId) -> Option<Area> {
+        self.layout();
+        let table = self.children(*self.elements.get(&id)?).first().copied()?;
+        let mut area = self.element_area(table);
+        area.x -= self.table_scroll(id);
+        Some(area)
+    }
+
+    /// How far a table is scrolled sideways.
+    pub fn table_scroll(&self, id: BlockId) -> f32 {
+        let node = self.elements.get(&id).and_then(|n| self.doc.get_node(*n));
+        node.map_or(0., |n| n.scroll_offset().x as f32)
+    }
+
+    /// The language selector of a code block.
+    pub fn language_area(&mut self, id: BlockId) -> Option<Area> {
+        self.layout();
+        let shell = *self.elements.get(&id)?;
+        let select = self.children(shell).into_iter().find(|n| {
+            self.doc.get_node(*n).and_then(|n| n.attr(local_name!("class"))) == Some("code-language-select")
+        });
+        select.map(|node| self.element_area(node))
+    }
+
+    /// The line of the row `id` that the handle stands beside: text between hard breaks counts
+    /// as one line. `y` chooses it, or else it is the first. (top, height)
+    pub fn handle_line(&mut self, id: BlockId, y: Option<f32>) -> Option<(f32, f32)> {
+        self.layout();
+        let block = self.block(id)?;
+        let shown = if block.kind == Kind::Toggle(false) { &block.children[..1] } else { &block.children[..] };
+        let leaves: Vec<&Block> = if block.kind.container() {
+            visible(shown).into_iter().map(|b| &**b).collect()
+        } else {
+            vec![block]
+        };
+        // (top of its first line, height of that, bottom) of every piece; a new line starts one.
+        let mut lines: Vec<Vec<(f32, f32, f32)>> = vec![Vec::new()];
+        for leaf in &leaves {
+            let mut from = 0;
+            for (i, part) in leaf.text.text().split('\n').enumerate() {
+                if i > 0 {
+                    lines.push(Vec::new());
+                }
+                let to = from + part.len();
+                let place = |offset, upstream| Place { block: leaf.id, offset, upstream };
+                if leaf.kind.is_text()
+                    && let Some((first, last)) = self.bounds(place(from, false)).zip(self.bounds(place(to, to > from)))
+                {
+                    lines.last_mut().unwrap().push((first.y, first.height, last.y + last.height));
+                }
+                from = to + 1;
+            }
+        }
+        lines.retain(|l| !l.is_empty());
+        let under = |line: &&Vec<(f32, f32, f32)>| line.iter().any(|(top, _, end)| y.is_some_and(|y| (*top..=*end).contains(&y)));
+        let below = matches!(block.kind, Kind::Code(_)) && y.zip(lines.last()).is_some_and(|(y, l)| y > l[0].2);
+        let line = lines.iter().find(under).or(if below { lines.last() } else { lines.first() });
+        if let Some((top, height, _)) = line.map(|l| l[0]) {
+            return Some((top, height));
+        }
+        let area = self.area(id)?;
+        let height = area.height.min(24.);
+        Some((area.y + (area.height - height) / 2., height))
+    }
+
+    /// Left and right end of the text in `span`.
+    pub fn text_extent(&mut self, span: &[(BlockId, usize, usize)]) -> Option<(f32, f32)> {
+        self.layout();
+        let mut ends: Option<(f32, f32)> = None;
+        for (id, from, to) in span.iter().filter(|(_, from, to)| from < to) {
+            let Some((text, left, _)) = self.block(*id).and_then(|b| self.text_of(b)) else { continue };
+            let cursor = |offset: usize| self.cursor(text, Place { block: *id, offset, upstream: false });
+            let scale = text.layout.scale();
+            for (rect, _) in parley::Selection::new(cursor(*from), cursor(*to)).geometry(&text.layout) {
+                let (a, b) = (left + rect.x0 as f32 / scale, left + rect.x1 as f32 / scale);
+                ends = Some(ends.map_or((a, b), |(x, y)| (x.min(a), y.max(b))));
+            }
+        }
+        ends
+    }
+
+    /// The top-level block or leaf that `hit` would find; `None` inside for the empty line below
+    /// the note.
+    pub fn leaf_at(&mut self, x: f32, y: f32) -> Option<Option<BlockId>> {
+        self.layout();
+        self.nearest_leaf(x, y + self.scroll_y).map(|leaf| leaf.map(|b| b.id))
+    }
+
     /// Where an element is along one axis, in document coordinates.
     fn extent(&self, id: NodeId, vertical: bool) -> (f32, f32) {
         self.doc.get_node(id).map_or((0., 0.), |n| {
@@ -1107,10 +1294,8 @@ impl BlitzView {
         Some(if closer { i - 1 } else { i })
     }
 
-    /// What is at view coordinates (logical px), or nearest to them.
-    pub fn hit(&mut self, x: f32, y: f32) -> Option<Hit> {
-        self.layout();
-        let y = y + self.scroll_y;
+    /// The leaf nearest to a point of the document; `None` inside for the line below the note.
+    fn nearest_leaf(&self, x: f32, y: f32) -> Option<Option<&Arc<Block>>> {
         let nodes: Vec<(usize, NodeId)> = self
             .tops
             .iter()
@@ -1119,7 +1304,7 @@ impl BlitzView {
             .chain(self.trailing.map(|n| (usize::MAX, n)))
             .collect();
         let at = self.nearest(&nodes.iter().map(|n| n.1).collect::<Vec<_>>(), y, true)?;
-        let Some(mut block) = self.shown.get(nodes[at].0) else { return Some(Hit::Trailing) };
+        let Some(mut block) = self.shown.get(nodes[at].0) else { return Some(None) };
         while block.kind.container() {
             if let Kind::Table { .. } = block.kind {
                 // Cells can span rows, so the row alone does not tell.
@@ -1137,6 +1322,14 @@ impl BlitzView {
             let columns = matches!(block.kind, Kind::Columns(_));
             block = &block.children[self.nearest(&nodes, if columns { x } else { y }, !columns)?];
         }
+        Some(Some(block))
+    }
+
+    /// What is at view coordinates (logical px), or nearest to them.
+    pub fn hit(&mut self, x: f32, y: f32) -> Option<Hit> {
+        self.layout();
+        let y = y + self.scroll_y;
+        let Some(block) = self.nearest_leaf(x, y)? else { return Some(Hit::Trailing) };
         if let Some((_, left, top)) = self.text_of(block) {
             return self.place_at(block, x - left, y - top).map(Hit::Text);
         }

@@ -26,6 +26,7 @@ mod tests;
 mod text;
 mod tiptap_dom;
 mod typing;
+mod words;
 
 slint::include_modules!();
 

@@ -103,6 +103,8 @@ export component MenuItem inherits Rectangle {
                 width: 14px;
                 height: 16px;
                 text: root.symbol;
+                // Segoe UI lacks them, and nothing falls back to this one.
+                font-family: "Segoe UI Symbol";
                 color: root.icon-color;
                 font-size: 16px;
                 horizontal-alignment: center;

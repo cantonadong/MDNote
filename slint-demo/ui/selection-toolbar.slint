@@ -1,7 +1,28 @@
 import { Theme } from "theme.slint";
 import { Texts } from "texts.slint";
 import { Icon } from "icon.slint";
-import { IconButton } from "overlay-controls.slint";
+
+component FormatButton inherits Rectangle {
+    in property <image> source;
+    in property <length> icon-size: 18px;
+    callback clicked();
+
+    width: 28px;
+    height: 28px;
+    border-radius: 5px;
+    background: ta.has-hover ? Theme.hover-bg-strong : transparent;
+    Image {
+        width: root.icon-size;
+        height: root.icon-size;
+        source: root.source;
+        image-fit: contain;
+        image-rendering: smooth;
+    }
+    ta := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+}
 
 // Floating inline-format toolbar (.selection-toolbar).
 // Positioned centered above (anchor-x, anchor-y) by gap.
@@ -10,15 +31,6 @@ export component SelectionToolbar {
     in property <length> anchor-y: 0px;
     in property <length> gap: 8px;
 
-    in property <bool> bold-active: false;
-    in property <bool> italic-active: false;
-    in property <bool> strike-active: false;
-    in property <bool> text-color-active: false;
-    in property <bool> highlight-active: false;
-    in property <bool> wavy-underline-active: false;
-    in property <bool> underline-active: false;
-    in property <bool> dot-underline-active: false;
-    in property <bool> underline-color-active: false;
 
     callback toggle-format(string);
     // (kind, button-left-x, button-bottom-y) for anchoring HighlightColorPicker.
@@ -48,28 +60,21 @@ export component SelectionToolbar {
             padding: 3px;
             spacing: 0px;
 
-            IconButton {
-                icon-name: "bold";
-                icon-size: 16px;
-                active: root.bold-active;
+            FormatButton {
+                source: @image-url("icons/format-bold.png");
                 clicked => { root.toggle-format("bold"); }
             }
-            IconButton {
-                icon-name: "italic";
-                icon-size: 16px;
-                active: root.italic-active;
+            FormatButton {
+                source: @image-url("icons/format-italic.png");
                 clicked => { root.toggle-format("italic"); }
             }
-            IconButton {
-                icon-name: "strikethrough";
-                icon-size: 16px;
-                active: root.strike-active;
+            FormatButton {
+                source: @image-url("icons/format-strike.png");
+                icon-size: 20px;
                 clicked => { root.toggle-format("strike"); }
             }
-            text-color-btn := IconButton {
-                icon-name: "text-color";
-                icon-size: 16px;
-                active: root.text-color-active;
+            text-color-btn := FormatButton {
+                source: @image-url("icons/format-text-color.png");
                 clicked => {
                     root.color-picker-requested(
                         "text",
@@ -78,10 +83,9 @@ export component SelectionToolbar {
                     );
                 }
             }
-            highlight-btn := IconButton {
-                icon-name: "highlighter";
-                icon-size: 16px;
-                active: root.highlight-active;
+            highlight-btn := FormatButton {
+                source: @image-url("icons/format-highlight.png");
+                icon-size: 22px;
                 clicked => {
                     root.color-picker-requested(
                         "highlight",
@@ -90,28 +94,24 @@ export component SelectionToolbar {
                     );
                 }
             }
-            IconButton {
-                icon-name: "wavy-underline";
-                icon-size: 16px;
-                active: root.wavy-underline-active;
+            FormatButton {
+                source: @image-url("icons/format-wavy.png");
+                icon-size: 20px;
                 clicked => { root.toggle-format("wavyUnderline"); }
             }
-            IconButton {
-                icon-name: "underline";
-                icon-size: 16px;
-                active: root.underline-active;
+            FormatButton {
+                source: @image-url("icons/format-underline.png");
+                icon-size: 20px;
                 clicked => { root.toggle-format("underline"); }
             }
-            IconButton {
-                icon-name: "dot-underline";
-                icon-size: 16px;
-                active: root.dot-underline-active;
+            FormatButton {
+                source: @image-url("icons/format-dot-underline.png");
+                icon-size: 20px;
                 clicked => { root.toggle-format("dotUnderline"); }
             }
-            underline-color-btn := IconButton {
-                icon-name: "underline-color";
-                icon-size: 16px;
-                active: root.underline-color-active;
+            underline-color-btn := FormatButton {
+                source: @image-url("icons/format-underline-color.png");
+                icon-size: 20px;
                 clicked => {
                     root.color-picker-requested(
                         "underline",
@@ -120,9 +120,9 @@ export component SelectionToolbar {
                     );
                 }
             }
-            IconButton {
-                icon-name: "clear-formatting";
-                icon-size: 16px;
+            FormatButton {
+                source: @image-url("icons/format-clear.png");
+                icon-size: 20px;
                 clicked => { root.clear-formatting-clicked(); }
             }
         }

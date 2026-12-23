@@ -2,6 +2,7 @@
 //! frontend's appState.svelte.ts and the components that use it.
 
 use super::*;
+use super::overlay::Placing;
 use crate::{EmojiCategory, EmojiItem, OutlineItem, TabItem, TreeRow, blocks::leaves};
 use mdnote_core::{
     config::{self, Settings},
@@ -39,7 +40,7 @@ pub(super) fn with_app(then: impl FnOnce(&BlitzWindow, &mut State)) {
 }
 
 /// Runs `job` on a thread of its own, for what may take long.
-fn aside<T: Send + 'static>(
+pub(super) fn aside<T: Send + 'static>(
     job: impl FnOnce() -> T + Send + 'static,
     then: impl FnOnce(&BlitzWindow, &mut State, T) + Send + 'static,
 ) {
@@ -91,7 +92,7 @@ enum Asking {
 
 /// What the link dialog's answer is for.
 pub(super) enum LinkUse {
-    Insert,
+    Insert(Placing),
     Edit(BlockId, usize, usize),
 }
 
@@ -146,6 +147,7 @@ pub(super) struct Shell {
     shown_tabs: Rc<VecModel<TabItem>>,
     shown_rows: Rc<VecModel<TreeRow>>,
     shown_outline: Rc<VecModel<OutlineItem>>,
+    pub shown_marks: Rc<VecModel<crate::Spot>>,
     shown: Option<(u64, bool, bool, bool, usize)>,
     emoji_target: Option<PathBuf>,
     emoji_images: HashMap<String, slint::Image>,
@@ -193,7 +195,7 @@ fn system_language() -> String {
 
 /// Turns the rows of `model` into `now`, leaving those that stay alone: a row that is built
 /// again loses the pointer and the text being entered in it.
-fn set<T: Clone + PartialEq + 'static>(model: &VecModel<T>, now: Vec<T>) {
+pub(super) fn set<T: Clone + PartialEq + 'static>(model: &VecModel<T>, now: Vec<T>) {
     let count = model.row_count().min(now.len());
     for (i, row) in now.iter().take(count).enumerate() {
         if model.row_data(i).as_ref() != Some(row) {
@@ -262,6 +264,7 @@ impl Shell {
             shown_tabs: Rc::default(),
             shown_rows: Rc::default(),
             shown_outline: Rc::default(),
+            shown_marks: Rc::default(),
             shown: None,
             emoji_target: None,
             emoji_images: HashMap::new(),
@@ -559,6 +562,7 @@ impl State {
     fn show_document(&mut self) {
         self.composition = None;
         self.foreign = None;
+        self.over.reset();
         self.stop_scrolling();
         // A new page also lets go of the pictures of the last one.
         self.new_view();
@@ -1357,6 +1361,7 @@ impl State {
             let class = if active { "search-match search-match-active" } else { "search-match" };
             notes.entry(*block).or_default().push(blocks::Note { from: *from, to: *to, class });
         }
+        self.invalid_links(&mut notes);
         notes
     }
 
@@ -1699,6 +1704,9 @@ impl State {
     // The icon picker.
 
     pub fn menu_opened(&mut self, ui: &BlitzWindow, name: &str, target: &str) {
+        if name.is_empty() {
+            self.menus_closed();
+        }
         match name {
             // Closed: the pictures of the icon picker are not needed any more.
             "" => {
@@ -1866,7 +1874,33 @@ fn emoji_items(emojis: Vec<(&str, &str)>) -> ModelRc<EmojiItem> {
     ModelRc::new(VecModel::from(items.collect::<Vec<_>>()))
 }
 
-fn with_window(then: impl FnOnce(&BlitzWindow)) {
+/// The system's colour dialog; the answer is "#rrggbb".
+pub(super) fn pick_system_color(then: impl FnOnce(&mut State, String) + Send + 'static) {
+    use windows::Win32::{
+        Foundation::COLORREF,
+        UI::Controls::Dialogs::{CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW},
+    };
+    dialog(
+        || {
+            let mut custom = [COLORREF(0xff_ffff); 16];
+            let mut choice = CHOOSECOLORW {
+                lStructSize: size_of::<CHOOSECOLORW>() as u32,
+                lpCustColors: custom.as_mut_ptr(),
+                Flags: CC_FULLOPEN | CC_RGBINIT,
+                ..Default::default()
+            };
+            let [r, g, b, _] = unsafe { ChooseColorW(&mut choice) }.as_bool().then_some(choice.rgbResult.0)?.to_le_bytes();
+            Some(format!("#{r:02x}{g:02x}{b:02x}"))
+        },
+        |_, state, color| {
+            if let Some(color) = color {
+                then(state, color);
+            }
+        },
+    );
+}
+
+pub(super) fn with_window(then: impl FnOnce(&BlitzWindow)) {
     if let Some(ui) = APP.with(|app| app.borrow().as_ref().and_then(|a| a.0.upgrade())) {
         then(&ui);
     }
@@ -1938,7 +1972,61 @@ pub(super) fn connect(ui: &BlitzWindow, state: &Rc<RefCell<State>>) {
         ui.set_tabs(shell.shown_tabs.clone().into());
         ui.set_rows(shell.shown_rows.clone().into());
         ui.set_outline_items(shell.shown_outline.clone().into());
+        ui.set_marks(shell.shown_marks.clone().into());
     }
+    ui.on_handle_event(|step, x, y| {
+        with_app(|ui, state| {
+            ui.set_block_ghost_x(x);
+            ui.set_block_ghost_y(y);
+            let zoom = state.zoom();
+            state.handle_event(ui, step, (x - ui.get_area_x()) / zoom, (y - ui.get_area_y()) / zoom);
+        });
+    });
+    ui.on_block_command(|command, key| with_app(|ui, state| state.block_command(ui, &command, &key)));
+    ui.on_slash_picked(|key| {
+        with_app(|ui, state| {
+            ui.invoke_focus_editor();
+            state.slash_pick(&key);
+        });
+    });
+    ui.on_slash_pointed(|i| with_app(|_, state| state.slash_point(i as usize)));
+    ui.on_format(|command| {
+        with_app(|ui, state| {
+            ui.invoke_focus_editor();
+            state.format_command(&command);
+        });
+    });
+    ui.on_colors_wanted(|kind, x, y| with_app(|ui, state| state.open_colors(ui, &kind, x, y)));
+    ui.on_color_picked(|kind, color| {
+        with_app(|ui, state| {
+            ui.invoke_focus_editor();
+            match kind {
+                0 => state.pick_color(None),
+                1 => state.pick_color(Some(format!("#{:02x}{:02x}{:02x}", color.red(), color.green(), color.blue()))),
+                _ => state.custom_color(),
+            }
+            ui.set_popup(SharedString::new());
+        });
+    });
+    ui.on_language_picked(|language| {
+        with_app(|ui, state| {
+            ui.invoke_focus_editor();
+            state.pick_language(&language);
+            ui.set_popup(SharedString::new());
+        });
+    });
+    ui.on_link_action(|choice| with_app(|ui, state| state.link_answer(ui, choice)));
+    ui.on_focus_moved(|focused| {
+        // It may move while the state is in use.
+        let _ = slint::invoke_from_event_loop(move || {
+            with_app(|_, state| {
+                if !focused {
+                    state.close_slash();
+                }
+                state.moved = true;
+            });
+        });
+    });
     ui.on_command(|command| with_app(|ui, state| state.command(ui, &command)));
     ui.on_tab_command(|command, id| with_app(|ui, state| state.tab_command(ui, &command, &id)));
     ui.on_tab_moved(|from, to| with_app(|_, state| state.tab_moved(&from, &to)));
