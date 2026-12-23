@@ -79,8 +79,8 @@ export component BlockMenu {
     callback delete-code-block();
 
     property <bool> format-entry-hovered: false;
-    property <int> format-sub-hover-count: 0;
-    property <bool> format-menu-open: root.format-entry-hovered || root.format-sub-hover-count > 0;
+    property <bool> format-sub-hovered: false;
+    property <bool> format-menu-open: root.format-entry-hovered || root.format-sub-hovered;
     property <length> menu-width: probe.width;
     probe := Widest { k: root.k; items: root.items; }
     property <length> list-height: min(320px * root.k, root.items.length * (Theme.text-height(13px * root.k) + 14px * root.k) + 8px * root.k + 2 * Theme.line-of(root.k));
@@ -196,32 +196,29 @@ export component BlockMenu {
 
     if root.mode == "actions" && root.format-menu-open: MenuSurface {
         k: root.k;
-        x: root.submenu-on-left ? -(self.width) : parent.width;
+        // From the edge of the entry, over the space around it: between the two the pointer would
+        // be on neither, and the submenu gone.
+        property <length> overlap: 4px * root.k + Theme.line-of(root.k);
+        x: root.submenu-on-left ? self.overlap - self.width : parent.width - self.overlap;
         y: min(format-entry.y - 4px * root.k, root.space-below - self.height);
         width: max(160px * root.k, root.menu-width);
         height: root.list-height;
         shadow-blur: 20px;
         shadow-y: 6px;
 
+        // Around all of it, the scrollbar too: has-hover holds over what is inside.
         TouchArea {
-            changed has-hover => {
-                if self.has-hover { root.format-sub-hover-count += 1; }
-                else { root.format-sub-hover-count = max(0, root.format-sub-hover-count - 1); }
-            }
-        }
+            changed has-hover => { root.format-sub-hovered = self.has-hover; }
 
-        Kinds {
-            k: root.k;
-            x: Theme.line-of(root.k);
-            y: Theme.line-of(root.k);
-            width: parent.width - 2 * Theme.line-of(root.k);
-            height: parent.height - 2 * Theme.line-of(root.k);
-            items: root.items;
-            pointed(i, h) => {
-                if h { root.format-sub-hover-count += 1; }
-                else { root.format-sub-hover-count = max(0, root.format-sub-hover-count - 1); }
+            Kinds {
+                k: root.k;
+                x: Theme.line-of(root.k);
+                y: Theme.line-of(root.k);
+                width: parent.width - 2 * Theme.line-of(root.k);
+                height: parent.height - 2 * Theme.line-of(root.k);
+                items: root.items;
+                picked(key) => { root.item-clicked(key); }
             }
-            picked(key) => { root.item-clicked(key); }
         }
     }
 }

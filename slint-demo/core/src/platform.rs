@@ -634,6 +634,25 @@ unsafe extern "system" fn window_proc(
                     }
                     return LRESULT(0);
                 }
+                // The window's region turns the frame of DWM off, and Windows would draw the
+                // classic title bar and its buttons over the page: with every change of the
+                // focus, the title or the icon. 0xAE and 0xAF: WM_NCUAHDRAWCAPTION, -FRAME.
+                WM_NCPAINT | 0xAE | 0xAF => return LRESULT(0),
+                WM_NCACTIVATE => return DefSubclassProc(hwnd, msg, wp, LPARAM(-1)),
+                WM_SETTEXT | WM_SETICON => {
+                    let style = GetWindowLongW(hwnd, GWL_STYLE);
+                    let shown = style as u32 & WS_VISIBLE.0 != 0;
+                    // Nothing is drawn for a window that is not visible.
+                    if shown {
+                        SetWindowLongW(hwnd, GWL_STYLE, (style as u32 & !WS_VISIBLE.0) as i32);
+                    }
+                    let result = DefSubclassProc(hwnd, msg, wp, lp);
+                    if shown {
+                        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32 | WS_VISIBLE.0;
+                        SetWindowLongW(hwnd, GWL_STYLE, style as i32);
+                    }
+                    return result;
+                }
                 WM_NCHITTEST => {
                     let mut rect = RECT::default();
                     let hit = if !zoomed && GetWindowRect(hwnd, &mut rect).is_ok() {
