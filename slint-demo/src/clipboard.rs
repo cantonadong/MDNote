@@ -3,12 +3,13 @@
 
 use crate::{
     blocks::{
-        Block, BlockId, Document, Kind, Marks, Nodes, Picture, Pos, ReadOnly, Revision, Rich, Selection, Underline,
+        Block, BlockId, CellAttrs, Document, Kind, Marks, Nodes, Picture, Pos, ReadOnly, Revision, Rich, Selection, Underline,
         events, leaves, leaves_of, with_element,
     },
     edit::Draft,
     markdown_out::stored,
-    tiptap_dom::is_space,
+    tables,
+    tiptap_dom::{self, is_space},
 };
 use ego_tree::NodeRef;
 use mdnote_core::linkify::{address, find_links};
@@ -94,6 +95,7 @@ fn plain(blocks: &[Arc<Block>], indent: usize) -> String {
                 let text: String = Html::parse_fragment(&block.markup).root_element().text().collect();
                 out.push(text.trim().into());
             }
+            Kind::Table { .. } => out.push(tables::tsv(block, |cell| plain(cell, 0))),
             _ if block.kind.container() => out.push(plain(&block.children, indent)),
             _ => out.push(block.text.text()),
         }
@@ -110,7 +112,20 @@ fn depth(blocks: &[Arc<Block>], last: bool) -> usize {
     }
 }
 
+/// The path up to the outermost table that `a` and `b` are in different cells of.
+fn split_table(draft: &Draft, a: &[usize], b: &[usize]) -> Option<usize> {
+    let common = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    (1..=common.min(a.len() - 1)).find(|d| {
+        matches!(draft.get(&a[..*d]).kind, Kind::Table { .. }) && a.get(..d + 2) != b.get(..d + 2)
+    })
+}
+
 impl Slice {
+    /// Cells copied from a table, to be put into the cells of another.
+    fn table(&self) -> Option<&Arc<Block>> {
+        self.blocks.first().filter(|b| self.blocks.len() == 1 && matches!(b.kind, Kind::Table { .. }))
+    }
+
     /// One whole block without text.
     pub fn block(kind: Kind) -> Self {
         Self { blocks: vec![block(kind, Rich::default(), Vec::new())], open: (false, false) }
@@ -148,6 +163,7 @@ impl Document {
         let draft = Draft::new(self);
         let (a, b) = (draft.path(first.id).ok()?, draft.path(last.id).ok()?);
         let common = a.iter().zip(&b).take_while(|(x, y)| x == y).count().min(a.len() - 1);
+        let common = split_table(&draft, &a, &b).map_or(common, |table| table - 1);
         // Inside a list, the list comes along.
         let listed = (1..=common).any(|d| draft.get(&a[..d]).kind.is_list());
         let holder = if common == 0 || listed { &self.blocks } else { &draft.get(&a[..common]).children };
@@ -181,7 +197,11 @@ impl Document {
             blocks.into_iter().flat_map(part).collect()
         };
         let slice = Slice { blocks: free(cut(holder, spans, false)), open };
-        Clip { text: plain(&free(cut(holder, spans, true)), 0), html: slice.html(), slice }
+        // Chat programs would squeeze an HTML table into their input; a table alone goes out as
+        // text, unless there are pictures in it.
+        let alone = slice.table().is_some_and(|t| !leaves_of(t).iter().any(|l| l.kind.atom()));
+        let html = if alone { String::new() } else { slice.html() };
+        Clip { text: plain(&free(cut(holder, spans, true)), 0), html, slice }
     }
 
     /// Replaces the selection with `slice`.
@@ -196,6 +216,16 @@ impl Document {
         }
         if nodes.is_empty() {
             return Ok(self.unchanged(selection));
+        }
+        // Cells go into cells.
+        if let Some(source) = slice.table()
+            && let Some((table, rect)) = self.cell_rect(selection.focus.block)
+        {
+            let mut source = tables::grid(&self.numbered(source));
+            self.with_content(|content| source.fix_tables(content));
+            let at = (rect.top, rect.left);
+            let done = self.change_table(table, |grid, content| (grid.paste(at, &source, content), Some(at)))?;
+            return done.ok_or(ReadOnly);
         }
         // An address pasted over text links it.
         if !selection.collapsed()
@@ -611,12 +641,30 @@ impl Reader {
             }
             "table" => {
                 self.flush();
-                let rows = element.descendants().filter_map(ElementRef::wrap).filter(|e| e.value().name() == "tr");
-                let rows = rows.map(|row| {
+                let rows = tiptap_dom::rows(element).into_iter().map(|row| {
                     let cells = elements(row).filter(|c| matches!(c.value().name(), "td" | "th"));
-                    cells.map(|cell| self.inside(&mut cell.children(), marks)).collect()
+                    let cell = |cell: ElementRef<'_>| {
+                        let number = |name: &str| cell.value().attr(name).and_then(|n| n.trim().parse().ok());
+                        let widths = cell.value().attr("colwidth");
+                        let align = style(cell, "text-align").or(cell.value().attr("align"));
+                        let attrs = CellAttrs {
+                            header: cell.value().name() == "th",
+                            colspan: number("colspan").unwrap_or(1).clamp(1, 1000),
+                            rowspan: number("rowspan").unwrap_or(1).clamp(1, 1000),
+                            widths: widths.and_then(|w| w.split(',').map(|w| w.trim().parse().ok()).collect()),
+                            align: align.filter(|a| matches!(*a, "left" | "center" | "right")).map(String::from),
+                        };
+                        (attrs, self.inside(&mut cell.children(), marks))
+                    };
+                    cells.map(cell).collect()
                 });
-                self.out.extend(table(rows.collect()));
+                let set = |name: &str| attr(name) == Some("true");
+                let kind = Kind::Table {
+                    header_row: set("data-show-header-row"),
+                    header_column: set("data-show-header-column"),
+                    index: set("data-show-index-column"),
+                };
+                self.out.extend(table(kind, rows.collect()));
             }
             "address" | "article" | "canvas" | "dd" | "div" | "dl" | "dt" | "fieldset" | "figcaption" | "figure"
             | "footer" | "form" | "header" | "hgroup" | "main" | "nav" | "output" | "section" | "summary" | "tr" => {
@@ -651,20 +699,17 @@ impl Reader {
     }
 }
 
-/// A table as blocks.
-fn table(rows: Vec<Vec<Nodes>>) -> Nodes {
-    rows.into_iter()
-        .map(|cells| {
-            let mut line = Rich::default();
-            for (i, cell) in cells.iter().enumerate() {
-                if i > 0 {
-                    line.push("\t", &Marks::default());
-                }
-                leaves(cell).iter().for_each(|l| line.append(&l.text));
-            }
-            block(Kind::Paragraph, line, Vec::new())
-        })
-        .collect()
+/// `None` if it has no cells.
+fn table(kind: Kind, rows: Vec<Vec<(CellAttrs, Nodes)>>) -> Option<Arc<Block>> {
+    let cell = |(attrs, mut content): (CellAttrs, Nodes)| {
+        if content.is_empty() {
+            content.push(block(Kind::Paragraph, Rich::default(), Vec::new()));
+        }
+        block(Kind::Cell(attrs), Rich::default(), content)
+    };
+    let row = |row: Vec<_>| block(Kind::Row, Rich::default(), row.into_iter().map(cell).collect());
+    let rows: Nodes = rows.into_iter().map(row).collect();
+    rows.iter().any(|r| !r.children.is_empty()).then(|| block(kind, Rich::default(), rows))
 }
 
 /// Links the addresses in pasted text.
@@ -772,11 +817,16 @@ pub fn choose(text: &str, html: &str, pictures: bool, plain: bool, marks: &Marks
     }
     if text.contains('\t') {
         let lines = text.replace("\r\n", "\n").replace('\r', "\n");
-        let rows = lines.strip_suffix('\n').unwrap_or(&lines).split('\n').map(|line| {
-            let cell = |t: &str| vec![block(Kind::Paragraph, Rich::new(t, Marks::default()), Vec::new())];
+        let rows = lines.strip_suffix('\n').unwrap_or(&lines).split('\n').enumerate().map(|(i, line)| {
+            let cell = |t: &str| {
+                let attrs = CellAttrs { header: i == 0, colspan: 1, rowspan: 1, widths: None, align: None };
+                (attrs, vec![block(Kind::Paragraph, Rich::new(t.trim(), Marks::default()), Vec::new())])
+            };
             line.split('\t').map(cell).collect()
         });
-        return Paste::Slice(Slice { blocks: table(rows.collect()), open: (false, false) });
+        let kind = Kind::Table { header_row: false, header_column: false, index: false };
+        let blocks = table(kind, rows.collect()).into_iter().collect();
+        return Paste::Slice(Slice { blocks, open: (false, false) });
     }
     if pictures {
         return Paste::Pictures;
@@ -801,17 +851,14 @@ mod tests {
         tests::{NESTED, Random, SAMPLE, outline, rounds},
     };
 
-    /// `[` and `]` mark the selection, `|` the caret.
+    /// `⟦` and `⟧` mark the selection.
     fn marked(source: &str) -> Document {
         let plain = Document::parse(source.into());
         let find = |mark: char| {
             leaves(&plain.blocks).iter().enumerate().find_map(|(i, b)| Some((i, b.text.text().find(mark)?)))
         };
-        let (a, b) = match find('|') {
-            Some(caret) => (caret, caret),
-            None => (find('⟦').unwrap(), find('⟧').unwrap()),
-        };
-        let mut document = Document::parse(source.replace(['|', '⟦', '⟧'], ""));
+        let (a, b) = (find('⟦').unwrap(), find('⟧').unwrap());
+        let mut document = Document::parse(source.replace(['⟦', '⟧'], ""));
         let ids: Vec<BlockId> = leaves(&document.blocks).iter().map(|b| b.id).collect();
         let end = if a.0 == b.0 && a != b { b.1 - '⟦'.len_utf8() } else { b.1 };
         document.selection =
@@ -880,6 +927,26 @@ mod tests {
     }
 
     #[test]
+    fn tables() {
+        let choose = |text: &str| match choose(text, "", false, false, &Marks::default()) {
+            Paste::Slice(slice) => slice,
+            _ => panic!(),
+        };
+        let table = "| a | b |\n| --- | --- |\n| 1 | 2 |";
+        assert_eq!(pasted("前\n\n|", &choose("a\tb\r\n1\t2\r\n")), format!("前\n\n{table}"));
+        assert_eq!(pasted("前|后", &choose("a\tb\r\n1\t2")), format!("前\n\n{table}\n\n后"));
+        // Into cells, growing the table where it has to.
+        let mut document = Document::parse(table.into());
+        document.selection = Selection::caret(leaves(&document.blocks)[3].id, 0);
+        let revision = document.paste(document.selection, &choose("x\ty\nz\tw")).unwrap();
+        document.commit(revision, false);
+        assert_eq!(serialize(&document).unwrap(), "| a | b |  |\n| --- | --- | --- |\n| 1 | x | y |\n|  | z | w |");
+        let all = document.copy_rows(document.blocks[0].id, document.blocks[0].id).unwrap();
+        assert_eq!((all.text.as_str(), all.html.as_str()), ("a\tb\t\r\n1\tx\ty\r\n\tz\tw", ""));
+        assert_eq!(copied("| a | b⟦b |\n| --- | --- |\n| 1 | 2 |\n\n后⟧文").text, "b\r\n1\t2\n后");
+    }
+
+    #[test]
     fn pasting_an_address_over_text_links_it() {
         assert_eq!(pasted("看⟦这里⟧吧", &parse_text("https://a.b/c")), "看[这里](https://a.b/c)吧");
     }
@@ -926,7 +993,8 @@ mod tests {
             _ => panic!(),
         };
         assert_eq!(kind(choose("<aside>\n💡 a\n</aside>", "", false)), Kind::Callout);
-        assert_eq!(kind(choose("a\tb", "<table><tr><td>a<td>b</table>", true)), Kind::Paragraph);
+        let table = Kind::Table { header_row: false, header_column: false, index: false };
+        assert_eq!(kind(choose("a\tb", "<table><tr><td>a<td>b</table>", true)), table);
         assert_eq!(kind(choose("x", "<h1>x</h1>", false)), Kind::Heading(1));
         assert_eq!(kind(choose("# x", "", false)), Kind::Heading(1));
     }

@@ -46,6 +46,10 @@ int b = 2;
 | --- | --- |
 | 1 | **2** |
 
+<table data-show-header-row="true" style="min-width: 165px;">
+<colgroup><col style="width: 140px;"><col style="min-width: 25px;"></colgroup><tbody><tr><th colspan="2" rowspan="1" colwidth="140,0"><p>跨列</p></th></tr><tr><td colspan="1" rowspan="2" colwidth="140"><p>跨行</p><ul class="tight" data-tight="true"><li><p>项</p></li></ul></td><td colspan="1" rowspan="1" style="text-align: right;"><p>右</p></td></tr><tr><td colspan="1" rowspan="1"><p></p></td></tr></tbody>
+</table>
+
 <details open="">
 <summary>折叠</summary><p>内容</p>
 </details>
@@ -361,10 +365,10 @@ fn sample_kinds() {
         ]
     );
     let read_only: Vec<&str> = document.blocks.iter().filter(|b| !b.editable()).map(|b| b.source.as_ref().unwrap().text.trim()).collect();
-    assert_eq!(read_only.len(), 5, "{read_only:?}");
+    assert_eq!(read_only.len(), 4, "{read_only:?}");
     // One Markdown list with and without check boxes.
-    assert!(read_only[0].starts_with("- 列表") && read_only[1].starts_with("| a | b |"));
-    assert!(read_only[2].starts_with("<a data-path") && read_only[3].starts_with("[ref]:") && read_only[4].contains("<kbd>"));
+    assert!(read_only[0].starts_with("- 列表"));
+    assert!(read_only[1].starts_with("<a data-path") && read_only[2].starts_with("[ref]:") && read_only[3].contains("<kbd>"));
 }
 
 #[test]

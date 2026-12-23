@@ -4,8 +4,10 @@
 //! (tiptap-markdown 0.9) would, read back, and only used if it still says the same; otherwise
 //! it falls back to HTML. The whole file is read back once more before it may be written.
 
-use crate::blocks::{Block, Document, Kind, Marks, Rich, split};
+use crate::blocks::{Block, Document, Kind, Marks, Nodes, Rich, split};
+use crate::tables;
 use crate::tiptap_dom::{self, is_space};
+use mdnote_core::table::Format;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -233,6 +235,39 @@ fn write(block: &Block, rich: &Rich, mode: Mode) -> Option<String> {
 
 const EMPTY: &str = "<p data-mdnote-empty=\"true\"></p>";
 
+/// A table as Markdown has them, if it is one: a line of text in every cell.
+fn gfm(table: &Block) -> Option<String> {
+    let grid = tables::grid(table);
+    let line = |cell: &Nodes| matches!(cell.as_slice(), [only] if only.kind == Kind::Paragraph);
+    let columns: Vec<_> = grid.rows.first()?.iter().map(|c| c.align.clone()).collect();
+    let aligned = grid.rows.iter().all(|row| row.iter().map(|c| &c.align).eq(&columns));
+    if grid.format(line) == Format::Html || !aligned {
+        return None;
+    }
+    let rows = table.children.iter().map(|row| {
+        let cells = row.children.iter().map(|cell| {
+            let text = trimmed(&cell.children[0].text);
+            let whole = |mode: &Mode| {
+                let line = inline(&text, *mode, false)?.replace('|', "\\|");
+                (!line.contains('\n')).then_some(line)
+            };
+            // A line break only exists as a tag here.
+            let modes = [Mode::Markdown, Mode::Tags];
+            modes.iter().find_map(whole).unwrap_or_else(|| text.html(None).replace('|', "&#124;"))
+        });
+        format!("| {} |", cells.collect::<Vec<_>>().join(" | "))
+    });
+    let mut rows: Vec<String> = rows.collect();
+    let line = columns.iter().map(|align| match align.as_deref() {
+        Some("left") => ":---",
+        Some("center") => ":---:",
+        Some("right") => "---:",
+        _ => "---",
+    });
+    rows.insert(1, format!("| {} |", line.collect::<Vec<_>>().join(" | ")));
+    Some(rows.join("\n"))
+}
+
 /// `taken` are list markers that would join this list with a neighbour.
 fn markdown(block: &Block, taken: &[char]) -> Option<String> {
     let choose = |markers: &[char]| markers.iter().copied().find(|m| !taken.contains(m));
@@ -283,6 +318,7 @@ fn markdown(block: &Block, taken: &[char]) -> Option<String> {
             }
             items.join(if tight { "\n" } else { "\n\n" })
         }
+        Kind::Table { .. } => gfm(block).unwrap_or_else(|| stored(block, true, trimmed)),
         _ => stored(block, true, trimmed),
     })
 }
@@ -330,6 +366,10 @@ pub(crate) fn stored(block: &Block, outermost: bool, clean: fn(&Rich) -> Rich) -
             format!("<pre><code{class}>{}{end}</code></pre>", text.replace('\n', "&#10;"))
         }
         Kind::Summary => format!("<summary>{}</summary>", text.html(None)),
+        Kind::Table { .. } => {
+            let (tag, columns) = tables::table_open(block, false);
+            wrap(&tag, "</table>", format!("{columns}<tbody>{}</tbody>", inside()))
+        }
         Kind::Toggle(open) => wrap(if *open { "<details open=\"\">" } else { "<details>" }, "</details>", inside()),
         Kind::Callout | Kind::Columns(_) => {
             let (open, close) = block.frame();

@@ -19,6 +19,7 @@ mod highlight;
 mod image_net;
 mod markdown_out;
 mod storage;
+mod tables;
 #[cfg(test)]
 mod tests;
 mod text;

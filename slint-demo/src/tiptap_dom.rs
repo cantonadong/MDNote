@@ -480,13 +480,16 @@ pub fn code(out: &mut String, language: Option<&str>, text: &str) {
     );
 }
 
+/// The rows of a table, without those of tables in its cells.
+pub fn rows(table: ElementRef<'_>) -> Vec<ElementRef<'_>> {
+    let parts = table.children().filter_map(ElementRef::wrap);
+    let rows = parts.flat_map(|part| if name(part) == "tr" { vec![part] } else { part.children().filter_map(ElementRef::wrap).collect() });
+    rows.filter(|e| name(*e) == "tr").collect()
+}
+
 fn table(out: &mut String, element: ElementRef<'_>) {
     out.push_str("<div class=\"tableWrapper\">");
-    let rows: Vec<_> = element
-        .descendants()
-        .filter_map(ElementRef::wrap)
-        .filter(|e| name(*e) == "tr")
-        .collect();
+    let rows = rows(element);
     let colgroup = element
         .children()
         .filter_map(ElementRef::wrap)

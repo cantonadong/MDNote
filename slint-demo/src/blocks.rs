@@ -4,7 +4,10 @@
 //! and the modified state only have to understand that one operation. Whatever the editor does
 //! not understand becomes an `Opaque` block: shown, copied and saved verbatim, never edited.
 
-use crate::tiptap_dom::{self, Spaces, TRAILING_BREAK, escape_attr, escape_text};
+use crate::{
+    tables,
+    tiptap_dom::{self, Spaces, TRAILING_BREAK, escape_attr, escape_text},
+};
 use ego_tree::NodeRef;
 use html5gum::{DefaultEmitter, Token, Tokenizer};
 use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, TagEnd, html};
@@ -30,6 +33,17 @@ pub struct Picture {
     pub width: f64,
 }
 
+/// A table cell apart from its content.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CellAttrs {
+    pub header: bool,
+    pub colspan: usize,
+    pub rowspan: usize,
+    /// Of every column it spans; 0 for one without a set width.
+    pub widths: Option<Vec<u32>>,
+    pub align: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
     Paragraph,
@@ -52,6 +66,9 @@ pub enum Kind {
     /// The stored count, which only the style sheet uses.
     Columns(u32),
     Column,
+    Table { header_row: bool, header_column: bool, index: bool },
+    Row,
+    Cell(CellAttrs),
     /// Read-only: anything the editor cannot represent without losing something.
     Opaque,
 }
@@ -458,6 +475,12 @@ impl Block {
             Kind::Callout => ("<div data-type=\"callout\">".into(), "</div>"),
             Kind::Columns(count) => (format!("<div data-count=\"{count}\" data-type=\"columns\">"), "</div>"),
             Kind::Column => ("<div data-type=\"column\">".into(), "</div>"),
+            Kind::Table { .. } => {
+                let (tag, columns) = tables::table_open(self, true);
+                (format!("<div class=\"tableWrapper\">{tag}{columns}<tbody>"), "</tbody></table></div>")
+            }
+            Kind::Row => ("<tr>".into(), "</tr>"),
+            Kind::Cell(cell) => (tables::cell_open(cell), if cell.header { "</th>" } else { "</td>" }),
             Kind::Code(_) | Kind::Rule | Kind::Image(_) | Kind::Opaque => (String::new(), ""),
         }
     }
@@ -853,7 +876,20 @@ fn complete(node: NodeRef<'_, Node>) -> bool {
         }
         "img" => only(&["src", "alt"]),
         "hr" => only(&[]),
-        "table" => false,
+        "table" => {
+            only(&["style", "data-show-header-row", "data-show-header-column", "data-show-index-column"])
+                && no_text()
+                && value.attr("style").is_none_or(|s| {
+                    let s = s.trim().trim_end_matches(';');
+                    s.split_once(':').is_some_and(|(k, _)| matches!(k.trim(), "width" | "min-width")) && !s.contains(';')
+                })
+                && elements().all(|e| matches!(e.value().name(), "colgroup" | "thead" | "tbody"))
+        }
+        "colgroup" => only(&[]) && no_text() && elements().all(|e| e.value().name() == "col"),
+        "col" => only(&["style"]),
+        "thead" | "tbody" => only(&[]) && no_text() && elements().all(|e| e.value().name() == "tr"),
+        "tr" => only(&[]) && no_text() && elements().all(|e| matches!(e.value().name(), "td" | "th")),
+        "td" | "th" => only(&["colspan", "rowspan", "colwidth", "style", "align"]) && read_cell(element).is_some(),
         _ => true,
     };
     // What a figure and a code block hold has been looked at.
@@ -863,6 +899,31 @@ fn complete(node: NodeRef<'_, Node>) -> bool {
 /// Reads the blocks inside an element of the editor's DOM.
 fn read_all(parent: ElementRef<'_>) -> Option<Nodes> {
     parent.children().map(|node| read_block(ElementRef::wrap(node)?).map(Arc::new)).collect()
+}
+
+fn read_cell(cell: ElementRef<'_>) -> Option<CellAttrs> {
+    let attr = |name: &str| cell.value().attr(name);
+    let span = |name: &str| attr(name).map_or(Some(1), |s| s.parse().ok().filter(|n| (1..=1000).contains(n)));
+    let align = match (attr("style"), attr("align")) {
+        (Some(style), _) => {
+            let (key, value) = style.trim().trim_end_matches(';').split_once(':')?;
+            (key.trim() == "text-align").then(|| Some(value.trim()))?
+        }
+        (None, align) => align,
+    };
+    if align.is_some_and(|a| !matches!(a, "left" | "center" | "right")) {
+        return None;
+    }
+    Some(CellAttrs {
+        header: cell.value().name() == "th",
+        colspan: span("colspan")?,
+        rowspan: span("rowspan")?,
+        widths: match attr("colwidth") {
+            Some(widths) => Some(widths.split(',').map(|w| w.trim().parse().ok()).collect::<Option<_>>()?),
+            None => None,
+        },
+        align: align.map(String::from),
+    })
 }
 
 fn read_block(element: ElementRef<'_>) -> Option<Block> {
@@ -944,6 +1005,29 @@ fn read_block(element: ElementRef<'_>) -> Option<Block> {
                 children.push(empty());
             }
             Some(Block::new(Kind::Toggle(attr("open").is_some()), Rich::default(), children))
+        }
+        "div" if attr("class") == Some("tableWrapper") => {
+            let table = element.children().find_map(ElementRef::wrap)?;
+            let set = |name: &str| table.value().attr(name) == Some("true");
+            let rows = tiptap_dom::rows(table).into_iter();
+            let row = |row: ElementRef<'_>| {
+                let cells = row.children().map(|node| {
+                    let cell = ElementRef::wrap(node)?;
+                    let mut children = read_all(cell)?;
+                    if children.is_empty() {
+                        children.push(empty());
+                    }
+                    Some(Arc::new(Block::new(Kind::Cell(read_cell(cell)?), Rich::default(), children)))
+                });
+                Some(Arc::new(Block::new(Kind::Row, Rich::default(), cells.collect::<Option<_>>()?)))
+            };
+            let rows: Nodes = rows.map(row).collect::<Option<_>>()?;
+            let kind = Kind::Table {
+                header_row: set("data-show-header-row"),
+                header_column: set("data-show-header-column"),
+                index: set("data-show-index-column"),
+            };
+            rows.iter().any(|r| !r.children.is_empty()).then(|| Block::new(kind, Rich::default(), rows))
         }
         "hr" if plain => Some(Block::new(Kind::Rule, Rich::default(), Vec::new())),
         "figure" => Some(Block::new(Kind::Image(tiptap_dom::read_picture(element)?), Rich::default(), Vec::new())),

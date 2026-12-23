@@ -7,6 +7,7 @@ use crate::blocks::{
     Block, BlockId, Document, Kind, Mark, Marks, Nodes, Pos, ReadOnly, Revision, Rich, Selection, Splice, at, find,
     leaves, next_grapheme, previous_grapheme,
 };
+use crate::tables;
 use std::sync::Arc;
 
 type Edit = Result<Revision, ReadOnly>;
@@ -32,6 +33,8 @@ pub fn sound(block: &Block) -> bool {
         Kind::Toggle(_) => {
             first == Some(&Kind::Summary) && children.len() > 1 && children[1..].iter().all(|b| b.kind != Kind::Summary)
         }
+        Kind::Table { .. } => children.iter().any(|r| !r.children.is_empty()),
+        Kind::Row => true,
         _ => !block.kind.container() || !children.is_empty(),
     }) && !children.windows(2).any(|w| joinable(&w[0], &w[1]))
         && children.iter().all(|b| sound(b))
@@ -103,14 +106,42 @@ impl<'a> Draft<'a> {
         Ok((pos(a), pos(b)))
     }
 
-    /// Removes a leaf and the containers it leaves empty.
+    /// Removes a leaf and the containers it leaves empty. A table keeps its cells.
     fn prune(&mut self, id: BlockId) {
         let Some(mut path) = find(&self.blocks, id) else { return };
         loop {
             self.remove(&path);
             path.pop();
+            if !path.is_empty() && matches!(self.get(&path).kind, Kind::Cell(_)) {
+                if self.get(&path).children.is_empty() {
+                    let block = self.paragraph(Rich::default());
+                    self.edit(&path).children.push(block);
+                }
+                return;
+            }
             if path.is_empty() || !self.get(&path).children.is_empty() {
                 return;
+            }
+        }
+    }
+
+    /// The innermost table cell around what is at path.
+    pub(crate) fn cell(&self, path: &[usize]) -> Option<BlockId> {
+        let cells = (1..path.len()).rev().map(|d| self.get(&path[..d]));
+        cells.into_iter().find(|b| matches!(b.kind, Kind::Cell(_))).map(|b| b.id)
+    }
+
+    /// Removes the tables that have nothing but gone in them.
+    fn prune_tables(&mut self, gone: &[BlockId]) {
+        for id in gone {
+            let Some(path) = find(&self.blocks, *id) else { continue };
+            let whole = (1..path.len()).find(|d| {
+                let block = self.get(&path[..*d]);
+                matches!(block.kind, Kind::Table { .. }) && leaves(&block.children).iter().all(|l| gone.contains(&l.id))
+            });
+            if let Some(depth) = whole {
+                let table = self.get(&path[..depth]).id;
+                self.prune(table);
             }
         }
     }
@@ -149,6 +180,27 @@ impl<'a> Draft<'a> {
             self.blocks = vec![block];
             return Ok(caret);
         }
+        let cells = (self.cell(&self.path(a.block)?), self.cell(&self.path(b.block)?));
+        if cells.0 != cells.1 {
+            // What is left stays where it is.
+            for (pos, text, from, to) in [(a, a_text, 0, a.offset), (b, b_text, b.offset, order[last].2)] {
+                if text {
+                    let path = self.path(pos.block)?;
+                    let block = self.edit(&path);
+                    block.text = block.text.slice(from, to);
+                }
+            }
+            let from = if a_text && (a.offset > 0 || cells.0.is_some()) { first + 1 } else { first };
+            let to = if b_text && (b.offset < order[last].2 || cells.1.is_some_and(|_| last + 1 < order.len())) { last } else { last + 1 };
+            let gone: Vec<BlockId> = order[from..to.max(from)].iter().map(|l| l.0).collect();
+            self.prune_tables(&gone);
+            gone.iter().for_each(|id| self.prune(*id));
+            if from > first {
+                return Ok(a);
+            }
+            let before = first.checked_sub(1).map(|i| order[i].0);
+            return Ok(self.near(before, order.get(to).map(|l| l.0)).unwrap_or(a));
+        }
         let rest = if b_text {
             let path = self.path(b.block)?;
             self.get(&path).text.slice(b.offset, order[last].2)
@@ -169,9 +221,9 @@ impl<'a> Draft<'a> {
         } else {
             (None, first..last + 1)
         };
-        for (id, ..) in &order[gone] {
-            self.prune(*id);
-        }
+        let gone: Vec<BlockId> = order[gone].iter().map(|l| l.0).collect();
+        self.prune_tables(&gone);
+        gone.iter().for_each(|id| self.prune(*id));
         if let Some(caret) = keep {
             return Ok(caret);
         }
@@ -309,7 +361,7 @@ impl<'a> Draft<'a> {
         // The level at which something precedes the leaf.
         let mut level = path.len() - 1;
         while path[level] == 0 {
-            if level == 0 || matches!(self.container(&path[..level]), Some(Kind::Columns(_))) {
+            if level == 0 || matches!(self.container(&path[..level]), Some(Kind::Columns(_) | Kind::Cell(_))) {
                 let quoted = matches!(self.container(&path[..path.len() - 1]), Some(Kind::Quote | Kind::Callout));
                 if quoted {
                     self.lift(path);
@@ -383,7 +435,7 @@ impl<'a> Draft<'a> {
         // Columns and toggle titles keep to themselves.
         let crosses = |path: &[usize]| {
             (common + 1..path.len())
-                .any(|d| matches!(self.get(&path[..d]).kind, Kind::Columns(_) | Kind::Column | Kind::Toggle(_)))
+                .any(|d| matches!(self.get(&path[..d]).kind, Kind::Columns(_) | Kind::Column | Kind::Toggle(_) | Kind::Table { .. } | Kind::Cell(_)))
         };
         if crosses(path) || crosses(&next_path) || next.kind == Kind::Opaque {
             return Ok(None);
@@ -564,7 +616,8 @@ impl<'a> Draft<'a> {
     fn repair(&self, nodes: &mut Nodes) {
         let mut i = 0;
         while i < nodes.len() {
-            if nodes[i].source.is_some() || sound(&nodes[i]) {
+            let table = matches!(nodes[i].kind, Kind::Table { .. });
+            if nodes[i].source.is_some() || (sound(&nodes[i]) && !table) {
                 i += 1;
                 continue;
             }
@@ -572,7 +625,17 @@ impl<'a> Draft<'a> {
             self.repair(&mut block.children);
             let first = block.children.first().map(|b| b.kind.clone());
             match (&block.kind, first) {
-                (Kind::Column, None) => block.children.push(self.paragraph(Rich::default())),
+                (Kind::Column | Kind::Cell(_), None) => block.children.push(self.paragraph(Rich::default())),
+                (Kind::Row, None) => {}
+                (Kind::Table { .. }, Some(_)) => {
+                    if let Some(grid) = tables::fixed(self.document, block) {
+                        *block = self.document.from_grid(block, grid);
+                    }
+                    if block.children.is_empty() {
+                        nodes.remove(i);
+                        continue;
+                    }
+                }
                 (_, None) => {
                     nodes.remove(i);
                     continue;

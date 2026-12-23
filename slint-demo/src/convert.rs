@@ -532,7 +532,7 @@ mod tests {
 
     #[test]
     fn what_cannot_be_edited_is_never_changed() {
-        let source = "甲\n\n| a |\n| --- |\n| 1 |\n\n- 乙\n\n```\n开着";
+        let source = "甲\n\n<kbd>键</kbd>\n\n- 乙\n\n```\n开着";
         let mut document = Document::parse(source.into());
         let table = document.blocks[1].id;
         for to in TYPES {
@@ -547,10 +547,10 @@ mod tests {
         assert!(document.add_block(code, BlockType::Paragraph).is_err());
         let revision = document.move_rows(table, table, first, false).unwrap().unwrap();
         document.commit(revision, false);
-        assert!(serialize(&document).unwrap().starts_with("| a |\n| --- |\n| 1 |"));
+        assert!(serialize(&document).unwrap().starts_with("<kbd>键</kbd>\n"));
         let revision = document.delete_rows(table, table).unwrap();
         document.commit(revision, false);
-        assert!(!serialize(&document).unwrap().contains('|'));
+        assert!(!serialize(&document).unwrap().contains("kbd"));
     }
 
     #[test]

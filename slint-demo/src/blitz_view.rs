@@ -234,6 +234,11 @@ impl BlitzView {
             // <li><label/><div>
             return self.children(node).get(1).copied().unwrap_or(node);
         }
+        if matches!(block.kind, Kind::Table { .. }) {
+            // <div><table><colgroup/><tbody>
+            let table = self.children(node).first().copied().unwrap_or(node);
+            return self.children(table).get(1).copied().unwrap_or(node);
+        }
         node
     }
 
@@ -387,7 +392,9 @@ impl BlitzView {
                 return top;
             }
         }
-        if old.kind != new.kind {
+        // The column widths of a table are written in front of its rows.
+        let columns = matches!(new.kind, Kind::Table { .. }) && old.frame().0 != new.frame().0;
+        if old.kind != new.kind || columns {
             let built = self.build(parent, new, Some(node), composing);
             self.discard(old, top);
             return built;
@@ -962,6 +969,17 @@ impl BlitzView {
         let at = self.nearest(&nodes.iter().map(|n| n.1).collect::<Vec<_>>(), y, true)?;
         let Some(mut block) = self.shown.get(nodes[at].0) else { return Some(Hit::Trailing) };
         while block.kind.container() {
+            if let Kind::Table { .. } = block.kind {
+                // Cells can span rows, so the row alone does not tell.
+                let away = |cell: &&Arc<Block>| {
+                    let Some(node) = self.elements.get(&cell.id) else { return f32::MAX };
+                    let off = |(from, to): (f32, f32), at: f32| (from - at).max(at - to).max(0.);
+                    off(self.extent(*node, false), x).hypot(off(self.extent(*node, true), y))
+                };
+                let cells = block.children.iter().flat_map(|row| &row.children);
+                block = cells.min_by(|a, b| away(a).total_cmp(&away(b)))?;
+                continue;
+            }
             let shown = if block.kind == Kind::Toggle(false) { 1 } else { block.children.len() };
             let nodes: Vec<NodeId> = block.children[..shown].iter().filter_map(|b| self.elements.get(&b.id)).copied().collect();
             let columns = matches!(block.kind, Kind::Columns(_));
@@ -1054,7 +1072,7 @@ impl BlitzView {
         let mut level = &self.shown;
         for i in find(&self.shown, block.id)? {
             let inner = &level[i];
-            for (_, other) in level.iter().enumerate().filter(|(j, b)| *j != i && b.kind == Kind::Column) {
+            for (_, other) in level.iter().enumerate().filter(|(j, b)| *j != i && matches!(b.kind, Kind::Column | Kind::Cell(_))) {
                 aside_ids.extend(leaves_of(other).iter().map(|b| b.id));
             }
             level = &inner.children;
