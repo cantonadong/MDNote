@@ -54,7 +54,7 @@ export component ToggleSwitch inherits Rectangle {
     height: 18px * root.k;
     border-radius: 9px * root.k;
     background: root.on ? Theme.accent : Theme.border;
-    animate background { duration: 150ms; easing: ease-in-out; }
+    animate background { duration: 150ms; easing: ease; }
 
     Rectangle {
         x: root.on ? 16px * root.k : 2px * root.k;
@@ -63,7 +63,7 @@ export component ToggleSwitch inherits Rectangle {
         height: 14px * root.k;
         border-radius: 7px * root.k;
         background: #ffffff;
-        animate x { duration: 150ms; easing: ease-in-out; }
+        animate x { duration: 150ms; easing: ease; }
     }
 }
 

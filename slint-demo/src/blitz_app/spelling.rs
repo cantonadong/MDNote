@@ -85,8 +85,12 @@ impl State {
         let Some((range, fixed)) = spelling::autocorrect(&before) else { return false };
         let text = fixed + &before[range.end..];
         let from = Pos { block: focus.block, offset: range.start };
-        let revision = self.document.replace(Selection { anchor: from, focus }, &text, &marks);
-        self.edit(revision, false)
+        let mut revision = self.document.replace(Selection { anchor: from, focus }, &text, &marks);
+        if let Ok(revision) = &mut revision {
+            // As any other space, it is one step to undo with what was typed before it.
+            revision.before = selection;
+        }
+        self.edit(revision, true)
     }
 
     /// Whether a point is on a stretch of text.

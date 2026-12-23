@@ -48,7 +48,10 @@ component TableMark inherits Rectangle {
     y: root.bit.y * 1px;
     width: root.bit.width * 1px;
     height: root.bit.height * 1px;
-    opacity: root.kind == 3 ? 0.45 : 1;
+    property <bool> shown;
+    init => { root.shown = true; }
+    opacity: root.kind == 3 ? 0.45 : root.kind == 13 && !root.shown ? 0 : 1;
+    animate opacity { duration: 120ms; easing: ease; }
     border-radius: root.kind == 13 ? self.width / 2 : root.grip ? 5px * root.scale : root.kind == 4 ? 2px : root.kind == 2 ? 4px : 0px;
     border-width: root.kind == 6 ? 2px : root.kind == 7 || root.kind == 8 ? Theme.line : 0px;
     border-color: root.kind == 8 ? #e03e3e : Theme.accent;

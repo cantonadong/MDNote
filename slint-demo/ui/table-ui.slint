@@ -242,7 +242,7 @@ export component TableAddColStrip inherits Rectangle {
     width: 18px;
     visible: !root.hidden;
     opacity: (root.bridge-hovered || ta.has-hover || root.drag-pressed) ? 1.0 : 0.45;
-    animate opacity { duration: 120ms; easing: ease-in-out; }
+    animate opacity { duration: 120ms; easing: ease; }
     border-top-right-radius: 4px;
     border-bottom-right-radius: 4px;
     background: ta.has-hover ? Theme.hover-bg-strong : Theme.sidebar-bg;
