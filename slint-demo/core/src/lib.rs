@@ -24,6 +24,8 @@ pub mod platform;
 pub mod spelling;
 /// WebDAV sync (sync.go).
 pub mod sync;
+/// Table grid and editing operations (tableOps.ts, prosemirror-tables).
+pub mod table;
 /// Self-update (update.go).
 pub mod update;
 /// The file tree's operations (fsops.go).
