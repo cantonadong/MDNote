@@ -12,6 +12,8 @@ pub mod history;
 pub mod icons;
 /// Texts of the interface in both languages (i18n.svelte.ts, l10n.go).
 pub mod i18n;
+/// Signing in to servers that want no plain password (gowebdav).
+mod digest;
 /// The managed Images folder (image_assets.go).
 pub mod images;
 /// Stable ids of linked notes (linkids.go).

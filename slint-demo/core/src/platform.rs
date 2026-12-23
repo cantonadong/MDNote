@@ -326,6 +326,8 @@ struct Mode {
     bitmap: Cell<(i32, i32, u32)>,
 }
 thread_local! {
+ /// Windows threw away what the window showed.
+ static EXPOSED:Cell<bool>=const { Cell::new(false) };
  static MODES:RefCell<HashMap<usize,Rc<Mode>>>=RefCell::new(HashMap::new());
 }
 // Never borrow the map across a Win32 call; SetWindowPos can reenter the subclass.
@@ -337,6 +339,11 @@ fn dpi(hwnd: HWND) -> u32 {
         0 => 96,
         n => n,
     }
+}
+
+/// Whether the window has to be drawn as a whole: restored, shown again or back from off the screen.
+pub fn take_exposed() -> bool {
+    EXPOSED.take()
 }
 
 /// Takes over the least size of the window and what it needs to be in front.
@@ -606,6 +613,10 @@ unsafe extern "system" fn window_proc(
     _: usize,
 ) -> LRESULT {
     unsafe {
+        // A redraw the program asks for leaves the update region empty (RDW_INTERNALPAINT).
+        if msg == WM_PAINT && GetUpdateRect(hwnd, None, false).as_bool() {
+            EXPOSED.set(true);
+        }
         if mode(hwnd).is_some_and(|s| s.ordinary.get().is_some()) {
             let zoomed = IsZoomed(hwnd).as_bool();
             match msg {

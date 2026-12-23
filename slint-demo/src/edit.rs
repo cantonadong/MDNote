@@ -107,7 +107,7 @@ impl<'a> Draft<'a> {
         }
         let resolve = |pos: Pos| {
             let index = leaves.iter().position(|b| b.id == pos.block).ok_or(ReadOnly)?;
-            Ok((index, pos.offset.min(leaves[index].text.len())))
+            Ok((index, leaves[index].text.floor(pos.offset)))
         };
         let (a, b) = (resolve(selection.anchor)?, resolve(selection.focus)?);
         let (a, b) = if a <= b { (a, b) } else { (b, a) };
@@ -276,7 +276,7 @@ impl<'a> Draft<'a> {
         let depth = (1..path.len()).rev().find(|d| self.get(&path[..*d]).kind.is_item())?;
         let item = self.get(&path[..depth]);
         let inside = leaves(&item.children);
-        if inside.iter().any(|l| !l.text.is_empty() || l.kind == Kind::Opaque) {
+        if inside.iter().any(|l| !l.text.is_empty() || l.kind == Kind::Opaque || l.kind.atom()) {
             return None;
         }
         let list = self.get(&path[..depth - 1]);
@@ -843,7 +843,14 @@ impl Document {
             for (run, mut marks) in block.text.slice(from, to).0 {
                 // Inline code takes no other formatting, as in the old schema.
                 if !marks.code {
+                    let before = marks.clone();
                     change(&mut marks);
+                    // A chip stays one, and is neither code nor a link.
+                    if before.chip.is_some() && (marks.code || marks.link.is_some()) {
+                        marks = before;
+                    } else {
+                        marks.chip = before.chip;
+                    }
                 }
                 text.push(&run, &marks);
             }

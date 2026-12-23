@@ -234,6 +234,25 @@ impl State {
         })
     }
 
+    /// Lets go of the table's controls and of a press in a cell.
+    pub fn leave_strip(&mut self) {
+        self.over.table.cell_press = None;
+        if self.over.table.press.take().is_some() {
+            self.view.size_columns(None);
+            self.leave_table();
+        }
+    }
+
+    /// It is text that is selected now, or the caret that was moved.
+    pub fn leave_cells(&mut self) {
+        let known = &mut self.over.table;
+        if known.cells.take().is_some() {
+            known.menu = false;
+            known.pinned = false;
+            self.moved = true;
+        }
+    }
+
     fn leave_table(&mut self) {
         let known = &mut self.over.table;
         (known.over, known.row, known.column, known.lit) = (None, None, None, None);
@@ -311,6 +330,9 @@ impl State {
         let Some(press) = &mut self.over.table.press else { return false };
         press.now = (x, y);
         let (dx, dy) = (x - press.at.0, y - press.at.1);
+        // New rows and columns count what the pointer went on the screen.
+        let zoom = self.shell.zoom as f32 / 100.;
+        let (wide, high) = (dx * zoom, dy * zoom);
         let shape = &press.shape;
         match press.zone {
             Zone::Border(_) => press.started |= dx.abs() > 3.,
@@ -323,18 +345,18 @@ impl State {
             }
             Zone::AddRow => {
                 let row = (shape.bottom() - shape.top()) / (shape.ys.len() - 1).max(1) as f32;
-                press.adjust = if dy > DEAD {
-                    Some(((dy / NEW_ROW).ceil() as usize, false))
-                } else if dy < -DEAD {
+                press.adjust = if high > DEAD {
+                    Some(((high / NEW_ROW).ceil() as usize, false))
+                } else if high < -DEAD {
                     Some((((-dy / row).ceil() as usize).min(press.spare), true)).filter(|a| a.0 > 0)
                 } else {
                     None
                 };
             }
             Zone::AddColumn => {
-                press.adjust = if dx > DEAD {
-                    Some(((dx / NEW_COLUMN).ceil() as usize, false))
-                } else if dx < -DEAD {
+                press.adjust = if wide > DEAD {
+                    Some(((wide / NEW_COLUMN).ceil() as usize, false))
+                } else if wide < -DEAD {
                     // Every column that the pointer has got into.
                     let end = shape.xs[shape.xs.len() - 1];
                     let within = shape.xs[press.offset + 1..].iter().filter(|x| end - **x < -dx).count();
@@ -639,7 +661,7 @@ impl State {
                 self.moved = true;
             }
         } else if std::mem::take(&mut known.pinned) {
-        } else if known.menu && !known.hiding.running() {
+        } else if known.menu {
             known.hiding.start(slint::TimerMode::SingleShot, std::time::Duration::from_millis(180), || {
                 with_app(|_, state| {
                     state.over.table.menu = false;
@@ -737,6 +759,23 @@ impl State {
         }
     }
 
+    /// The note without what `replace_cells` would clear, to try on what an input method has not
+    /// decided yet. `None`: there is nothing to clear.
+    pub fn without_cells(&self) -> Option<Document> {
+        let selection = self.document.selection;
+        let block = self.document.find(selection.focus.block);
+        if self.over.all == Some(selection) || (selection.collapsed() && block.is_some_and(|b| b.kind.container())) {
+            return Some(self.document.after(&self.document.delete_backward(selection).ok()?));
+        }
+        let (table, rect) = self.cells()?;
+        let head = self.over.table.cells?.head;
+        let cleared = self.document.change_table(table, |grid, content| (grid.clear(rect, content), None)).ok()?;
+        let mut document = self.document.after(&cleared.unwrap_or_else(|| self.document.unchanged(selection)));
+        let first = document.find(head).and_then(|c| leaves(&c.children).first().map(|l| l.id));
+        document.selection = first.map_or(selection, |id| Selection::caret(id, 0));
+        Some(document)
+    }
+
     pub fn paste_into_cells(&mut self, slice: &Slice) -> bool {
         let Some((table, rect)) = self.cells() else { return false };
         match self.document.paste_cells(table, rect, slice) {
@@ -826,7 +865,7 @@ impl State {
             });
         };
         // The chosen cells.
-        let chosen = self.cells();
+        let chosen = self.cells().filter(|_| self.composition.is_none());
         let mut menu = None;
         let (mut merge, mut split) = (false, false);
         if let Some((table, rect)) = chosen {

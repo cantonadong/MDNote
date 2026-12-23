@@ -95,6 +95,8 @@ export component BlitzWindow inherits Window {
     min-width: 0px;
     min-height: 0px;
     background: Theme.content-bg;
+    // Turned over to have all of the window drawn again.
+    in-out property <bool> exposed;
     default-font-family: "Segoe UI";
     default-font-size: 14px;
 
@@ -253,6 +255,7 @@ export component BlitzWindow inherits Window {
     // 0 none, 1 this one, 2 ask the system
     callback color-picked(int, color);
     in property <string> code-language;
+    in-out property <int> code-highlight;
     in property <float> code-width;
     callback language-picked(string);
     in property <Spot> faded-box;
@@ -374,6 +377,9 @@ export component BlitzWindow inherits Window {
         running: root.has-caret && root.editor-focused;
         triggered => { root.blink = !root.blink; }
     }
+
+    // As good as the background in both states.
+    Rectangle { background: root.exposed ? Theme.content-bg : Theme.content-bg.with-alpha(0.99); }
 
     HorizontalLayout {
         sidebar := Sidebar {
@@ -885,7 +891,8 @@ export component BlitzWindow inherits Window {
         y: root.on-screen(root.popup-y, self.height, root.height);
         popup-width: root.code-width * 1px;
         selected-value: root.code-language;
-        highlight-index: root.code-language == "sql" ? 1 : root.code-language == "java" ? 2 : 0;
+        highlight-index: root.code-highlight;
+        highlight-changed(i) => { root.code-highlight = i; }
         option-selected(value) => { root.language-picked(value); }
     }
     if root.block-ghost != "": BlockGhost {

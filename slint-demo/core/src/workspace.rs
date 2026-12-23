@@ -38,6 +38,10 @@ pub(crate) fn markdown(p: &Path) -> bool {
     let name = p.file_name().unwrap_or_default().as_encoded_bytes();
     name.len() >= 3 && name[name.len() - 3..].eq_ignore_ascii_case(b".md")
 }
+/// What can be open as a note.
+pub(crate) fn note(p: &Path) -> bool {
+    markdown(p) || p.extension().is_some_and(|e| e.eq_ignore_ascii_case("txt"))
+}
 fn valid_name(name: &str) -> io::Result<()> {
     let stem = name
         .split('.')
@@ -389,17 +393,22 @@ pub fn migrate_root_dir(config: &Path, parent: &Path, lang: Lang) -> io::Result<
         if old == new {
             return Ok(s);
         }
-        let exists = old.try_exists()?;
-        if exists {
-            let base = fs::canonicalize(&old)?;
-            if new.try_exists()? && fs::canonicalize(&new)? == base {
-                return Ok(s);
-            }
-            if fs::canonicalize(parent)?.starts_with(base) {
-                return Err(io::Error::other(
-                    lang.pick("不能迁移到自身内部", "cannot migrate into itself"),
-                ));
-            }
+        // An empty folder in its place would look to the sync as if every note had been deleted.
+        if !old.try_exists()? {
+            return Err(io::Error::other(format!(
+                "{}{}",
+                lang.pick("找不到笔记根目录：", "Notes root folder not found: "),
+                old.display()
+            )));
+        }
+        let base = fs::canonicalize(&old)?;
+        if new.try_exists()? && fs::canonicalize(&new)? == base {
+            return Ok(s);
+        }
+        if fs::canonicalize(parent)?.starts_with(base) {
+            return Err(io::Error::other(
+                lang.pick("不能迁移到自身内部", "cannot migrate into itself"),
+            ));
         }
         if new.try_exists()? {
             return Err(io::Error::other(lang.pick(
@@ -408,23 +417,19 @@ pub fn migrate_root_dir(config: &Path, parent: &Path, lang: Lang) -> io::Result<
             )));
         }
         let mut copied = false;
-        if exists {
-            match move_new(&old, &new) {
-                Err(e) if e.raw_os_error() == Some(17) => {
-                    copy_whole(&old, &new)?;
-                    copied = true;
-                }
-                other => other?,
+        match move_new(&old, &new) {
+            Err(e) if e.raw_os_error() == Some(17) => {
+                copy_whole(&old, &new)?;
+                copied = true;
             }
-        } else {
-            fs::create_dir_all(&new)?
+            other => other?,
         }
         if let Err(e) = config::update_settings(config, |s| {
             s.root_dir = parent.to_string_lossy().into_owned()
         }) {
             if copied {
                 let _ = remove_copied(&new, &old);
-            } else if exists {
+            } else {
                 relocate(&new, &old)?
             }
             return Err(e);
@@ -718,6 +723,11 @@ mod tests {
         copy_tree(&new, &root)?;
         assert_eq!(fs::read_to_string(root.join("a.md"))?, "abc");
         assert!(copy_tree(&new, &root).is_err());
+        // Gone: nothing is made in its place, and the setting stays.
+        fs::remove_dir_all(&new)?;
+        assert!(migrate_root_dir(&ini, &d.join("other"), Lang::En).is_err());
+        assert!(!d.join("other").exists());
+        assert_eq!(effective_root(&config::load_settings(&ini)?, Lang::En)?, new);
         fs::remove_dir_all(d)
     }
 

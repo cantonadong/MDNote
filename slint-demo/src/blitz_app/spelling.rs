@@ -50,7 +50,8 @@ impl State {
                     let mut at = 0;
                     for (text, marks) in &leaf.text.0 {
                         if !marks.code && marks.chip.is_none() {
-                            let words = checker.check(text, &self.shell.settings.custom_dictionary);
+                            // A line break is no space between words here.
+                            let words = checker.check(&text.replace('\n', "\u{1}"), &self.shell.settings.custom_dictionary);
                             found.extend(words.into_iter().map(|r| (at + r.start, at + r.end)));
                         }
                         at += text.len();

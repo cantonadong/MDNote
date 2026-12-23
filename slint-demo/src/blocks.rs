@@ -14,8 +14,11 @@ use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, TagEnd, html};
 use scraper::{ElementRef, Html, Node};
 use std::{
     cell::Cell,
-    collections::VecDeque,
-    sync::Arc,
+    collections::{HashSet, VecDeque},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use unicode_segmentation::UnicodeSegmentation;
@@ -145,12 +148,16 @@ pub struct Chip {
 }
 
 impl Chip {
-    fn html(&self) -> String {
+    fn name(&self) -> &str {
         let name = self.path.rsplit(['\\', '/']).next().unwrap_or_default();
         let end = name.len().wrapping_sub(3);
         let page = self.page && name.get(end..).is_some_and(|e| e.eq_ignore_ascii_case(".md"));
+        if page { &name[..end] } else { name }
+    }
+
+    fn html(&self) -> String {
         let mut label = String::new();
-        escape_text(if page { &name[..end] } else { name }, &mut label);
+        escape_text(self.name(), &mut label);
         let path = escape_attr(&self.path);
         let id = self.id.as_ref().map_or(String::new(), |id| format!(" data-id=\"{}\"", escape_attr(id)));
         let (kind, icon) = if self.page { ("page-link", "📄") } else { ("file-link", "📎") };
@@ -348,6 +355,18 @@ impl Rich {
         self.0.is_empty()
     }
 
+    /// The last place between two characters that is not after `offset`.
+    pub fn floor(&self, offset: usize) -> usize {
+        let mut at = 0;
+        for (text, _) in &self.0 {
+            if offset < at + text.len() {
+                return at + text.floor_char_boundary(offset - at);
+            }
+            at += text.len();
+        }
+        at
+    }
+
     pub fn push(&mut self, text: &str, marks: &Marks) {
         if text.is_empty() {
             return;
@@ -368,6 +387,18 @@ impl Rich {
     /// The text without chips, for where there can only be text.
     pub fn plain(&self) -> String {
         self.0.iter().filter(|(_, m)| m.chip.is_none()).map(|(t, _)| t.as_str()).collect()
+    }
+
+    /// The text as it is seen, with the names of chips.
+    pub fn seen(&self) -> String {
+        let mut out = String::new();
+        for (text, marks) in &self.0 {
+            match &marks.chip {
+                Some(chip) => text.chars().for_each(|_| out.extend([if chip.page { "📄" } else { "📎" }, chip.name()])),
+                None => out.push_str(text),
+            }
+        }
+        out
     }
 
     /// The same without formatting.
@@ -412,8 +443,9 @@ impl Rich {
         let mut result = Self::default();
         let mut at = 0;
         for (text, marks) in &self.0 {
-            let from = start.saturating_sub(at).min(text.len());
-            let to = end.saturating_sub(at).min(text.len());
+            // Never into a character, whatever the offsets are of.
+            let from = text.floor_char_boundary(start.saturating_sub(at));
+            let to = text.floor_char_boundary(end.saturating_sub(at));
             if from < to {
                 result.push(&text[from..to], marks);
             }
@@ -797,6 +829,8 @@ pub struct Document {
     /// comment), so nothing may be added after it.
     pub sealed: bool,
     next_id: Cell<BlockId>,
+    /// Tells this document from any other that was or will be open.
+    pub stamp: u64,
     undo: VecDeque<Step>,
     redo: Vec<Step>,
     state: u64,
@@ -1383,6 +1417,7 @@ impl Document {
             sealed,
             saved: source,
             next_id,
+            stamp: next_stamp(),
             undo: VecDeque::new(),
             redo: Vec::new(),
             state: 0,
@@ -1421,13 +1456,46 @@ impl Document {
         let order = leaves(&self.blocks);
         let resolve = |pos: Pos| {
             let i = order.iter().position(|b| b.id == pos.block)?;
-            Some((i, pos.offset.min(order[i].text.len())))
+            Some((i, order[i].text.floor(pos.offset)))
         };
         let Some((a, b)) = resolve(selection.anchor).zip(resolve(selection.focus)) else { return Vec::new() };
         let ((start, from), (end, to)) = if a <= b { (a, b) } else { (b, a) };
         (start..=end)
             .map(|i| (order[i], if i == start { from } else { 0 }, if i == end { to } else { order[i].text.len() }))
             .collect()
+    }
+
+    /// This document as it would be after `revision`, to try something on.
+    pub fn after(&self, revision: &Revision) -> Self {
+        Self {
+            blocks: self.preview(revision),
+            selection: revision.after,
+            head: self.head.clone(),
+            tail: self.tail.clone(),
+            count: self.count,
+            sealed: self.sealed,
+            saved: String::new(),
+            next_id: Cell::new(self.next_id.get()),
+            stamp: next_stamp(),
+            undo: VecDeque::new(),
+            redo: Vec::new(),
+            state: 0,
+            saved_state: 0,
+            last_state: 0,
+        }
+    }
+
+    /// The addresses of the pictures that undoing and redoing can bring back.
+    pub fn pictures_kept(&self) -> String {
+        let mut out = String::new();
+        let mut seen = HashSet::new();
+        for step in self.undo.iter().chain(&self.redo) {
+            for splice in &step.revision.splices {
+                pictures(&splice.removed, &mut seen, &mut out);
+                pictures(&splice.inserted, &mut seen, &mut out);
+            }
+        }
+        out
     }
 
     fn apply(blocks: &mut Nodes, splice: &Splice) {
@@ -1545,6 +1613,32 @@ impl Document {
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
     }
+}
+
+/// Adds the addresses of the pictures in `blocks` to `out`, a line for each. Blocks are shared
+/// between steps, so those in `seen` are not looked into again.
+pub fn pictures(blocks: &[Arc<Block>], seen: &mut HashSet<*const Block>, out: &mut String) {
+    for block in blocks {
+        if !seen.insert(Arc::as_ptr(block)) {
+            continue;
+        }
+        match &block.kind {
+            Kind::Image(picture) => {
+                out.push_str(&picture.src);
+                out.push('\n');
+            }
+            Kind::Opaque => {
+                out.push_str(&block.markup);
+                out.push('\n');
+            }
+            _ => pictures(&block.children, seen, out),
+        }
+    }
+}
+
+fn next_stamp() -> u64 {
+    static STAMP: AtomicU64 = AtomicU64::new(1);
+    STAMP.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Gives a block that was just read, and everything in it, ids.

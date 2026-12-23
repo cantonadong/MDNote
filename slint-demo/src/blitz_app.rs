@@ -78,6 +78,8 @@ struct State {
     typing: Option<Marks>,
     /// What was typed, right after a shortcut made something else of it, for Backspace.
     literal: Option<Revision>,
+    /// The last pair of marks that one was made into: when, where the caret was left, and which.
+    paired: Option<(Instant, ((u64, u64), Selection), &'static str)>,
     composition: Option<Composition>,
     dragging: bool,
     modifiers: ModifiersState,
@@ -280,9 +282,21 @@ impl State {
 
     /// Text from the keyboard or an input method, with what typing it sets off.
     fn enter_text(&mut self, text: &str, merge: bool) {
+        // Some input methods confirm a mark that they have already put in; it is one pair.
+        let open = crate::typing::opener(text);
+        let now = (self.ticket(), self.document.selection);
+        if let Some((when, known, paired)) = self.paired.take().filter(|p| p.1 == now && p.0.elapsed().as_secs() < 5) {
+            if open == Some(paired) && self.cells().is_none() {
+                return;
+            }
+            self.paired = Some((when, known, paired));
+        }
         self.replace_cells();
         match self.document.typed(self.document.selection, text, &self.marks()) {
-            Some(typed) => self.typed(typed),
+            Some(typed) => {
+                self.typed(typed);
+                self.paired = open.map(|open| (Instant::now(), (self.ticket(), self.document.selection), open));
+            }
             None if text == " " && self.autocorrect() => {}
             None => self.insert(text, merge),
         }
@@ -387,7 +401,7 @@ impl State {
         };
         let all = !spans.is_empty()
             && spans.iter().all(|(id, from, to)| {
-                self.document.find(*id).is_some_and(|b| b.text.slice(*from, *to).0.iter().all(|(_, m)| has(m)))
+                self.document.find(*id).is_some_and(|b| b.text.slice(*from, *to).0.iter().all(|(_, m)| has(m) || m.chip.is_some()))
             });
         let revision = self.document.format_parts(selection, &spans, &|marks| set(marks, !all));
         self.edit(revision, false);
@@ -427,7 +441,8 @@ impl State {
         self.edit(revision, false);
     }
 
-    /// Shows the input method's pending text in place of the selection.
+    /// Shows the input method's pending text in place of the selection. The note itself does not
+    /// change before the text is final.
     fn compose(&mut self, text: &str, cursor: Option<(usize, usize)>) {
         if text.is_empty() {
             if self.cancel_composition() {
@@ -435,11 +450,11 @@ impl State {
             }
             return;
         }
-        self.replace_cells();
-        let revision = if self.foreign.is_some() {
-            Err(ReadOnly)
-        } else {
-            self.document.replace(self.document.selection, text, &self.marks())
+        let trial = self.without_cells().filter(|_| self.foreign.is_none());
+        let revision = match &trial {
+            _ if self.foreign.is_some() => Err(ReadOnly),
+            Some(note) => note.replace(note.selection, text, &note.marks_for(note.selection)),
+            None => self.document.replace(self.document.selection, text, &self.marks()),
         };
         let Ok(revision) = revision else {
             self.notice = Some(READ_ONLY.into());
@@ -450,7 +465,7 @@ impl State {
         // The search is behind while composing; only the pending text is marked in its block.
         let mut notes = self.notes();
         notes.insert(caret.block, vec![blocks::Note { from: start, to: caret.offset, class: "mdnote-composing" }]);
-        self.view.show(&self.document.preview(&revision), notes);
+        self.view.show(&trial.as_ref().unwrap_or(&self.document).preview(&revision), notes);
         let at = cursor.map_or(text.len(), |c| c.1).min(text.len());
         self.composition = Some(Composition { caret: Place { block: caret.block, offset: start + at, upstream: false } });
         self.show_selection();
@@ -460,6 +475,7 @@ impl State {
 
     /// Moves the caret, or the selection's end with `extend`.
     fn go(&mut self, place: Place, extend: bool) {
+        self.leave_cells();
         let pos = Pos { block: place.block, offset: place.offset };
         let atom = self.atom().is_some();
         let selection = &mut self.document.selection;
@@ -582,6 +598,7 @@ impl State {
     }
 
     fn select_all(&mut self) {
+        self.leave_cells();
         self.document.select_all();
         self.over.all = Some(self.document.selection);
         self.foreign = None;
@@ -615,7 +632,13 @@ impl State {
     fn put(&mut self, clip: Option<clipboard::Clip>) -> bool {
         let crlf = |text: &str| text.replace("\r\n", "\n").replace('\n', "\r\n");
         let done = match (&clip, &mut self.clipboard) {
-            (Some(clip), Some(board)) => board.set().html(&clip.html, Some(&crlf(&clip.text))).is_ok(),
+            (Some(clip), Some(board)) => {
+                let done = board.set().html(&clip.html, Some(&crlf(&clip.text))).is_ok();
+                if done && !clip.table.is_empty() {
+                    clipboard::add_old_table(&clip.table);
+                }
+                done
+            }
             (None, Some(board)) => {
                 let text = self.view.selected_text();
                 if text.is_empty() {
@@ -636,17 +659,19 @@ impl State {
         let code = caret.is_some_and(|b| matches!(b.kind, Kind::Code(_)));
         let mut sources = Vec::new();
         let Some(board) = &mut self.clipboard else { return };
+        if code {
+            // Into code goes the text as it is. (Pictures have none, and go beside it.)
+            let text = board.get_text().unwrap_or_default();
+            if !text.is_empty() {
+                return self.insert(&text.replace("\r\n", "\n").replace('\r', "\n"), false);
+            }
+        }
+        let old = || clipboard::old_table().filter(|_| !plain).map(|html| Paste::Slice(clipboard::parse_html(&html)));
         let paste = match &self.copied {
-            Some((number, slice)) if !plain && !code && *number == clipboard_number() => Paste::Slice(slice.clone()),
+            Some((number, slice)) if !plain && *number == clipboard_number() => Paste::Slice(slice.clone()),
+            _ if let Some(table) = old() => table,
             _ => {
                 let text = board.get_text().unwrap_or_default();
-                if code {
-                    // Into code goes the text as it is.
-                    if !text.is_empty() {
-                        self.insert(&text.replace("\r\n", "\n").replace('\r', "\n"), false);
-                    }
-                    return;
-                }
                 let html = board.get().html().unwrap_or_default();
                 let files = board.get().file_list().unwrap_or_default();
                 let paths = files.iter().map(|f| f.to_string_lossy().into_owned());
@@ -945,7 +970,7 @@ fn debug_output(ui: &BlitzWindow, state: &mut State) {
 /// `key [ctrl+][shift+]NAME`, `preedit TEXT` / `commit TEXT` (input method), `text PATH` (the
 /// status line), `times PATH` (key-to-frame log), `do NAME` (a button), `open PATH`, `tree PATH`,
 /// `find TEXT`, `click|right|double|press|over|release X Y` (anywhere in the window), `keys TEXT` (to what has the
-/// focus), `drop PATH` (a file, where the pointer is), `zoom PERCENT`, `shot PATH` (the window as raw RGBA). Steps are 100 ms apart unless `wait`ed.
+/// focus), `drop PATH` (a file, where the pointer is), `zoom PERCENT`, `shot PATH` (the window as raw RGBA), `again` (from the first step). Steps are 100 ms apart unless `wait`ed.
 fn run_script(
     weak: slint::Weak<BlitzWindow>,
     state: Rc<RefCell<State>>,
@@ -972,6 +997,10 @@ fn run_script(
                 let id = ui.get_active_tab();
                 ui.invoke_tab_command(rest.into(), id);
             }
+            // As a file that another start of the program hands over.
+            "open" => shell::with_app(|_, app| {
+                app.open(Path::new(rest), false, false, true);
+            }),
             "tree" => ui.invoke_tree_clicked(rest.into(), Path::new(rest).is_dir()),
             "find" => {
                 ui.set_find_query(rest.into());
@@ -1020,6 +1049,7 @@ fn run_script(
                 }
             }
             "wait" => next = num(1) as u64,
+            "again" => return run_script(weak, state, steps, 0, 0),
             "quit" => {
                 let _ = slint::quit_event_loop();
                 return;
@@ -1112,7 +1142,8 @@ fn scripted(ui: &BlitzWindow, state: &mut State, command: &str, rest: &str) -> u
             }
             return 0;
         }
-        _ => {}
+        // A step that does nothing would make a check pass that checked nothing.
+        _ => std::process::exit(2),
     }
     100
 }
@@ -1173,6 +1204,7 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
         modifiers: ModifiersState::default(),
         clipboard: arboard::Clipboard::new().ok(),
         copied: None,
+        paired: None,
         notice: None,
         repaint: true,
         reveal: false,
@@ -1211,7 +1243,8 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
         let Some(ui) = weak.upgrade() else { return };
         let mut state = data.borrow_mut();
         if ctrl {
-            let step = if dy < 0. { 10 } else { -10 };
+            // Shift has made it a turn sideways.
+            let step = if (if dy == 0. { dx } else { dy }) < 0. { 10 } else { -10 };
             let zoom = state.shell.zoom + step;
             state.set_zoom(&ui, zoom);
             return;
@@ -1248,7 +1281,8 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
             // The press was taken away.
             state.bar_press = None;
             state.repeat.stop();
-            state.dragging = false;
+            state.give_up();
+            ui.window().request_redraw();
             return;
         }
         if kind == 5 {
@@ -1479,6 +1513,7 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
             }
             _ => return,
         };
+        state.leave_cells();
         let selection = state.document.selection;
         let anchor = match state.foreign {
             _ if kind == 0 && !shift => end,
@@ -1541,6 +1576,8 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
                 let _ = window.dispatch_event_with_result(event);
                 return EventResult::PreventDefault;
             }
+            // Keys that were held already when the window got the focus are not typed into it.
+            WindowEvent::KeyboardInput { is_synthetic: true, .. } => return EventResult::Propagate,
             _ => {}
         }
         // Not before the first frame, with which the window gets its ordinary size.
@@ -1555,7 +1592,17 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
         let active = ui.get_editor_focused() && free && !ui.get_settings_active();
         match event {
             WindowEvent::DroppedFile(path) => pictures::dropped(&ui, path.clone()),
-            WindowEvent::RedrawRequested => flush(&ui, state),
+            WindowEvent::RedrawRequested => {
+                // There is no window to do this with before the first frame.
+                if let Some(hwnd) = shell::window_handle(&ui) {
+                    let _ = mdnote_core::platform::install_foreground(hwnd);
+                }
+                // Slint draws only what changed, and the caret goes on blinking while minimized.
+                if mdnote_core::platform::take_exposed() {
+                    ui.set_exposed(!ui.get_exposed());
+                }
+                flush(&ui, state)
+            }
             WindowEvent::ModifiersChanged(modifiers) => state.modifiers = modifiers.state(),
             WindowEvent::CloseRequested => {
                 state.cancel_composition();
@@ -1625,6 +1672,29 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
             {
                 ui.set_popup(Default::default());
                 refresh_caret(&ui, state);
+                return EventResult::PreventDefault;
+            }
+            // The list of languages has the keys while it is open.
+            WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() && ui.get_popup() == "language" => {
+                let step = match event.logical_key {
+                    Key::Named(NamedKey::ArrowDown) => 1,
+                    Key::Named(NamedKey::ArrowUp) => -1,
+                    Key::Named(NamedKey::Enter) => 0,
+                    Key::Named(NamedKey::Escape | NamedKey::Tab) => {
+                        ui.set_popup(Default::default());
+                        refresh_caret(&ui, state);
+                        return EventResult::PreventDefault;
+                    }
+                    _ => return EventResult::PreventDefault,
+                };
+                if step == 0 {
+                    let language = ["plaintext", "sql", "java"][ui.get_code_highlight().clamp(0, 2) as usize];
+                    state.pick_language(language);
+                    ui.set_popup(Default::default());
+                    refresh(&ui, state);
+                } else {
+                    ui.set_code_highlight((ui.get_code_highlight() + step).clamp(0, 2));
+                }
                 return EventResult::PreventDefault;
             }
             WindowEvent::KeyboardInput { event, .. }
@@ -1703,14 +1773,7 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
         );
         run_script(ui.as_weak(), state.clone(), steps, 0, 500);
     }
-    slint::Timer::single_shot(std::time::Duration::ZERO, || {
-        shell::with_window(|ui| {
-
-            if let Some(hwnd) = shell::window_handle(ui) {
-                let _ = mdnote_core::platform::install_foreground(hwnd);
-            }
-        });
-    });
     ui.run()?;
+
     Ok(())
 }

@@ -106,8 +106,11 @@ fn read_ini(path: &Path) -> io::Result<String> {
         r => r,
     }
 }
-fn parse(text: &str) -> Settings {
-    let mut s = Settings::default();
+/// Minutes between syncs; what cannot be meant is the five of a new installation.
+pub fn interval(text: &str) -> i64 {
+    text.trim().parse().ok().filter(|n| (1..=10_000_000).contains(n)).unwrap_or(5)
+}
+fn parse(text: &str) -> Settings {    let mut s = Settings::default();
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else {
             continue;
@@ -144,7 +147,7 @@ fn parse(text: &str) -> Settings {
                     .unwrap_or_else(|| v.into())
             }
             "SyncIntervalMinutes" => {
-                s.sync_interval_minutes = v.parse().unwrap_or(s.sync_interval_minutes)
+                s.sync_interval_minutes = interval(v)
             }
             "LastSyncTime" => s.last_sync_time = v.into(),
             "LastSyncError" => s.last_sync_error = v.into(),
@@ -320,6 +323,10 @@ pub(crate) fn temp() -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn intervals_that_make_no_sense() {
+        assert_eq!(["7", " 60 ", "0", "-3", "x", "200000000000000000"].map(interval), [7, 60, 5, 5, 5, 5]);
+    }
     #[test]
     fn config_25_roundtrip() -> io::Result<()> {
         let d = temp();

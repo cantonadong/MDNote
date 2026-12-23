@@ -1,4 +1,5 @@
 use crate::{
+    digest::Challenge,
     history::{History, hash},
     i18n::Lang,
     notes,
@@ -9,6 +10,7 @@ use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode
 use quick_xml::{Reader, events::Event};
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fs, io,
     path::Path,
@@ -286,9 +288,19 @@ fn parse_list(bytes: &[u8], target: &str) -> Result<BTreeMap<String, Info>, Stri
     Ok(out)
 }
 
+/// How the server wants to be told who it is.
+enum Auth {
+    /// Not known yet. Asked first where a password could be listened to, as 2.5 always did.
+    Unknown,
+    Basic,
+    Digest(Challenge),
+}
+
 struct Dav<'a> {
     agent: ureq::Agent,
-    auth: String,
+    auth: RefCell<Auth>,
+    username: String,
+    password: String,
     base: String,
     lang: Lang,
     cancel: &'a AtomicBool,
@@ -308,14 +320,14 @@ impl<'a> Dav<'a> {
             .proxy(None)
             .build()
             .into();
-        let auth = format!(
-            "Basic {}",
-            BASE64_STANDARD.encode(format!("{}:{}", remote.username, remote.password))
-        );
+        let base = remote.url.trim().trim_end_matches('/').to_owned();
+        let open = !base.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"));
         Self {
             agent,
-            auth,
-            base: remote.url.trim().trim_end_matches('/').to_owned(),
+            auth: RefCell::new(if open { Auth::Unknown } else { Auth::Basic }),
+            username: remote.username.clone(),
+            password: remote.password.clone(),
+            base,
             lang: remote.lang,
             cancel,
         }
@@ -350,25 +362,65 @@ impl<'a> Dav<'a> {
         body: Option<&[u8]>,
     ) -> Result<Response<ureq::Body>, String> {
         self.check()?;
+        let mut response = self.send(method, url, header, body)?;
+        // Once more, the way the server asks for. A digest challenge can also have run out.
+        for _ in 0..2 {
+            if response.status().as_u16() != 401 {
+                break;
+            }
+            let asked = response.headers().get_all("www-authenticate").iter();
+            let digest = asked.filter_map(|v| Challenge::new(v.to_str().ok()?)).next();
+            let mut auth = self.auth.borrow_mut();
+            *auth = match (&*auth, digest) {
+                (_, Some(challenge)) => Auth::Digest(challenge),
+                (Auth::Unknown, None) => Auth::Basic,
+                _ => break,
+            };
+            drop(auth);
+            self.check()?;
+            response = self.send(method, url, header, body)?;
+        }
+        #[cfg(test)]
+        tests::checkpoint();
+        Ok(response)
+    }
+
+    fn send(
+        &self,
+        method: &str,
+        url: &str,
+        header: Option<(&str, &str)>,
+        body: Option<&[u8]>,
+    ) -> Result<Response<ureq::Body>, String> {
         let mut request = Request::builder()
             .method(method)
             .uri(url)
-            .header("Authorization", &self.auth)
             .header("Accept-Encoding", "identity");
+        let auth = match &mut *self.auth.borrow_mut() {
+            Auth::Unknown => None,
+            Auth::Basic => Some(format!(
+                "Basic {}",
+                BASE64_STANDARD.encode(format!("{}:{}", self.username, self.password))
+            )),
+            Auth::Digest(challenge) => {
+                let path = url.split_once("://").map_or(url, |(_, rest)| rest.find('/').map_or("/", |i| &rest[i..]));
+                Some(challenge.answer(method, path, &self.username, &self.password).map_err(err)?)
+            }
+        };
+        if let Some(auth) = auth {
+            request = request.header("Authorization", auth);
+        }
         if let Some((key, value)) = header {
             request = request.header(key, value);
         }
         if method == "PROPFIND" {
             request = request.header("Content-Type", "application/xml; charset=utf-8");
         }
-        let response = match body {
+        match body {
             Some(data) => self.agent.run(request.body(data).map_err(err)?),
             None => self.agent.run(request.body(()).map_err(err)?),
         }
-        .map_err(err)?;
-        #[cfg(test)]
-        tests::checkpoint();
-        Ok(response)
+        .map_err(err)
     }
 
     fn bytes(&self, mut r: Response<ureq::Body>) -> Result<Vec<u8>, String> {
@@ -499,6 +551,7 @@ struct Pass<'a> {
     username: &'a str,
     h: &'a History,
     protected: &'a dyn Fn(&Path) -> bool,
+    open: &'a [String],
     manifest: Manifest,
     synced: usize,
     errors: Vec<String>,
@@ -718,7 +771,7 @@ impl Pass<'_> {
             if !self.errors.is_empty() {
                 return Ok(false);
             }
-            if crate::images::in_use(&self.h.root, rel) {
+            if crate::images::in_use(self.h, rel, self.open) {
                 match (&local, &cloud) {
                     (Some(a), _) => self.cloud(rel, None, Some(a))?,
                     (_, Some((b, info))) => self.local(rel, None, Some((b, info)))?,
@@ -904,7 +957,10 @@ impl Pass<'_> {
         paths.retain(|rel| !rel.split('/').any(notes::is_temporary));
         paths.sort_by_key(|p| (picture(p), std::cmp::Reverse(p.matches(".conflict-").count())));
         for rel in paths {
-            self.dav.check()?;
+            // What has been done so far is noted below.
+            if self.dav.check().is_err() {
+                break;
+            }
             match self.reconcile(&rel, local.contains(&rel), remote.get(&rel)) {
                 Ok(true) => self.synced += 1,
                 Ok(false) => (),
@@ -922,7 +978,6 @@ impl Pass<'_> {
             #[cfg(test)]
             tests::checkpoint();
         }
-        self.dav.check()?;
         let data = serde_json::to_vec(&self.manifest).map_err(err)?;
         (|| {
             // Nobody's until both are written.
@@ -940,7 +995,7 @@ impl Pass<'_> {
         .map_err(|e: io::Error| {
             format!("{}{e}", lang.pick("保存同步记录失败：", "Failed to save sync record: "))
         })?;
-        Ok(())
+        self.dav.check()
     }
 }
 
@@ -949,12 +1004,14 @@ fn picture(rel: &str) -> bool {
     rel.split_once('/').is_some_and(|(dir, _)| dir.eq_ignore_ascii_case("Images"))
 }
 
-/// The protection callback runs under the note lock and must not call note I/O.
+/// The protection callback runs under the note lock and must not call note I/O. The pictures in
+/// `open`, what is open in the program, are not deleted.
 pub fn perform(
     remote: &Remote,
     history: &History,
     manifest: &Path,
     protected: &dyn Fn(&Path) -> bool,
+    open: &[String],
     cancel: &AtomicBool,
 ) -> SyncResult {
     let mut pass = Pass {
@@ -962,6 +1019,7 @@ pub fn perform(
         username: &remote.username,
         h: history,
         protected,
+        open,
         manifest: Manifest::new(),
         synced: 0,
         errors: Vec::new(),
@@ -1008,6 +1066,7 @@ pub(crate) mod tests {
         Omit,
         Truncate,
         BadXml,
+        Digest,
     }
 
     pub(crate) struct Site {
@@ -1107,6 +1166,7 @@ pub(crate) mod tests {
                 &self.h,
                 &self.manifest,
                 &|_| false,
+                &[],
                 &AtomicBool::new(false),
             )
         }
@@ -1210,7 +1270,13 @@ pub(crate) mod tests {
                 crate::history::hash(&fs::read(p).unwrap())
             )
         };
-        let status = if header("authorization") != "Basic dGVzdDp0ZXN0" {
+        let mut asks = String::new();
+        let status = if fault == Fault::Digest {
+            // Answers itself what it asks, with the one answer it expects.
+            asks = "WWW-Authenticate: Digest realm=\"r\", nonce=\"n1\", algorithm=MD5\r\n".into();
+            let secret = Challenge::new("Digest realm=\"r\", nonce=\"n1\", algorithm=MD5").unwrap().answer(method, uri, "test", "test");
+            if header("authorization") == secret.unwrap() { 200 } else { 401 }
+        } else if header("authorization") != "Basic dGVzdDp0ZXN0" {
             401
         } else if fault == Fault::Server && method == "PUT" {
             503
@@ -1297,7 +1363,7 @@ pub(crate) mod tests {
         };
         write!(
             stream,
-            "HTTP/1.1 {status} Test\r\nConnection: close\r\nDAV: 1,2\r\nContent-Length: {}\r\n\r\n",
+            "HTTP/1.1 {status} Test\r\nConnection: close\r\nDAV: 1,2\r\n{asks}Content-Length: {}\r\n\r\n",
             body.len()
         )?;
         if fault == Fault::Truncate && method == "GET" {
@@ -1369,8 +1435,29 @@ pub(crate) mod tests {
         fs::remove_file(s.dav.join("Images/p.png")).unwrap();
         s.sync();
         assert_eq!(s.cloud_text("Images/p.png"), "picture");
-        // Used nowhere, it goes.
+        // In a text file, in a note elsewhere, or in what is open and not saved.
+        let gone = || {
+            let _ = fs::remove_file(s.dav.join("Images/p.png"));
+        };
         s.local("a.md", "none");
+        s.local("b.TXT", "![](Images/p.png)");
+        s.sync();
+        gone();
+        s.sync();
+        assert_eq!(s.cloud_text("Images/p.png"), "picture");
+        s.local("b.TXT", "none");
+        let outside = s.h.log.with_file_name("outside.md");
+        notes::write(&s.h, &outside, "![](Images/p.png)").unwrap();
+        s.sync();
+        gone();
+        s.sync();
+        assert_eq!(s.cloud_text("Images/p.png"), "picture");
+        fs::write(&outside, "none").unwrap();
+        gone();
+        let open = ["![](Images/p.png)".to_owned()];
+        assert!(perform(&s.remote, &s.h, &s.manifest, &|_| false, &open, &AtomicBool::new(false)).success);
+        assert_eq!(s.cloud_text("Images/p.png"), "picture");
+        // Used nowhere, it goes.
         s.sync();
         fs::remove_file(s.h.root.join("Images/p.png")).unwrap();
         s.sync();
@@ -1400,7 +1487,11 @@ pub(crate) mod tests {
     fn connection_and_credentials() {
         let mut s = Site::new();
         test_connection(&s.remote).unwrap();
+        *s.fault.lock().unwrap() = Fault::Digest;
+        test_connection(&s.remote).unwrap();
         s.remote.password = "wrong".into();
+        assert!(test_connection(&s.remote).is_err());
+        *s.fault.lock().unwrap() = Fault::None;
         assert!(test_connection(&s.remote).is_err());
         s.remote.lang = Lang::Zh;
         s.remote.password.clear();
@@ -1607,6 +1698,7 @@ pub(crate) mod tests {
                 assert_eq!(s.run().message, "A sync task is already running");
                 false
             },
+            &[],
             &AtomicBool::new(false),
         );
         assert!(r.success);
@@ -1697,6 +1789,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_cancelled_sync_notes_what_it_has_done() {
+        let s = Site::new();
+        s.local("a.md", "a");
+        s.local("b.md", "b");
+        let cancel = AtomicBool::new(false);
+        // Asked before the first download, which is let through; the next is not begun.
+        s.cloud("0.md", "0");
+        let stop = |_: &Path| {
+            cancel.store(true, Ordering::Relaxed);
+            false
+        };
+        assert!(!perform(&s.remote, &s.h, &s.manifest, &stop, &[], &cancel).success);
+        let noted = load(&s.manifest).unwrap().0;
+        assert!(noted.contains_key("0.md") && !noted.contains_key("b.md"));
+        s.sync();
+        assert_eq!((s.cloud_text("a.md"), s.cloud_text("b.md"), s.local_text("0.md")), ("a".into(), "b".into(), "0".into()));
+    }
+
+    #[test]
     fn protected_and_cancelled() {
         for delete in [true, false] {
             let s = Site::new();
@@ -1712,6 +1823,7 @@ pub(crate) mod tests {
                     &s.h,
                     &s.manifest,
                     &|p| !cancel && p == s.h.root.join("a.md"),
+                    &[],
                     &AtomicBool::new(cancel),
                 );
                 assert!(!r.success);
@@ -1749,6 +1861,7 @@ pub(crate) mod tests {
                 &site_paths(&base),
                 &base.join("syncstate.json"),
                 &|_| false,
+                &[],
                 &AtomicBool::new(false),
             );
             assert!(r.success, "{r:?}");
@@ -1897,6 +2010,7 @@ pub(crate) mod tests {
                 }
                 false
             },
+            &[],
             &AtomicBool::new(false),
         );
         s.h.root = to;

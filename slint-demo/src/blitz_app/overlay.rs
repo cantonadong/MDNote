@@ -50,8 +50,8 @@ const TYPES: [(&str, &str, &[&str]); 23] = [
 /// What a chosen block type does.
 #[derive(Clone, Copy, Debug)]
 pub enum Placing {
-    /// Takes the row's place, with nothing of it left.
-    Replace(BlockId),
+    /// Takes the place of the row, or of what was typed in it to find this.
+    Replace(BlockId, Selection),
     /// The handle's "+".
     Add(BlockId),
     Convert(BlockId),
@@ -268,7 +268,7 @@ impl State {
             return;
         };
         if query != slash.query {
-            let wanted = query.to_lowercase();
+            let wanted = query.trim().to_lowercase();
             let lang = self.shell.lang;
             slash.items = (0..TYPES.len())
                 .filter(|i| {
@@ -276,8 +276,8 @@ impl State {
                     label.contains(&wanted) || TYPES[*i].2.iter().any(|k| k.contains(&wanted))
                 })
                 .collect();
+            // What is chosen stays the same line, also where there is none now, as in the old menu.
             slash.query = query;
-            slash.chosen = slash.chosen.min(slash.items.len().saturating_sub(1));
         }
     }
 
@@ -311,9 +311,14 @@ impl State {
     }
 
     pub fn slash_pick(&mut self, key: &str) {
-        self.over.slash = None;
-        if let Some(row) = self.document.row(self.document.selection.focus.block) {
-            self.choose(key, Placing::Replace(row));
+        let Some(Slash { from, .. }) = self.over.slash.take() else { return };
+        let caret = self.document.selection.focus;
+        let Some(block) = self.document.find(caret.block) else { return };
+        // With the slash itself.
+        let start = blocks::previous_grapheme(&block.text.text(), from.offset);
+        let typed = Selection { anchor: Pos { offset: start, ..from }, focus: caret };
+        if let Some(row) = self.document.row(caret.block) {
+            self.choose(key, Placing::Replace(row, typed));
         }
     }
 
@@ -338,7 +343,7 @@ impl State {
                 }
             }
             "webLink" => {
-                self.shell.link = Some(shell::LinkUse::Insert(how));
+                self.shell.link = Some((shell::LinkUse::Insert(how), self.ticket()));
                 shell::with_window(|ui| {
                     ui.set_link_url(SharedString::new());
                     ui.set_link_text(SharedString::new());
@@ -356,7 +361,7 @@ impl State {
 
     fn set_type(&mut self, to: BlockType, how: Placing) {
         let revision = match how {
-            Placing::Replace(row) => self.document.replace_row(row, to),
+            Placing::Replace(row, typed) => self.document.replace_row(row, typed, to),
             Placing::Add(row) => self.document.add_block(row, to),
             Placing::Convert(row) => self.document.convert_row(row, to),
             Placing::ConvertSelection(selection) => self.document.convert_selection(selection, to),
@@ -435,6 +440,9 @@ impl State {
                     *started = true;
                 }
                 let rows = *rows;
+                let zoom = self.zoom();
+                ui.set_block_ghost_x(ui.get_area_x() + x * zoom);
+                ui.set_block_ghost_y(ui.get_area_y() + y * zoom);
                 self.over.drop = self.drop_target(rows, x, y);
                 self.moved = true;
             }
@@ -450,15 +458,33 @@ impl State {
                     }
                 } else if step == 3 && menu {
                     self.open_block_menu(ui, "block-actions", row);
+                } else if step == 3 && self.over.chosen.take().is_some() {
+                    // Only a click, on a picture in the chosen blocks.
+                    self.go(Place { block: row, offset: 0, upstream: false }, false);
                 }
             }
         }
     }
 
-    /// A press on a picture, which may begin to drag it.
-    pub fn hold_row(&mut self, row: BlockId, x: f32, y: f32) {
-        self.over.chosen = None;
-        self.over.press = Some(Press::Handle { row, at: (x, y), rows: (row, row), started: false, menu: false });
+    /// A press on a picture, which may begin to drag it, or the chosen blocks if it is in them.
+    /// Returns whether it is.
+    pub fn hold_picture(&mut self, id: BlockId, x: f32, y: f32) -> bool {
+        let chosen = self.over.chosen.filter(|c| c.selection == self.document.selection && self.within(id, c));
+        self.over.chosen = chosen;
+        let rows = chosen.map_or((id, id), |c| (c.first, c.last));
+        self.over.press = Some(Press::Handle { row: id, at: (x, y), rows, started: false, menu: false });
+        chosen.is_some()
+    }
+
+    /// Whatever the pointer held is let go of without effect.
+    pub fn give_up(&mut self) {
+        self.over.press = None;
+        self.over.drop = None;
+        self.leave_bar();
+        self.leave_strip();
+        self.dragging = false;
+        self.moved = true;
+        self.repaint = true;
     }
 
     /// A picture is held; the pointer moved or let go. Returns whether that is so.
@@ -563,7 +589,8 @@ impl State {
             "type" if selected => self.choose(key, Placing::ConvertSelection(selection)),
             "type" => self.choose(key, Placing::Convert(row)),
             "copy" => {
-                let done = if selected || self.foreign.is_some() { self.copy() } else { self.copy_row(row) };
+                let many = selected || self.foreign.is_some() || self.cells().is_some();
+                let done = if many { self.copy() } else { self.copy_row(row) };
                 let message = self.shell.lang.text(if done { "block.copied" } else { "block.copyFailed" });
                 self.shell.say(message);
             }
@@ -826,7 +853,18 @@ impl State {
     /// The system's colour dialog.
     pub fn custom_color(&mut self) {
         let Some((kind, selection)) = self.over.colors.take() else { return };
-        shell::pick_system_color(move |state, color| state.apply_color(&kind, selection, Some(color)));
+        let marks = self.document.marks_for(selection);
+        let now = match kind.as_str() {
+            "highlight" => marks.highlight,
+            "text" => marks.color,
+            _ => marks.underline_color,
+        };
+        let ticket = self.ticket();
+        shell::pick_system_color(&now.unwrap_or_default(), move |state, color| {
+            if state.unchanged_since(ticket) {
+                state.apply_color(&kind, selection, Some(color));
+            }
+        });
     }
 
     fn apply_color(&mut self, kind: &str, selection: Selection, color: Option<String>) {
@@ -958,7 +996,7 @@ impl State {
         ui.set_link_text(block.text.slice(from, to).plain().into());
         ui.set_link_editing(true);
         ui.set_link_open(true);
-        self.shell.link = Some(shell::LinkUse::Edit(place.block, from, to));
+        self.shell.link = Some((shell::LinkUse::Edit(place.block, from, to), self.ticket()));
         true
     }
 
@@ -966,9 +1004,12 @@ impl State {
     pub fn link_answer(&mut self, ui: &BlitzWindow, choice: i32) {
         ui.set_link_open(false);
         ui.invoke_focus_editor();
-        let Some(what) = self.shell.link.take() else { return };
+        let Some((what, ticket)) = self.shell.link.take() else { return };
         let url = ui.get_link_url().trim().to_owned();
         if choice == 0 || (choice == 1 && url.is_empty()) {
+            return;
+        }
+        if !self.unchanged_since(ticket) {
             return;
         }
         let href = address(&url);
@@ -1004,6 +1045,11 @@ impl State {
             return;
         }
         self.over.menu = Some(block);
+        ui.set_code_highlight(match language.as_str() {
+            "sql" => 1,
+            "java" => 2,
+            _ => 0,
+        });
         ui.set_code_language(language.into());
         ui.set_code_width(area.width * zoom);
         ui.set_popup_x(ui.get_area_x() + area.x * zoom);

@@ -19,6 +19,10 @@ use mdnote_core::{
 use pulldown_cmark::{Event, html};
 use scraper::{ElementRef, Html, Node};
 use std::{collections::HashMap, sync::Arc};
+use windows::Win32::{
+    Foundation::{GlobalFree, HANDLE, HGLOBAL},
+    System::{DataExchange, Memory},
+};
 
 /// Content cut out of a note. Its blocks have no ids of their own yet.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -33,6 +37,8 @@ pub struct Slice {
 pub struct Clip {
     pub text: String,
     pub html: String,
+    /// Cells alone, which other programs get as text only, for the old editor.
+    pub table: String,
     pub slice: Slice,
 }
 
@@ -106,6 +112,97 @@ fn plain(blocks: &[Arc<Block>], indent: usize) -> String {
     out.join("\n")
 }
 
+/// What a cell shows: names of links to pages and files, but no marks for lists.
+fn seen(blocks: &Nodes) -> String {
+    let leaf = |b: &&Block| match b.kind {
+        Kind::Opaque => Html::parse_fragment(&b.markup).root_element().text().collect(),
+        _ => b.text.seen(),
+    };
+    leaves(blocks).iter().map(|b| leaf(&&***b)).collect::<Vec<String>>().join("\n")
+}
+
+/// The format in which the old editor, being a web page, puts whole tables on the clipboard.
+const OLD_TABLE: &str = "application/x-mdnote-table";
+
+/// Chromium's list of formats that Windows does not know: sizes, then names and data as UTF-16,
+/// each filled up to four bytes.
+fn pickle(kind: &str, data: &str) -> Vec<u8> {
+    let mut out = 1u32.to_le_bytes().to_vec();
+    for text in [kind, data] {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        out.extend((units.len() as u32).to_le_bytes());
+        out.extend(units.iter().flat_map(|u| u.to_le_bytes()));
+        out.resize(out.len().next_multiple_of(4), 0);
+    }
+    [&(out.len() as u32).to_le_bytes()[..], &out].concat()
+}
+
+fn unpickle(bytes: &[u8], kind: &str) -> Option<String> {
+    fn number(rest: &mut &[u8]) -> Option<usize> {
+        let (first, more) = rest.split_first_chunk::<4>()?;
+        *rest = more;
+        Some(u32::from_le_bytes(*first) as usize)
+    }
+    fn text(rest: &mut &[u8]) -> Option<String> {
+        let size = number(rest)?.checked_mul(2)?;
+        let units: Vec<u16> = rest.get(..size)?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        *rest = rest.get(size.checked_next_multiple_of(4)?..).unwrap_or_default();
+        Some(String::from_utf16_lossy(&units))
+    }
+    let mut rest = bytes;
+    number(&mut rest)?;
+    for _ in 0..number(&mut rest)? {
+        let (name, data) = (text(&mut rest)?, text(&mut rest)?);
+        if name == kind {
+            return Some(data);
+        }
+    }
+    None
+}
+
+fn web_format() -> u32 {
+    unsafe { DataExchange::RegisterClipboardFormatW(windows::core::w!("Chromium Web Custom MIME Data Format")) }
+}
+
+/// The table that the old editor put on the clipboard, as HTML.
+pub fn old_table() -> Option<String> {
+    let format = web_format();
+    unsafe {
+        DataExchange::IsClipboardFormatAvailable(format).ok()?;
+        DataExchange::OpenClipboard(None).ok()?;
+        let bytes = DataExchange::GetClipboardData(format).ok().and_then(|handle| {
+            let memory = HGLOBAL(handle.0);
+            let at = Memory::GlobalLock(memory);
+            let bytes = (!at.is_null()).then(|| std::slice::from_raw_parts(at as *const u8, Memory::GlobalSize(memory)).to_vec());
+            let _ = Memory::GlobalUnlock(memory);
+            bytes
+        });
+        let _ = DataExchange::CloseClipboard();
+        unpickle(&bytes?, OLD_TABLE).filter(|html| !html.is_empty())
+    }
+}
+
+/// Adds a table for the old editor to what was just put on the clipboard.
+pub fn add_old_table(html: &str) {
+    let bytes = pickle(OLD_TABLE, html);
+    unsafe {
+        let Ok(memory) = Memory::GlobalAlloc(Memory::GMEM_MOVEABLE, bytes.len()) else { return };
+        let at = Memory::GlobalLock(memory) as *mut u8;
+        let mut given = false;
+        if !at.is_null() {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), at, bytes.len());
+            let _ = Memory::GlobalUnlock(memory);
+            if DataExchange::OpenClipboard(None).is_ok() {
+                given = DataExchange::SetClipboardData(web_format(), Some(HANDLE(memory.0))).is_ok();
+                let _ = DataExchange::CloseClipboard();
+            }
+        }
+        if !given {
+            let _ = GlobalFree(Some(memory));
+        }
+    }
+}
+
 /// How many levels lie above the text at one end, which is how ProseMirror counts openness.
 fn depth(blocks: &[Arc<Block>], last: bool) -> usize {
     match if last { blocks.last() } else { blocks.first() } {
@@ -129,15 +226,15 @@ impl Slice {
         self.blocks.first().filter(|b| self.blocks.len() == 1 && matches!(b.kind, Kind::Table { .. }))
     }
 
-    /// One whole block without text.
     /// Rows and columns, if it is cells.
     pub fn grid_size(&self) -> Option<(usize, usize)> {
         let map = mdnote_core::table::Map::new(&tables::grid(self.table()?));
         Some((map.height, map.width))
     }
 
-    pub fn block(kind: Kind) -> Self {
-        Self { blocks: vec![block(kind, Rich::default(), Vec::new())], open: (false, false) }
+    /// Whole blocks without text.
+    pub fn of(kinds: Vec<Kind>) -> Self {
+        Self { blocks: kinds.into_iter().map(|kind| block(kind, Rich::default(), Vec::new())).collect(), open: (false, false) }
     }
 
     fn html(&self) -> String {
@@ -166,7 +263,7 @@ impl Document {
             // Part of one block is just text.
             let text = block.text.slice(*from, *to);
             let slice = Slice { blocks: vec![Arc::new(Block::new(Kind::Paragraph, text, Vec::new()))], open: (true, true) };
-            return (from != to).then(|| Clip { text: slice.blocks[0].text.plain(), html: slice.html(), slice });
+            return (from != to).then(|| Clip { text: slice.blocks[0].text.plain(), html: slice.html(), table: String::new(), slice });
         }
         let (first, last) = (span.first()?.0, span.last()?.0);
         let draft = Draft::new(self);
@@ -201,8 +298,9 @@ impl Document {
         let part = self.from_grid(old, tables::grid(old).copy_table(rect)?);
         let slice = Slice { blocks: vec![self.numbered(&part)], open: (false, false) };
         let pictures = leaves_of(&part).iter().any(|l| l.kind.atom());
-        let html = if pictures { slice.html() } else { String::new() };
-        Some(Clip { text: tables::tsv(&part, |cell| plain(cell, 0)), html, slice })
+        let table = slice.html();
+        let html = if pictures { table.clone() } else { String::new() };
+        Some(Clip { text: tables::tsv(&part, |cell| seen(cell)), html, table, slice })
     }
 
     fn clip(&self, holder: &[Arc<Block>], spans: &HashMap<BlockId, (usize, usize)>, open: (bool, bool)) -> Clip {
@@ -219,8 +317,8 @@ impl Document {
         // Chat programs would squeeze an HTML table into their input; a table alone goes out as
         // text, unless there are pictures in it.
         let alone = slice.table().is_some_and(|t| !leaves_of(t).iter().any(|l| l.kind.atom()));
-        let html = if alone { String::new() } else { slice.html() };
-        Clip { text: plain(&free(cut(holder, spans, true)), 0), html, slice }
+        let (html, table) = if alone { (String::new(), slice.html()) } else { (slice.html(), String::new()) };
+        Clip { text: plain(&free(cut(holder, spans, true)), 0), html, table, slice }
     }
 
     /// The blocks of `slice`, for this document.
@@ -281,6 +379,22 @@ impl Document {
         let target = draft.get(&path).clone();
         let single = nodes.len() == 1 && nodes[0].kind.is_text() && slice.open == (true, true);
         let first_in_item = index == 0 && draft.container(&parent).is_some_and(Kind::is_item);
+        // Pictures have no place in code: they part it, or go beside it.
+        if matches!(target.kind, Kind::Code(_)) && nodes.iter().all(|n| n.kind.atom()) {
+            let head = target.text.slice(0, caret.offset);
+            let tail = target.text.slice(caret.offset, target.text.len());
+            let last = Pos { block: nodes[nodes.len() - 1].id, offset: 0 };
+            let mut at = path.clone();
+            if !head.is_empty() || tail.is_empty() {
+                *at.last_mut().unwrap() += 1;
+                if !tail.is_empty() {
+                    draft.edit(&path).text = head;
+                    nodes.push(draft.block(target.kind.clone(), tail, Vec::new()));
+                }
+            }
+            draft.insert(&at, nodes);
+            return self.allowed(draft.caret(last));
+        }
         let into_text = matches!(target.kind, Kind::Code(_) | Kind::Summary);
         let as_it_is = !target.text.is_empty() || first_in_item || matches!(nodes[0].kind, Kind::Paragraph);
         if into_text || (single && as_it_is) {
@@ -432,6 +546,9 @@ fn marks_in(marks: &Marks, element: ElementRef<'_>) -> Marks {
             let title = attr("title").map(|t| ("title".into(), t.into()));
             marks.link = Some([("href".to_owned(), href.to_owned())].into_iter().chain(title).collect());
         }
+        if let Some(color) = style(element, "color").filter(|c| !c.is_empty() && *c != "inherit") {
+            marks.color = Some(color.into());
+        }
         return marks;
     }
     if let Some(marks) = with_element(marks, element) {
@@ -442,6 +559,7 @@ fn marks_in(marks: &Marks, element: ElementRef<'_>) -> Marks {
         "strong" | "b" => marks.bold = true,
         "em" | "i" => marks.italic = true,
         "s" | "del" | "strike" => marks.strike = true,
+        "u" if attr("data-wavy").is_some() => marks.underline = Some(Underline::Wavy),
         "u" => marks.underline = Some(Underline::Solid),
         "code" => return Marks { code: true, ..Marks::default() },
         "mark" => {
@@ -538,7 +656,8 @@ impl Reader {
         let attr = |name: &str| element.value().attr(name);
         let kind = attr("data-type");
         if let Some(chip) = Chip::read(element) {
-            return self.line.push(&CHIP.to_string(), &Marks { chip: Some(Arc::new(chip)), ..marks.clone() });
+            let marks = Marks { chip: Some(Arc::new(chip)), code: false, link: None, ..marks.clone() };
+            return self.line.push(&CHIP.to_string(), &marks);
         }
         let marks = &marks_in(marks, element);
         // A block between runs of text.
@@ -639,7 +758,12 @@ impl Reader {
                 self.out.push(block(list, Rich::default(), vec![item]));
             }
             "blockquote" => holder(self, Kind::Quote),
-            "aside" => holder(self, Kind::Callout),
+            "aside" => {
+                holder(self, Kind::Callout);
+                if let Some(callout) = self.out.last_mut() {
+                    without_bulb(&mut Arc::make_mut(callout).children);
+                }
+            }
             "div" if kind == Some("callout") => holder(self, Kind::Callout),
             "div" if kind == Some("columns") => {
                 let mut columns = self.inside(&mut element.children(), marks);
@@ -739,6 +863,34 @@ impl Reader {
         let children = self.inside(&mut li.children().filter(|n| !own || !label(n)), marks);
         let children = if children.is_empty() { vec![block(Kind::Paragraph, Rich::default(), Vec::new())] } else { children };
         block(kind, Rich::default(), children)
+    }
+}
+
+/// Notion's callouts begin with an icon, which may be in a line of its own.
+fn without_bulb(blocks: &mut Nodes) {
+    fn strip(blocks: &mut Nodes) -> bool {
+        for block in blocks {
+            let text = block.text.text();
+            if text.trim().is_empty() {
+                if strip(&mut Arc::make_mut(block).children) {
+                    return true;
+                }
+                continue;
+            }
+            let start = text.len() - text.trim_start().len();
+            if let Some(rest) = text[start..].strip_prefix('💡') {
+                let block = Arc::make_mut(block);
+                let mut kept = block.text.slice(0, start);
+                kept.append(&block.text.slice(text.len() - rest.trim_start().len(), text.len()));
+                block.text = kept;
+            }
+            return true;
+        }
+        false
+    }
+    strip(blocks);
+    if blocks.len() > 1 && blocks[0].kind == Kind::Paragraph && blocks[0].text.text().trim().is_empty() {
+        blocks.remove(0);
     }
 }
 
@@ -934,6 +1086,57 @@ mod tests {
         assert!(red.contains("color: red") && red.contains("重要"), "{red}");
         let items = pasted("|", &parse_html("<ul><li style=\"font-weight: bold\">一</li><li>二</li></ul>"));
         assert_eq!(items, "- **一**\n- 二");
+    }
+
+    #[test]
+    fn tables_for_and_from_the_old_editor() {
+        for html in ["<table><tr><td>甲</td></tr></table>", "ab", ""] {
+            let bytes = pickle(OLD_TABLE, html);
+            assert_eq!(bytes.len() % 4, 0);
+            assert_eq!(u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize, bytes.len() - 4);
+            assert_eq!(unpickle(&bytes, OLD_TABLE).as_deref(), Some(html));
+            assert_eq!(unpickle(&bytes, "text/x"), None);
+            // Whatever is there, it is not read past its end.
+            (0..bytes.len()).for_each(|n| drop(unpickle(&bytes[..n], OLD_TABLE)));
+        }
+        assert_eq!(unpickle(&[0xff; 40], OLD_TABLE), None);
+        let chip = r##"<a data-path="D:\甲.md" data-type="page-link" href="#" class="link-chip" title="D:\甲.md"><span class="link-chip-icon">📄</span>甲</a>"##;
+        let document = Document::parse(format!("| a | b |\n| --- | --- |\n| {chip} | 2 |\n"));
+        let clip = document.copy_cells(document.blocks[0].id, Rect { top: 1, left: 0, bottom: 2, right: 2 }).unwrap();
+        assert_eq!(clip.text, "📄甲\t2");
+        assert!(clip.html.is_empty() && clip.table.contains("<table"));
+        assert!(parse_html(&clip.table).table().is_some());
+    }
+
+    #[test]
+    fn what_other_programs_mark_differently() {
+        for html in ["<aside><p>💡 内容</p></aside>", "<aside><div>💡</div><p>内容</p></aside>", "<aside><p>内容</p></aside>"] {
+            let slice = parse_html(html);
+            assert_eq!(slice.blocks[0].kind, Kind::Callout);
+            let text: Vec<String> = leaves(&slice.blocks).iter().map(|l| l.text.text()).collect();
+            assert_eq!(text, ["内容"], "{html}");
+        }
+        let marks = |html: &str| leaves(&parse_html(html).blocks)[0].text.0[0].1.clone();
+        assert_eq!(marks("<p><u data-wavy=\"\">示例</u></p>").underline, Some(Underline::Wavy));
+        let link = marks("<p><a href=\"https://a.b\" style=\"color: red\">示例</a></p>");
+        assert!(link.link.is_some() && link.color.as_deref() == Some("red"));
+    }
+
+    #[test]
+    fn pictures_go_together_and_beside_code() {
+        let picture = |src: &str| Kind::Image(Picture { src: src.into(), alt: String::new(), centered: false, width: 100. });
+        let two = Slice::of(vec![picture("Images/a.png"), picture("Images/b.png")]);
+        let both = pasted("甲|乙", &two);
+        assert!(both.starts_with("甲") && both.ends_with("乙") && both.contains("a.png") && both.contains("b.png"), "{both}");
+        let one = Slice::of(vec![picture("Images/a.png")]);
+        let code = pasted("```sql\nab|cd\n```", &one);
+        assert!(code.starts_with("```sql\nab\n```") && code.contains("a.png") && code.ends_with("```sql\ncd\n```"), "{code}");
+        let end = pasted("```sql\nabcd|\n```", &one);
+        assert!(end.starts_with("```sql\nabcd\n```") && end.contains("a.png"), "{end}");
+        // Taken out again, its address is still known.
+        let mut document = Document::parse("![](Images/c.png)\n\n甲\n".into());
+        document.commit(document.delete_rows(document.blocks[0].id, document.blocks[0].id).unwrap(), false);
+        assert!(!serialize(&document).unwrap().contains("c.png") && document.pictures_kept().contains("c.png"));
     }
 
     #[test]

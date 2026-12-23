@@ -233,13 +233,23 @@ impl Document {
         self.allowed(draft.finish(Selection::caret(first, 0)))
     }
 
-    /// Choosing from the slash menu: the row, which holds what was typed to find the entry, goes.
-    pub fn replace_row(&self, row: BlockId, to: BlockType) -> Edit {
-        let draft = Draft::new(self);
+    /// Choosing from the slash menu: what was typed to find the entry goes, and the row with it if
+    /// there is nothing else in it. (The old editor deleted whatever else there was.)
+    pub fn replace_row(&self, row: BlockId, typed: Selection, to: BlockType) -> Edit {
+        let mut draft = Draft::new(self);
+        let (from, until) = draft.ordered(typed)?;
+        let leaf = draft.path(from.block)?;
+        if from.block != until.block {
+            return Err(ReadOnly);
+        }
+        let block = draft.edit(&leaf);
+        let mut text = block.text.slice(0, from.offset);
+        text.append(&block.text.slice(until.offset, block.text.len()));
+        block.text = text;
         let path = draft.path(row)?;
-        inline(draft.get(&path))?;
         let nodes = draft.build(&to, None);
-        self.placed(draft, &path, nodes, true)
+        let empty = is_empty(draft.get(&path)) && !matches!(draft.get(&path).kind, Kind::Table { .. });
+        self.placed(draft, &path, nodes, empty)
     }
 
     /// The handle's "+" menu: after the row, or in its place if it is empty.
@@ -301,24 +311,39 @@ impl Document {
         self.allowed(draft.caret(caret))
     }
 
-    /// "Clear formatting" of the handle's menu: a plain paragraph with the row's text.
+    /// "Clear formatting" of the handle's menu: a plain paragraph with the row's text. Pictures
+    /// stay, with the text before and after them in paragraphs of their own.
     pub fn clear_row(&self, row: BlockId) -> Edit {
         let draft = Draft::new(self);
         let path = draft.path(row)?;
-        let mut text = Rich::default();
-        let mut first = true;
+        let mut nodes: Nodes = Vec::new();
+        let mut text: Option<Rich> = None;
         for leaf in leaves_of(draft.get(&path)) {
             match leaf.kind {
                 Kind::Opaque => return Err(ReadOnly),
-                Kind::Rule | Kind::Image(_) => {}
+                Kind::Rule => {}
+                Kind::Image(_) => {
+                    nodes.extend(text.take().filter(|t| !t.is_empty()).map(|t| draft.paragraph(t)));
+                    nodes.push(draft.block(leaf.kind.clone(), Rich::default(), Vec::new()));
+                }
                 _ => {
-                    text.push(if first { "" } else { "\n" }, &Marks::default());
+                    let text = match &mut text {
+                        Some(text) => {
+                            text.push("\n", &Marks::default());
+                            text
+                        }
+                        None => text.insert(Rich::default()),
+                    };
                     text.append(&leaf.text.cleared());
-                    first = false;
                 }
             }
         }
-        let nodes = vec![draft.paragraph(text)];
+        if draft.get(&path).kind.atom() && !nodes.is_empty() {
+            return Ok(self.unchanged(self.selection));
+        }
+        if nodes.is_empty() || text.as_ref().is_some_and(|t| !t.is_empty()) || !nodes.iter().any(|n| n.kind.is_text()) {
+            nodes.push(draft.paragraph(text.unwrap_or_default()));
+        }
         self.placed(draft, &path, nodes, true)
     }
 
@@ -419,7 +444,9 @@ impl Draft<'_> {
     fn run(&self, first: BlockId, last: BlockId) -> Result<(Vec<usize>, Vec<usize>), ReadOnly> {
         let (a, b) = (self.path(first)?, self.path(last)?);
         let (a, b) = if a <= b { (a, b) } else { (b, a) };
-        let row = a.len() == 1 || self.is_item(&a);
+        // A picture can also be dragged out of what it is in.
+        let picture = a == b && matches!(self.get(&a).kind, Kind::Image(_));
+        let row = a.len() == 1 || self.is_item(&a) || picture;
         let together = a.len() == b.len() && a[..a.len() - 1] == b[..b.len() - 1] && (a == b || a.len() == 1);
         if row && together { Ok((a, b)) } else { Err(ReadOnly) }
     }
@@ -511,9 +538,47 @@ mod tests {
         let revision = document.add_block(quote, BlockType::Rule).unwrap();
         let (tree, ..) = after(&mut document, revision);
         assert!(tree.contains("Rule") && !tree.contains("Quote"), "{tree}");
-        let revision = document.replace_row(row(&document, "正文"), BlockType::Columns(3)).unwrap();
+        let whole = typed(&document, "正文", 0);
+        let revision = document.replace_row(row(&document, "正文"), whole, BlockType::Columns(3)).unwrap();
         let (tree, ..) = after(&mut document, revision);
         assert!(!tree.contains("正文") && tree.matches("Column ").count() == 3, "{tree}");
+    }
+
+    /// From `from` to the end of a text.
+    fn typed(document: &Document, text: &str, from: usize) -> Selection {
+        let block = leaf(document, text);
+        Selection { anchor: Pos { block, offset: from }, focus: Pos { block, offset: text.len() } }
+    }
+
+    #[test]
+    fn the_slash_menu_leaves_what_else_is_there() {
+        for source in ["正文 /h1\n", "> 甲\n>\n> /h1\n", "| a | b |\n| --- | --- |\n| 甲 | /h1 |\n", "- /h1\n  - 甲\n"] {
+            let mut document = Document::parse(source.into());
+            let text = if source.starts_with("正文") { "正文 /h1" } else { "/h1" };
+            let block = document.find(leaf(&document, text)).unwrap().id;
+            let revision = document.replace_row(document.row(block).unwrap(), typed(&document, text, text.len() - 3), BlockType::Heading(1));
+            let (tree, caret, _) = after(&mut document, revision.unwrap());
+            assert!(caret.is_empty() && !tree.contains("/h1") && tree.contains("Heading(1)"), "{tree}");
+            assert!(tree.contains(if text == "/h1" { "甲" } else { "正文" }), "{tree}");
+        }
+        // A quote with nothing else in it goes.
+        let mut document = Document::parse("> /h1\n".into());
+        let revision = document.replace_row(row(&document, "/h1"), typed(&document, "/h1", 0), BlockType::Heading(1)).unwrap();
+        assert!(!after(&mut document, revision).0.contains("Quote"));
+    }
+
+    #[test]
+    fn pictures_stay_and_can_be_dragged_out() {
+        let source = "- 甲\n\n  ![](Images/a.png)\n\n尾\n";
+        let mut document = Document::parse(source.into());
+        let revision = document.clear_row(row(&document, "甲")).unwrap();
+        let (tree, ..) = after(&mut document, revision);
+        assert!(tree.starts_with("Paragraph 甲\nImage"), "{tree}");
+        let mut document = Document::parse(source.into());
+        let picture = leaves(&document.blocks).iter().find(|l| l.kind.atom()).unwrap().id;
+        let revision = document.move_rows(picture, picture, row(&document, "尾"), true).unwrap().unwrap();
+        let (tree, ..) = after(&mut document, revision);
+        assert!(tree.contains("Paragraph 甲\nParagraph 尾\nImage"), "{tree}");
     }
 
     #[test]
@@ -592,7 +657,7 @@ mod tests {
         let mut document = Document::parse(source.into());
         let table = document.blocks[1].id;
         for to in TYPES {
-            assert!(document.convert_row(table, to.clone()).is_err() && document.replace_row(table, to.clone()).is_err());
+            assert!(document.convert_row(table, to.clone()).is_err() && document.clear_row(table).is_err());
         }
         assert!(document.clear_row(table).is_err());
         assert!(document.move_rows(table, table, row(&document, "乙"), true).is_err());

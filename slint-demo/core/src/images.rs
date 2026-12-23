@@ -1,8 +1,9 @@
 use crate::{
     config::{atomic_write, random_hex},
+    history::History,
     i18n::Lang,
     icons::read_json,
-    workspace::{self, check_path, lock, markdown, within_root},
+    workspace::{self, check_path, lock, markdown, note, within_root},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use percent_encoding::{CONTROLS, percent_decode_str, utf8_percent_encode};
@@ -78,10 +79,12 @@ pub fn resolve_image_source(root: &Path, src: &str) -> io::Result<PathBuf> {
     if !file && raw.contains("://") {
         return Err(io::Error::other("unsupported image URL"));
     }
-    let mut value = percent_decode_str(raw)
-        .decode_utf8()
-        .map_err(io::Error::other)?
-        .replace('\\', "/");
+    // Only an address is encoded; a file may well be called "a%20b.png".
+    let mut value = if file {
+        percent_decode_str(raw).decode_utf8().map_err(io::Error::other)?.replace('\\', "/")
+    } else {
+        raw.replace('\\', "/")
+    };
     if file {
         if value.starts_with('/') && value.as_bytes().get(2) == Some(&b':') {
             value.remove(0);
@@ -117,7 +120,7 @@ fn download(url: &str) -> io::Result<(Vec<u8>, String)> {
     let response = ureq::get(url.trim()).call().map_err(io::Error::other)?;
     let mime = response.body().mime_type().unwrap_or_default().to_string();
     let mut body = response.into_body();
-    let data = body.with_config().limit(100 << 20).read_to_vec().map_err(io::Error::other)?;
+    let data = body.with_config().limit(1 << 30).read_to_vec().map_err(io::Error::other)?;
     Ok((data, mime))
 }
 fn extension(mime: &str) -> &'static str {
@@ -281,17 +284,40 @@ fn normalized(s: &str) -> io::Result<String> {
     Ok(text)
 }
 
-/// Whether a note below `root` has the picture; what cannot be read may have it.
-pub(crate) fn in_use(root: &Path, picture: &str) -> bool {
-    let name = picture.rsplit('/').next().unwrap_or_default().to_lowercase();
-    let mut found = false;
-    let read = walk(root, &mut |p| {
-        if !found && markdown(p) {
-            found = normalized(&fs::read_to_string(p)?)?.contains(&name);
+/// A note as far as the pictures in it go. A text file may be in another encoding, which a
+/// picture's name is no part of.
+fn read_note(p: &Path) -> io::Result<String> {
+    if markdown(p) {
+        return fs::read_to_string(p);
+    }
+    Ok(String::from_utf8_lossy(&fs::read(p)?).into_owned())
+}
+
+/// The notes elsewhere that were ever open.
+fn external(registry: &Path, visit: &mut impl FnMut(&str) -> io::Result<()>) -> io::Result<()> {
+    for path in read_json::<Vec<PathBuf>>(registry)? {
+        match read_note(&path) {
+            Ok(text) => visit(&text)?,
+            // Deleted. With its folder gone too, it may just be a drive that is not connected.
+            Err(e) if e.kind() == io::ErrorKind::NotFound && path.parent().is_some_and(Path::is_dir) => {}
+            Err(e) => return Err(e),
         }
+    }
+    Ok(())
+}
+
+/// Whether a note or something in `open` has the picture; what cannot be read may have it.
+pub(crate) fn in_use(h: &History, picture: &str, open: &[String]) -> bool {
+    let name = picture.rsplit('/').next().unwrap_or_default().to_lowercase();
+    let found = std::cell::Cell::new(false);
+    let look = |text: &str| -> io::Result<()> {
+        found.set(found.get() || normalized(text)?.contains(&name));
         Ok(())
+    };
+    let read = open.iter().try_for_each(|text| look(text)).and_then(|()| external(&registry(&h.log), &mut |text| look(text))).and_then(|()| {
+        walk(&h.root, &mut |p| if !found.get() && note(p) { look(&read_note(p)?) } else { Ok(()) })
     });
-    found || read.is_err()
+    found.get() || read.is_err()
 }
 
 /// Pictures that came after `taken`, when `open_contents` were, may be in use by now.
@@ -311,18 +337,14 @@ pub fn cleanup_unused_images(
         .iter()
         .map(|s| normalized(s))
         .collect::<io::Result<_>>()?;
-    for path in read_json::<Vec<PathBuf>>(&registry(config))? {
-        match fs::read_to_string(&path) {
-            Ok(text) => contents.push(normalized(&text)?),
-            // Deleted. With its folder gone too, it may just be a drive that is not connected.
-            Err(e) if e.kind() == io::ErrorKind::NotFound && path.parent().is_some_and(Path::is_dir) => {}
-            Err(e) => return Err(e),
-        }
-    }
+    external(&registry(config), &mut |text| {
+        contents.push(normalized(text)?);
+        Ok(())
+    })?;
     let mut candidates = Vec::new();
     walk(root, &mut |p| {
-        if markdown(p) {
-            contents.push(normalized(&fs::read_to_string(p)?)?)
+        if note(p) {
+            contents.push(normalized(&read_note(p)?)?)
         } else if image_type(p).is_some()
             && p.strip_prefix(root)
                 .ok()
@@ -410,10 +432,14 @@ pub fn migrate_legacy_pic(root: &Path, pic: &Path) -> io::Result<()> {
     }
     if !moved.is_empty() {
         walk(root, &mut |p| {
-            if !markdown(p) {
+            if !note(p) {
                 return Ok(());
             }
-            let original = fs::read_to_string(p)?;
+            let original = match fs::read_to_string(p) {
+                // A text file in another encoding was never open here.
+                Err(e) if e.kind() == io::ErrorKind::InvalidData && !markdown(p) => return Ok(()),
+                other => other?,
+            };
             let mut updated = original.clone();
             for (src, dst) in &moved {
                 let a = src.to_string_lossy();
@@ -468,6 +494,7 @@ mod tests {
             "r&d.png",
             "unused.png",
             "other.txt",
+            "text.png",
         ] {
             fs::write(dir.join(name), b"data")?;
         }
@@ -478,11 +505,12 @@ mod tests {
             root.join("doc.MD"),
             r"![](file:///C:/Images/%E4%B8%AD%20%E6%96%87.webp) ![](images\BACK.gif) ![](IMAGES/Case.jpeg) <img data-src=Images/r&amp;d.png>",
         )?;
+        fs::write(root.join("gbk.txt"), b"\xd6\xd0 ![](Images/text.png)")?;
         // Nothing that is newer than what is known of the notes.
         cleanup_unused_images(&ini, &root, &[], std::time::UNIX_EPOCH)?;
         cleanup_unused_images(&ini, &root, &["![](Images/tab.png)".into()], later())?;
         assert!(!dir.join("unused.png").exists());
-        assert_eq!(fs::read_dir(dir)?.count(), 7);
+        assert_eq!(fs::read_dir(dir)?.count(), 8);
         fs::remove_dir_all(d)
     }
     #[test]
@@ -549,6 +577,12 @@ mod tests {
         assert_eq!(fs::read_to_string(note)?, file_url(&dst.to_string_lossy()));
         assert_eq!(resolve_image_source(&root, &url)?, dst);
         assert_eq!(resolve_image_source(&root, r"..\Pic\中 文.png")?, dst);
+        // A name that looks like an encoded one.
+        for (name, data) in [("a%20b.png", "encoded"), ("a b.png", "plain")] {
+            fs::write(d.join(name), data)?;
+        }
+        let odd = save_image_asset_from_path(&root, &d.join("a%20b.png").to_string_lossy())?;
+        assert_eq!(fs::read(resolve_image_source(&root, &odd)?)?, b"encoded");
         let copied = save_image_asset_from_path(&root, &url)?;
         let saved = d.join("out.png");
         save_image_as(&root, &copied, &saved)?;

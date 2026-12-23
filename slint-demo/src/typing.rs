@@ -111,6 +111,11 @@ fn link_last_word(text: &Rich) -> Option<Rich> {
     Some(out)
 }
 
+/// The opening mark that `text` is or, with the closing one, that it begins with.
+pub fn opener(text: &str) -> Option<&'static str> {
+    PAIRS.iter().find(|(open, close)| text == *open || text.strip_prefix(open) == Some(close)).map(|(open, _)| *open)
+}
+
 impl Document {
     /// Text typed or committed by an input method over `selection`, where more is to happen than
     /// inserting it.
@@ -193,7 +198,11 @@ impl Document {
             let revision = draft.caret(Pos { offset: 0, ..caret });
             return Some(Typed { revision, literal: if empty { None } else { literal() }, marks: None });
         }
-        let code: (&str, Set) = ("`", |m| *m = Marks { code: true, ..Marks::default() });
+        let code: (&str, Set) = ("`", |m| {
+            if m.chip.is_none() {
+                *m = Marks { code: true, ..Marks::default() }
+            }
+        });
         let ((from, inner, to), set) =
             DELIMITERS.iter().chain([&code]).find_map(|(d, set)| Some((enclosed(&line, d)?, set)))?;
         let inside = head.slice(inner, to);
@@ -228,7 +237,9 @@ impl Document {
         let leaf = self.find(caret.block).filter(|b| self.selection.collapsed() && b.kind.is_text())?;
         let text = leaf.text.text();
         let before = text.get(..caret.offset)?.strip_suffix(['/', '／'])?;
-        (before.is_empty() || before.ends_with(space)).then_some(caret)
+        // As in the old editor, not in a line after a break or with a link to a page or file.
+        let plain = !before.contains(['\n', crate::blocks::CHIP]);
+        (plain && (before.is_empty() || before.ends_with(space))).then_some(caret)
     }
 
     /// What has been typed into the slash menu opened at `from`; `None` closes it.
@@ -308,6 +319,29 @@ mod tests {
 
     /// Types character by character like the app does; `⏎` is Enter and `|` in the source the
     /// caret. Returns the outline and the last extra action.
+    #[test]
+    fn slash_menu_opens_as_in_the_old_editor() {
+        for (source, opens) in [("甲 /", true), ("/", true), ("甲/", false), ("甲\\\n/", false)] {
+            let mut document = Document::parse(source.into());
+            let last = crate::blocks::leaves(&document.blocks).last().map(|l| (l.id, l.text.len())).unwrap();
+            document.selection = Selection::caret(last.0, last.1);
+            assert_eq!(document.slash_opened().is_some(), opens, "{source}");
+        }
+        assert_eq!((opener("（"), opener("（）"), opener("（甲")), (Some("（"), Some("（"), None));
+    }
+
+    #[test]
+    fn a_chip_does_not_become_code() {
+        let chip = r##"<a data-path="D:\甲.md" data-type="page-link" href="#" class="link-chip" title="D:\甲.md"><span class="link-chip-icon">📄</span>甲</a>"##;
+        let mut document = Document::parse(format!("前 {chip} 后\n"));
+        let before = crate::markdown_out::serialize(&document).unwrap();
+        document.select_all();
+        let code = document.format(document.selection, &|m| *m = Marks { code: true, ..Marks::default() }).unwrap();
+        document.commit(code, false);
+        let after = crate::markdown_out::serialize(&document).unwrap();
+        assert!(before.contains("page-link") && after.contains("page-link") && after.contains('`'), "{after}");
+    }
+
     fn run(source: &str, keys: &str) -> (Document, Option<Typed>) {
         let marked = Document::parse(source.into());
         let index = leaves(&marked.blocks).iter().position(|b| b.text.text().contains('|')).unwrap();

@@ -36,6 +36,10 @@ export component ConfirmDialog inherits Rectangle {
             if !root.open {
                 return reject;
             }
+            if event.text == Key.Return && event.repeat {
+                // Still held from before the question came up.
+                return accept;
+            }
             if event.text == Key.Return {
                 // Match legacy precedence: Save on close dialogs, Delete on delete dialog.
                 if root.mode == 2 {

@@ -62,6 +62,10 @@ pub(super) struct Tab {
     text: String,
     saving: Option<Saving>,
     save_again: bool,
+    /// How many saves there were: what was read before one is not the file any more.
+    saves: u64,
+    /// Pictures being stored for it; its document stays until they are in.
+    pub waiting: usize,
     autosave: slint::Timer,
 }
 
@@ -97,6 +101,9 @@ pub(super) enum LinkUse {
     Edit(BlockId, usize, usize),
 }
 
+/// The most minutes between two syncs, as in `config::interval`.
+const LONGEST: i64 = 10_000_000;
+
 struct Find {
     open: bool,
     query: String,
@@ -114,6 +121,9 @@ struct SyncState {
     pending: bool,
     /// The notes folder is being changed; no sync may begin.
     held: bool,
+    /// Stops the one that is running, and hears of its end.
+    cancel: Arc<AtomicBool>,
+    done: Option<mpsc::Receiver<()>>,
 }
 
 pub(super) struct Shell {
@@ -133,7 +143,10 @@ pub(super) struct Shell {
     pub settings_active: bool,
     tree: Tree,
     asking: Option<Asking>,
-    pub link: Option<LinkUse>,
+    /// With what the document was when it was asked.
+    pub link: Option<(LinkUse, (u64, u64))>,
+    /// Notes of the last session that could not be read; they stay in the session.
+    unopened: Vec<String>,
     find: Find,
     sync: SyncState,
     /// Notes with unsaved changes, which a sync must not replace.
@@ -292,6 +305,7 @@ impl Shell {
             tree: Tree::default(),
             asking: None,
             link: None,
+            unopened: Vec::new(),
             find: Find { open: false, query: String::new(), matches: Vec::new(), active: None },
             sync: SyncState::default(),
             unsaved: Arc::default(),
@@ -386,6 +400,8 @@ impl Shell {
             text,
             saving: None,
             save_again: false,
+            saves: 0,
+            waiting: 0,
             autosave: slint::Timer::default(),
         }
     }
@@ -394,7 +410,9 @@ impl Shell {
         if self.keep_session {
             return;
         }
-        let paths = self.tabs.iter().filter_map(|t| t.path.as_deref()).map(text).collect();
+        let mut paths: Vec<String> = self.tabs.iter().filter_map(|t| t.path.as_deref()).map(text).collect();
+        let more: Vec<String> = self.unopened.iter().filter(|p| !paths.contains(p)).cloned().collect();
+        paths.extend(more);
         let active = self.path().map(text).unwrap_or_default();
         let config = self.config.clone();
         let _ = self.jobs.send(Box::new(move || {
@@ -535,7 +553,9 @@ impl State {
     pub fn restore(&mut self, initial: Option<PathBuf>) {
         let (paths, active) = (self.shell.settings.open_tab_paths.clone(), self.shell.settings.active_tab_path.clone());
         for path in paths.iter().map(PathBuf::from).filter(|p| p.is_file()) {
-            self.open(&path, true, false, false);
+            if !self.open(&path, false, false, false) {
+                self.shell.unopened.push(text(&path));
+            }
         }
         match initial {
             Some(path) => {
@@ -576,14 +596,16 @@ impl State {
 
     pub fn open(&mut self, path: &Path, quiet: bool, beside: bool, remember: bool) -> bool {
         self.shell.settings_active = false;
-        if let Some(id) = self.shell.tabs.iter().find(|t| t.path.as_deref() == Some(path)).map(|t| t.id) {
+        if let Some(id) = self.shell.tabs.iter().find(|t| t.path.as_deref().is_some_and(|p| same_path(p, path))).map(|t| t.id) {
             self.activate(id);
         } else {
             let content = match notes::read(&self.shell.history(), path) {
                 Ok(content) => content,
                 Err(error) => {
                     if !quiet {
-                        self.shell.fail("toast.openFailed", error);
+                        let encoding = self.shell.lang.pick("文件不是 UTF-8 编码", "the file is not UTF-8 text");
+                        let reason = if error.kind() == std::io::ErrorKind::InvalidData { encoding.into() } else { error.to_string() };
+                        self.shell.fail("toast.openFailed", format!("{}: {reason}", file_name(path)));
                     }
                     return false;
                 }
@@ -616,7 +638,7 @@ impl State {
         let left = std::mem::replace(&mut self.shell.active, id);
         if let Some(tab) = self.shell.tab_mut(left) {
             // A save under way names a state of this document, which another one would have too.
-            if document.dirty() || tab.saving.is_some() {
+            if document.dirty() || tab.saving.is_some() || tab.waiting > 0 {
                 tab.parked = Some(document);
             } else {
                 tab.text = document.saved;
@@ -631,9 +653,13 @@ impl State {
         self.foreign = None;
         self.over.reset();
         self.stop_scrolling();
-        // The matches and an open menu are about the last document.
+        // The matches, an open menu and the link dialog are about the last document.
         self.find_again();
+        let asked = self.shell.link.take().is_some();
         with_window(|ui| {
+            if asked {
+                ui.set_link_open(false);
+            }
             if !["", "tab", "tree", "emoji"].contains(&ui.get_popup().as_str()) {
                 ui.set_popup(SharedString::new());
             }
@@ -739,8 +765,32 @@ impl State {
         Ok((markdown_out::serialize(document)?, document.saved.clone(), document.state()))
     }
 
-    /// Everything that is open, for finding out which pictures are still used.
+    /// What the active document is now, for `unchanged_since`.
+    pub fn ticket(&self) -> (u64, u64) {
+        (self.document.stamp, self.document.state())
+    }
+
+    /// Whether what was asked about then still is what it was; says so if not.
+    pub fn unchanged_since(&mut self, ticket: (u64, u64)) -> bool {
+        let same = ticket == self.ticket();
+        if !same {
+            let message = self.shell.lang.pick("笔记已变化，没有执行刚才的操作。", "The note has changed, so nothing was done.");
+            self.shell.say(message);
+        }
+        same
+    }
+
+    /// Everything that is open, for finding out which pictures are still used: also those that
+    /// undoing or pasting would bring back.
     fn contents(&self) -> Vec<String> {
+        let documents = std::iter::once(&self.document).chain(self.shell.tabs.iter().filter_map(|t| t.parked.as_ref()));
+        let mut kept: Vec<String> = documents.map(Document::pictures_kept).collect();
+        if let Some(copied) = self.copied_blocks() {
+            let mut pictures = String::new();
+            blocks::pictures(copied, &mut HashSet::new(), &mut pictures);
+            kept.push(pictures);
+        }
+        kept.retain(|k| !k.is_empty());
         self.shell
             .tabs
             .iter()
@@ -752,7 +802,59 @@ impl State {
                     document.into_iter().flat_map(|d| [d.saved.clone(), d.blocks.iter().map(|b| b.html().0).collect()]).collect()
                 }
             })
+            .chain(kept)
             .collect()
+    }
+
+    fn copied_blocks(&self) -> Option<&[Arc<blocks::Block>]> {
+        self.copied.as_ref().map(|(_, slice)| &slice.blocks[..])
+    }
+
+    /// Puts pictures that have been stored into the note they are for, which may be in the
+    /// background by now.
+    pub fn insert_into(&mut self, id: u64, slice: &Slice) {
+        let active = id == self.shell.active;
+        let Some(tab) = self.shell.tab_mut(id) else {
+            if !slice.blocks.is_empty() {
+                let reason = self.shell.lang.pick("笔记已关闭", "the note was closed");
+                self.shell.fail("toast.insertImageFailed", reason);
+            }
+            return;
+        };
+        tab.waiting = tab.waiting.saturating_sub(1);
+        if active {
+            if !slice.blocks.is_empty() {
+                self.cancel_composition();
+                let revision = self.document.paste(self.document.selection, slice);
+                self.edit(revision, false);
+            }
+            return;
+        }
+        let known = tab.parked.is_some();
+        let mut document = tab.parked.take().unwrap_or_else(|| Document::parse(std::mem::take(&mut tab.text)));
+        if !known && let Some(last) = leaves(&document.blocks).last().map(|l| (l.id, l.text.len())) {
+            // It was loaded anew; where the caret was is not known any more.
+            document.selection = Selection::caret(last.0, last.1);
+        }
+        let mut refused = false;
+        if !slice.blocks.is_empty() {
+            match document.paste(document.selection, slice) {
+                Ok(revision) => document.commit(revision, false),
+                Err(ReadOnly) => refused = true,
+            }
+        }
+        let named = tab.path.is_some();
+        let dirty = document.dirty();
+        if dirty || tab.saving.is_some() || tab.waiting > 0 {
+            tab.parked = Some(document);
+        } else {
+            tab.text = document.saved;
+        }
+        if refused {
+            self.shell.fail("toast.insertImageFailed", READ_ONLY);
+        } else if dirty && named {
+            self.save(id);
+        }
     }
 
     fn clean_images(&self) {
@@ -778,11 +880,12 @@ impl State {
             tab.path = Some(path);
         }
         tab.missing = false;
+        tab.saves += 1;
         if active {
             self.document.mark_saved(content, state);
         } else if let Some(document) = &mut tab.parked {
             document.mark_saved(content, state);
-            if !document.dirty() {
+            if !document.dirty() && tab.waiting == 0 {
                 tab.text = tab.parked.take().unwrap().saved;
             }
         } else {
@@ -845,7 +948,13 @@ impl State {
                     self.save(id);
                 }
             }
-            Err(error) => self.shell.fail("toast.saveFailed", error),
+            Err(error) => {
+                self.shell.fail("toast.saveFailed", error);
+                // Something was asked to be saved since.
+                if again && self.dirty(id) {
+                    self.save(id);
+                }
+            }
         }
     }
 
@@ -906,6 +1015,13 @@ impl State {
 
     /// Closes tabs, asking about each that has something to lose.
     pub fn close(&mut self, mut ids: Vec<u64>) {
+        // How a save ends decides what there is to lose; one can begin another.
+        for _ in 0..2 {
+            if self.shell.tabs.iter().any(|t| ids.contains(&t.id) && t.saving.is_some()) && !self.wait() {
+                self.shell.leaving = false;
+                return;
+            }
+        }
         self.compare();
         while !ids.is_empty() {
             let id = ids.remove(0);
@@ -1046,6 +1162,11 @@ impl State {
     pub fn before_exit(&self, ui: &BlitzWindow) {
         let foreground = ui.get_foreground() && window_handle(ui).is_some_and(mdnote_core::platform::restore_maximized);
         let _ = config::on_before_close(&self.shell.config, ui.window().is_maximized(), foreground);
+        // A sync notes what it has done before it stops.
+        self.shell.sync.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(done) = self.shell.sync.done.as_ref().filter(|_| self.shell.sync.running) {
+            let _ = done.recv_timeout(Duration::from_secs(3));
+        }
     }
 
     pub fn any_dirty(&self) -> bool {
@@ -1171,7 +1292,7 @@ impl State {
             let id = tab.id;
             let changed = revision.is_some();
             revision.into_iter().for_each(|r| document.commit(r, false));
-            if document.dirty() || tab.saving.is_some() {
+            if document.dirty() || tab.saving.is_some() || tab.waiting > 0 {
                 tab.parked = Some(document);
             } else {
                 tab.text = document.saved;
@@ -1189,12 +1310,21 @@ impl State {
         if !self.wait() {
             return;
         }
+        let gone = |p: &Path| p == path || (folder && p.starts_with(path));
+        let ids: Vec<u64> = self.shell.tabs.iter().filter(|t| t.path.as_deref().is_some_and(gone)).map(|t| t.id).collect();
+        // What was not saved yet goes where the deleted file goes, too.
+        self.compare();
+        for id in ids.iter().copied().filter(|id| self.dirty(*id)) {
+            let Some(path) = self.shell.tabs.iter().find(|t| t.id == id).and_then(|t| t.path.clone()) else { continue };
+            let kept = self.content(id).and_then(|(content, ..)| notes::keep(&self.shell.history(), &path, &content).map_err(|e| e.to_string()));
+            if let Err(error) = kept {
+                return self.shell.fail("toast.deleteFailed", error);
+            }
+        }
         if let Err(error) = workspace::delete_entry(&root, path) {
             return self.shell.fail("toast.deleteFailed", error);
         }
         self.local_change(false);
-        let gone = |p: &Path| p == path || (folder && p.starts_with(path));
-        let ids: Vec<u64> = self.shell.tabs.iter().filter(|t| t.path.as_deref().is_some_and(gone)).map(|t| t.id).collect();
         ids.into_iter().for_each(|id| self.close_now(id));
         self.shell.tree.selected.take_if(|s| gone(&s.0));
         self.shell.refresh_tree();
@@ -1390,7 +1520,7 @@ impl State {
 
     /// Asks for a file to link to.
     pub fn pick_file(&mut self, then: impl FnOnce(&mut State, blocks::Chip) + Send + 'static) {
-        let (lang, root) = (self.shell.lang, self.shell.root());
+        let (lang, root, ticket) = (self.shell.lang, self.shell.root(), self.ticket());
         dialog(
             move || {
                 let path = workspace::file_dialog(workspace::Dialog::Any, None, lang)?;
@@ -1399,8 +1529,12 @@ impl State {
                     blocks::Chip { page: false, path: text(&path), id }
                 }))
             },
-            |_, app, picked: std::io::Result<Option<blocks::Chip>>| match picked {
-                Ok(Some(chip)) => then(app, chip),
+            move |_, app, picked: std::io::Result<Option<blocks::Chip>>| match picked {
+                Ok(Some(chip)) => {
+                    if app.unchanged_since(ticket) {
+                        then(app, chip);
+                    }
+                }
                 Ok(None) => {}
                 Err(error) => app.shell.fail("toast.pickFailed", error),
             },
@@ -1730,6 +1864,10 @@ impl State {
                     Ok(None) => return,
                     Err(error) => return app.shell.fail(failed, error),
                 };
+                if crate::not_a_note(&path).is_err() {
+                    let message = app.shell.lang.pick("不能覆盖笔记文件", "This would replace a note");
+                    return app.shell.fail(failed, message);
+                }
                 ui.set_export_html(html);
                 ui.set_exporting(true);
                 ui.set_export_visible(true);
@@ -1916,7 +2054,7 @@ impl State {
         ui.set_set_url(s.sync_url.as_str().into());
         ui.set_set_user(s.sync_username.as_str().into());
         ui.set_set_password(s.sync_password.as_str().into());
-        ui.set_set_interval(slint::format!("{}", s.sync_interval_minutes.max(1)));
+        ui.set_set_interval(slint::format!("{}", s.sync_interval_minutes.clamp(1, LONGEST)));
         ui.set_test_state(0);
         ui.set_settings_saved(false);
     }
@@ -1935,7 +2073,7 @@ impl State {
     }
 
     fn save_sync(&mut self, ui: &BlitzWindow, verified: bool, tell: bool) {
-        let interval = ui.get_set_interval().trim().parse::<i64>().ok().filter(|n| *n >= 1).unwrap_or(5);
+        let interval = config::interval(&ui.get_set_interval());
         let result = config::update_settings(&self.shell.config, |s| {
             s.sync_enabled = ui.get_set_sync();
             s.sync_url = ui.get_set_url().trim().trim_end_matches('/').into();
@@ -2024,7 +2162,7 @@ impl State {
         if !s.sync_enabled || !self.shell.configured() {
             return self.shell.sync_timer.stop();
         }
-        let interval = s.sync_interval_minutes.max(1) * 60;
+        let interval = s.sync_interval_minutes.clamp(1, LONGEST) * 60;
         let since = chrono::DateTime::parse_from_rfc3339(&s.last_sync_time)
             .map_or(interval, |t| (chrono::Utc::now() - t.to_utc()).num_seconds());
         let wait = (interval - since).clamp(if start { 10 } else { 1 }, interval) as u64;
@@ -2042,21 +2180,32 @@ impl State {
         shell.sync.started = shell.sync.local;
         let (config, manifest) = (shell.config.clone(), shell.data.join("syncstate.json"));
         let (history, unsaved) = (shell.history(), shell.unsaved.clone());
+        let cancel = Arc::new(AtomicBool::new(false));
+        shell.sync.cancel = cancel.clone();
+        let (ending, done) = mpsc::channel::<()>();
+        shell.sync.done = Some(done);
+        let open = self.contents();
         let s = &self.shell.settings;
         let remote = self.remote(&s.sync_url, &s.sync_username, &s.sync_password);
         aside(
             move || {
                 let protected = |path: &Path| unsaved.lock().is_ok_and(|set| set.iter().any(|p| same_path(p, path)));
-                let result = sync::perform(&remote, &history, &manifest, &protected, &AtomicBool::new(false));
-                let settings = config::update_settings(&config, |s| {
-                    s.last_sync_time = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-                    s.last_sync_error = if result.success { String::new() } else { result.message.clone() };
+                // Dropped at the end, which `before_exit` waits for.
+                let _ending = ending;
+                let result = sync::perform(&remote, &history, &manifest, &protected, &open, &cancel);
+                // Stopped by the window closing, it says nothing about the account.
+                let stopped = !result.success && cancel.load(std::sync::atomic::Ordering::Relaxed);
+                let settings = (!stopped).then(|| {
+                    config::update_settings(&config, |s| {
+                        s.last_sync_time = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                        s.last_sync_error = if result.success { String::new() } else { result.message.clone() };
+                    })
                 });
                 (result, settings)
             },
             |_, app, (result, settings)| {
                 app.shell.sync.running = false;
-                if let Ok(settings) = settings {
+                if let Some(Ok(settings)) = settings {
                     app.shell.settings.last_sync_time = settings.last_sync_time;
                     app.shell.settings.last_sync_error = settings.last_sync_error;
                 }
@@ -2080,16 +2229,19 @@ impl State {
     /// Takes over what a sync changed on disk.
     fn reload_tabs(&mut self) {
         self.shell.refresh_tree();
-        let open: Vec<(u64, PathBuf)> = self.shell.tabs.iter().filter_map(|t| Some((t.id, t.path.clone()?))).collect();
+        let open: Vec<(u64, u64, PathBuf)> = self.shell.tabs.iter().filter_map(|t| Some((t.id, t.saves, t.path.clone()?))).collect();
         let history = self.shell.history();
         self.shell.work(
-            move || open.into_iter().map(|(id, path)| (id, notes::read(&history, &path).map_err(|_| path.is_file()), path)).collect::<Vec<_>>(),
+            move || {
+                let read = |(id, saves, path): (u64, u64, PathBuf)| (id, saves, notes::read(&history, &path).map_err(|_| path.is_file()), path);
+                open.into_iter().map(read).collect::<Vec<_>>()
+            },
             |_, app, files| {
-                for (id, content, path) in files {
+                for (id, saves, content, path) in files {
                     let active = id == app.shell.active;
                     let dirty = app.dirty(id);
                     let saved = app.document.saved.clone();
-                    let Some(tab) = app.shell.tab_mut(id).filter(|t| t.path.as_ref() == Some(&path) && t.saving.is_none()) else { continue };
+                    let Some(tab) = app.shell.tab_mut(id).filter(|t| t.path.as_ref() == Some(&path) && t.saving.is_none() && t.saves == saves) else { continue };
                     let content = match content {
                         Ok(content) => content,
                         Err(exists) => {
@@ -2313,17 +2465,19 @@ fn emoji_items(emojis: Vec<(&str, &str)>) -> ModelRc<EmojiItem> {
     ModelRc::new(VecModel::from(items.collect::<Vec<_>>()))
 }
 
-/// The system's colour dialog; the answer is "#rrggbb".
-pub(super) fn pick_system_color(then: impl FnOnce(&mut State, String) + Send + 'static) {
+/// The system's colour dialog, which begins with the colour `now`; the answer is "#rrggbb".
+pub(super) fn pick_system_color(now: &str, then: impl FnOnce(&mut State, String) + Send + 'static) {
     use windows::Win32::{
         Foundation::COLORREF,
         UI::Controls::Dialogs::{CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW},
     };
+    let now = rgb(now).unwrap_or([0xff, 0xff, 0]);
     dialog(
-        || {
+        move || {
             let mut custom = [COLORREF(0xff_ffff); 16];
             let mut choice = CHOOSECOLORW {
                 lStructSize: size_of::<CHOOSECOLORW>() as u32,
+                rgbResult: COLORREF(u32::from_le_bytes([now[0], now[1], now[2], 0])),
                 lpCustColors: custom.as_mut_ptr(),
                 Flags: CC_FULLOPEN | CC_RGBINIT,
                 ..Default::default()
@@ -2337,6 +2491,21 @@ pub(super) fn pick_system_color(then: impl FnOnce(&mut State, String) + Send + '
             }
         },
     );
+}
+
+/// "#rrggbb", "#rgb" or "rgb(r, g, b)", as notes have colours.
+fn rgb(color: &str) -> Option<[u8; 3]> {
+    let color = color.trim();
+    if let Some(hex) = color.strip_prefix('#') {
+        let digits: Vec<u8> = hex.chars().map(|c| c.to_digit(16).map(|d| d as u8)).collect::<Option<_>>()?;
+        return match digits[..] {
+            [r, g, b] => Some([r * 17, g * 17, b * 17]),
+            [a, b, c, d, e, f] => Some([a * 16 + b, c * 16 + d, e * 16 + f]),
+            _ => None,
+        };
+    }
+    let parts: Vec<u8> = color.strip_prefix("rgb(")?.strip_suffix(')')?.split(',').map(|p| p.trim().parse().ok()).collect::<Option<_>>()?;
+    parts.try_into().ok()
 }
 
 pub(super) fn with_window(then: impl FnOnce(&BlitzWindow)) {
@@ -2415,8 +2584,6 @@ pub(super) fn connect(ui: &BlitzWindow, state: &Rc<RefCell<State>>) {
     }
     ui.on_handle_event(|step, x, y| {
         with_app(|ui, state| {
-            ui.set_block_ghost_x(x);
-            ui.set_block_ghost_y(y);
             let zoom = state.zoom();
             state.handle_event(ui, step, (x - ui.get_area_x()) / zoom, (y - ui.get_area_y()) / zoom);
         });

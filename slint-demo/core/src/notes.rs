@@ -207,10 +207,18 @@ fn overwrite(path: &Path, data: &[u8], expected: &[u8]) -> io::Result<bool> {
     if f.read_to_end(&mut current).is_err() || current != expected {
         return Ok(false);
     }
-    f.rewind()?;
-    f.write_all(data)?;
-    f.set_len(data.len() as u64)?;
-    f.sync_all()?;
+    // The space first: a full disk is found out before anything is overwritten.
+    f.set_len(data.len().max(expected.len()) as u64)?;
+    let mut put = |data: &[u8]| {
+        f.rewind()?;
+        f.write_all(data)?;
+        f.set_len(data.len() as u64)?;
+        f.sync_all()
+    };
+    put(data).map_err(|e| match put(expected) {
+        Ok(()) => e,
+        Err(back) => io::Error::other(format!("{e}; {back}")),
+    })?;
     Ok(true)
 }
 
@@ -299,6 +307,12 @@ fn save(h: &History, path: &Path, content: &str, expected: Option<&str>) -> io::
         track(h, &saved)?;
     }
     Ok(saved)
+}
+
+/// Keeps what a note that is about to be deleted holds in the program and not on disk.
+pub fn keep(h: &History, path: &Path, content: &str) -> io::Result<()> {
+    let _guard = lock();
+    h.save(&h.relative(path)?, content.as_bytes(), "before-delete")
 }
 
 pub fn write(h: &History, path: &Path, content: &str) -> io::Result<()> {
