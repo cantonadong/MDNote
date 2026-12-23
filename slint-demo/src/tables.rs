@@ -6,14 +6,13 @@ use crate::{
     edit::Draft,
     tiptap_dom::escape_attr,
 };
+use mdnote_core::i18n::Lang;
 use mdnote_core::table::{Cell, Content, Coord, Map, Rect, Table};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
 };
 
-/// The heading of the generated column.
-const INDEX_LABEL: &str = "序号";
 /// Tiptap's cellMinWidth.
 const MIN_WIDTH: u32 = 25;
 
@@ -81,7 +80,7 @@ impl Document {
             new[0] = Arc::new(Block { text: Rich::new(label, first.text.marks_after(0)), source: None, ..Block::clone(first) });
             Some(new)
         };
-        run(&Content { index_label: INDEX_LABEL, text: &text, equal: &alike_text, labelled: &labelled })
+        run(&Content { index_label: Lang::current().text("table.indexHeaderLabel"), text: &text, equal: &alike_text, labelled: &labelled })
     }
 
     /// The table `old` with the content of `grid`. Rows and cells that go on existing keep their

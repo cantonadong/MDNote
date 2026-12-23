@@ -78,7 +78,10 @@ fn write_all(document: &Document, html: bool, rewrite: bool) -> Result<String, S
                 }
                 let text = emit(block, &taken, html).ok_or_else(|| {
                     let text: String = text_of(block).chars().take(20).collect();
-                    format!("“{text}”无法稳定写成 Markdown，已阻止写入")
+                    match mdnote_core::i18n::Lang::current() {
+                        mdnote_core::i18n::Lang::Zh => format!("“{text}”无法稳定写成 Markdown，已阻止写入"),
+                        mdnote_core::i18n::Lang::En => format!("“{text}” cannot be written as Markdown reliably; nothing was saved"),
+                    }
                 })?;
                 out.push_str(&if newline == "\n" { text } else { text.replace('\n', newline) });
             }
@@ -136,7 +139,7 @@ fn verify(document: &Document, out: &str, fresh: &[bool]) -> Result<(), String> 
             Some(source) if !fresh => piece.text.trim() == source.text.trim() && alike(&piece.block, block),
             _ => alike(&normalized(&piece.block), &normalized(block)),
         });
-    if same { Ok(()) } else { Err("保存前校验不一致，已阻止写入".into()) }
+    if same { Ok(()) } else { Err(mdnote_core::i18n::Lang::current().pick("保存前校验不一致，已阻止写入", "The check before saving failed; nothing was saved").into()) }
 }
 
 /// Equal but for ids and origin.

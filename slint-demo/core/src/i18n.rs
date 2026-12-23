@@ -9,7 +9,19 @@ pub enum Lang {
     En,
 }
 
+static ENGLISH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 impl Lang {
+    /// The language of the interface, for what is made far from the settings.
+    pub fn current() -> Lang {
+        if ENGLISH.load(std::sync::atomic::Ordering::Relaxed) { Lang::En } else { Lang::Zh }
+    }
+
+    pub fn make_current(self) -> Lang {
+        ENGLISH.store(self == Lang::En, std::sync::atomic::Ordering::Relaxed);
+        self
+    }
+
     /// `setting` is the language value of config.ini: `zh`, `en` or `system`.
     pub fn resolve(setting: &str, system_locale: &str) -> Lang {
         match setting {

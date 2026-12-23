@@ -677,7 +677,8 @@ pub fn picture(out: &mut String, picture: &Picture) {
         "img",
         &[("src", crate::image_net::image_url(&picture.src)), ("alt", picture.alt.clone())],
     );
-    out.push_str("<figcaption data-role=\"missing\">图片已失效</figcaption>");
+    let missing = mdnote_core::i18n::Lang::current().text("image.invalid");
+        out.push_str(&format!("<figcaption data-role=\"missing\">{missing}</figcaption>"));
 
     out.push_str("</span></figure>");
 }
@@ -728,6 +729,7 @@ pub fn stored_picture(picture: &Picture) -> (String, String, &'static str) {
         format!("file://{slash}{}", percent_encoding::utf8_percent_encode(&path, KEEP))
     };
     open_tag(&mut content, "img", &[("src", src), ("alt", picture.alt.clone())]);
-    content.push_str("<figcaption data-role=\"missing\">图片已失效</figcaption></span>");
+    let missing = mdnote_core::i18n::Lang::current().text("image.invalid");
+        content.push_str(&format!("<figcaption data-role=\"missing\">{missing}</figcaption></span>"));
     (open, content, "</figure>")
 }

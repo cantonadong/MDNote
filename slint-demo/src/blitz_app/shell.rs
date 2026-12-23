@@ -262,7 +262,7 @@ impl Shell {
             let _ = sync::claim(&data.join("syncstate.json"), &root, &settings.sync_url, &settings.sync_username);
         }
         let mut shell = Self {
-            lang: Lang::resolve(&settings.language, &system),
+            lang: Lang::resolve(&settings.language, &system).make_current(),
             settings,
             keep_session: trouble.is_some(),
             leaving: false,
@@ -1839,7 +1839,7 @@ impl State {
         let language = ["zh", "en", "system"][ui.get_set_language().clamp(0, 2) as usize];
         match config::save_app_settings(&self.shell.config, language.into(), ui.get_set_numbering(), ui.get_set_grammar()) {
             Ok(settings) => {
-                self.shell.lang = Lang::resolve(&settings.language, &system_language());
+                self.shell.lang = Lang::resolve(&settings.language, &system_language()).make_current();
                 self.shell.settings = allowed(settings);
                 self.derive();
                 self.plan_spelling();
