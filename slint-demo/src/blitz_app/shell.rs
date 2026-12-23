@@ -246,6 +246,10 @@ impl Shell {
         if !may_write(Path::new(&settings.root_dir)) {
             settings.root_dir.clear();
         }
+        if !settings.root_dir.is_empty() {
+            let root = Path::new(&settings.root_dir).join("MDNote");
+            let _ = sync::claim(&data.join("syncstate.json"), &root, &settings.sync_url, &settings.sync_username);
+        }
         Self {
             lang: Lang::resolve(&settings.language, &system),
             settings,

@@ -71,6 +71,16 @@ fn owner(root: &Path, url: &str, username: &str) -> io::Result<String> {
     Ok(hash(format!("{root}\n{}\n{username}", url.trim().trim_end_matches('/')).as_bytes()))
 }
 
+/// Takes over the record of 2.5, which does not say whose it is. To be called with the settings it
+/// was made with, before any of them can be changed.
+pub fn claim(manifest: &Path, root: &Path, url: &str, username: &str) -> io::Result<()> {
+    let path = manifest.with_extension("owner");
+    if manifest.try_exists()? && !path.try_exists()? {
+        notes::write_atomic(&path, owner(root, url, username)?.as_bytes())?;
+    }
+    Ok(())
+}
+
 /// The notes folder was moved as it is, so its sync record stays good.
 pub fn root_moved(manifest: &Path, old: &Path, new: &Path, url: &str, username: &str) -> io::Result<()> {
     let path = manifest.with_extension("owner");
@@ -812,8 +822,8 @@ impl Pass<'_> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(err(e)),
         };
-        // Without a record both sides are merged and nothing is deleted.
-        let foreign = recorded.as_ref().is_some_and(|s| *s != owner);
+        // Without a record of this folder and account both sides are merged and nothing is deleted.
+        let foreign = recorded.as_ref() != Some(&owner);
         if !foreign {
             self.manifest = manifest;
         }
@@ -913,7 +923,7 @@ impl Pass<'_> {
             if data != previous {
                 notes::write_atomic(path, &data)?;
             }
-            if recorded.as_ref() != Some(&owner) {
+            if foreign {
                 notes::write_atomic(&owner_path, owner.as_bytes())?;
             }
             Ok(())
@@ -1407,6 +1417,7 @@ pub(crate) mod tests {
             s.cloud("both.md", "cloud");
             if let Some(data) = m {
                 fs::write(&s.manifest, data).unwrap();
+                claim(&s.manifest, &s.h.root, &s.remote.url, "test").unwrap();
             }
             s.recover("both.md", &["local", "cloud"]);
             assert_eq!(s.local_text("both.md"), "cloud");
@@ -1792,6 +1803,44 @@ pub(crate) mod tests {
         root_moved(&s.manifest, &s.h.root, &to, &s.remote.url, "test").unwrap();
         s.h.root = to;
         fs::remove_file(s.h.root.join("a.md")).unwrap();
+        s.sync();
+        assert_eq!(names(&s.dav), ["b.md"]);
+    }
+
+    /// The record of 2.5 does not say whose it is.
+    #[test]
+    fn a_record_without_an_owner_deletes_nothing() {
+        for account in [false, true] {
+            let mut s = Site::new();
+            s.local("a.md", "one");
+            s.seed("b.md", "two");
+            fs::remove_file(s.manifest.with_extension("owner")).unwrap();
+            if account {
+                fs::remove_dir_all(&s.dav).unwrap();
+                fs::create_dir(&s.dav).unwrap();
+            } else {
+                s.h.root = s.h.root.with_file_name("other");
+                fs::create_dir(&s.h.root).unwrap();
+            }
+            s.sync();
+            assert_eq!(names(&s.dav), ["a.md", "b.md"]);
+            assert_eq!(names(&s.h.root), ["a.md", "b.md"]);
+        }
+    }
+
+    #[test]
+    fn a_claimed_record_knows_deletions_but_not_for_another_folder() {
+        let mut s = Site::new();
+        s.local("a.md", "one");
+        s.seed("b.md", "two");
+        fs::remove_file(s.manifest.with_extension("owner")).unwrap();
+        claim(&s.manifest, &s.h.root, &s.remote.url, "test").unwrap();
+        fs::remove_file(s.h.root.join("a.md")).unwrap();
+        s.sync();
+        assert_eq!(names(&s.dav), ["b.md"]);
+        s.h.root = s.h.root.with_file_name("other");
+        fs::create_dir(&s.h.root).unwrap();
+        claim(&s.manifest, &s.h.root, &s.remote.url, "test").unwrap();
         s.sync();
         assert_eq!(names(&s.dav), ["b.md"]);
     }
