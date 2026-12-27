@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 mdnote-core = { path = "core" }
+mdnote-cleartype = { path = "cleartype" }
 chrono = "0.4"
 slint = { version = "=1.18.1", default-features = false, features = ["std", "backend-winit", "renderer-software","compat-1-18", "unstable-winit-030"] }
 pulldown-cmark = "0.13"
@@ -15,7 +16,7 @@ windows = { version = "0.62", features = ["Win32_UI_Controls_Dialogs", "Win32_Fo
 krilla = "0.8.2"
 peniko = "0.6"
 arboard = "3.7"
-blitz-dom = { version = "=0.3.0-beta.4", default-features = false, features = ["system-fonts", "svg", "complex-scripts"] }
+blitz-dom = { version = "=0.3.0-beta.4", default-features = false, features = ["system-fonts", "svg"] }
 blitz-html = "=0.3.0-beta.4"
 blitz-paint = "=0.3.0-beta.4"
 blitz-traits = "=0.3.0-beta.4"
@@ -37,9 +38,19 @@ strip = true
 lto = "fat"
 codegen-units = 1
 
-# Local fixes to Blitz for parity with the old Chromium rendering (see vendor/README.md).
+# For trying things out: builds in a fraction of the time.
+[profile.quick]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+
+# Local fixes to Blitz and Slint for parity with the old Chromium rendering (see vendor/README.md).
 [patch.crates-io]
 blitz-dom = { path = "vendor/blitz-dom" }
 blitz-paint = { path = "vendor/blitz-paint" }
 fontique = { path = "vendor/fontique" }
+icu_segmenter_data = { path = "vendor/icu_segmenter_data" }
+i-slint-backend-winit = { path = "vendor/i-slint-backend-winit" }
+i-slint-renderer-software = { path = "vendor/i-slint-renderer-software" }
 stylo_taffy = { path = "vendor/stylo_taffy" }

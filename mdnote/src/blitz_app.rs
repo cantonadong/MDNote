@@ -603,12 +603,11 @@ impl State {
         self.over.all = Some(self.document.selection);
         self.foreign = None;
         // A read-only block has no text in the model; alone, it would look like a caret.
-        if let [only] = self.document.blocks.as_slice() {
-            if !only.editable() {
+        if let [only] = self.document.blocks.as_slice()
+            && !only.editable() {
                 let ends = self.view.text_point(only.id, 0, false).zip(self.view.text_point(only.id, 0, true));
                 self.foreign = ends.map(|(a, b)| (End::ReadOnly(a.0, a.1), End::ReadOnly(b.0, b.1)));
             }
-        }
         self.typing = None;
         self.repaint = true;
         self.moved = true;
@@ -801,8 +800,8 @@ fn key(state: &mut State, logical: &Key, text: Option<&str>) -> bool {
             return true;
         }
     }
-    if ctrl && !alt {
-        if let Key::Character(letter) = logical {
+    if ctrl && !alt
+        && let Key::Character(letter) = logical {
             match (letter.to_lowercase().as_str(), shift) {
                 ("z", redo) => state.undo(redo),
                 ("y", _) => state.undo(true),
@@ -822,7 +821,6 @@ fn key(state: &mut State, logical: &Key, text: Option<&str>) -> bool {
             }
             return true;
         }
-    }
     match logical {
         Key::Named(NamedKey::Backspace) if ctrl && !alt && state.delete_word(true) => {}
         Key::Named(NamedKey::Delete) if ctrl && !alt && state.delete_word(false) => {}
@@ -880,7 +878,7 @@ fn flush(ui: &BlitzWindow, state: &mut State) {
         ui.set_scroll_y(state.view.scroll_y());
         debug_output(ui, state);
         if state.view.moving() {
-            slint::Timer::single_shot(std::time::Duration::from_millis(15), || with_app(|ui, state| refresh(ui, state)));
+            slint::Timer::single_shot(std::time::Duration::from_millis(15), || with_app(refresh));
         }
     }
     if let Some(timing) = &mut state.timing {
@@ -1325,8 +1323,8 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
             return;
         }
         let hit = state.view.bar_at(x, y);
-        if kind == 0 {
-            if let Some(hit) = hit {
+        if kind == 0
+            && let Some(hit) = hit {
                 state.bar_press = Some(BarPress {
                     hit,
                     start_along: along(hit, (x, y)),
@@ -1354,11 +1352,10 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
                                     else {
                                         return;
                                     };
-                                    if let Some(press) = s.bar_press {
-                                        if bar_step(&mut s, press.hit) {
+                                    if let Some(press) = s.bar_press
+                                        && bar_step(&mut s, press.hit) {
                                             refresh(&ui, &mut s);
                                         }
-                                    }
                                 },
                             );
                         }
@@ -1367,7 +1364,6 @@ pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
                 refresh(&ui, state);
                 return;
             }
-        }
         if kind == 3 || kind == 4 {
             let hit = if kind == 4 { None } else { hit };
             let on_page = (kind == 3 && hit.is_none()).then_some((x, y));

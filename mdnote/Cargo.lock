@@ -2119,8 +2119,6 @@ dependencies = [
 [[package]]
 name = "i-slint-backend-winit"
 version = "1.18.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dae4fcf1b19e9cb109984d2af87d2b9485388c619265bff71dd523133888bee2"
 dependencies = [
  "arboard",
  "block2 0.6.2",
@@ -2315,8 +2313,6 @@ dependencies = [
 [[package]]
 name = "i-slint-renderer-software"
 version = "1.18.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f8c641e138a2cc96537cac4481f5c7c8bb8dcc66d09acaed269329c8738628a"
 dependencies = [
  "bytemuck",
  "clru",
@@ -2325,6 +2321,7 @@ dependencies = [
  "i-slint-common",
  "i-slint-core",
  "lyon_path",
+ "mdnote-cleartype",
  "num-traits",
  "skrifa 0.44.0",
  "swash",
@@ -2524,8 +2521,6 @@ dependencies = [
 [[package]]
 name = "icu_segmenter_data"
 version = "2.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "913a7d294ad056474749152107309fdee3ec17d2482d1ab70fdc61a81c64b9a3"
 
 [[package]]
 name = "ident_case"
@@ -2996,6 +2991,7 @@ dependencies = [
  "html5gum",
  "image",
  "krilla",
+ "mdnote-cleartype",
  "mdnote-core",
  "parley 0.12.0",
  "peniko",
@@ -3006,6 +3002,15 @@ dependencies = [
  "slint-build",
  "unicode-segmentation",
  "url",
+ "windows",
+]
+
+[[package]]
+name = "mdnote-cleartype"
+version = "0.1.0"
+dependencies = [
+ "linebender_resource_handle",
+ "skrifa 0.44.0",
  "windows",
 ]
 

@@ -300,7 +300,7 @@ impl Document {
         let pictures = leaves_of(&part).iter().any(|l| l.kind.atom());
         let table = slice.html();
         let html = if pictures { table.clone() } else { String::new() };
-        Some(Clip { text: tables::tsv(&part, |cell| seen(cell)), html, table, slice })
+        Some(Clip { text: tables::tsv(&part, seen), html, table, slice })
     }
 
     fn clip(&self, holder: &[Arc<Block>], spans: &HashMap<BlockId, (usize, usize)>, open: (bool, bool)) -> Clip {

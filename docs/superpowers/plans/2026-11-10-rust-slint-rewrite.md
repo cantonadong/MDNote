@@ -186,7 +186,7 @@ Files: `slint-demo/src/sync.rs`, `slint-demo/src/export.rs`, `slint-demo/src/upd
 
 **已知差异**：
 
-1. 文字为灰度抗锯齿（用户 2026-11-24 决定）；个别行的文字高低差 1 个物理像素，不累积。
+ 1. 文字自 2026-12-28 起全部由 DirectWrite 以 ClearType 绘制（`mdnote/cleartype`，正文与 Slint 界面共用；混合方式与 Chromium 相同）。100/125/150/200% 下正文、标题、加粗与 CentBrowser 逐像素对照，单通道最大差 1/255。仍为灰度的只有：旋转的文字、大于 48 px 的字（Chromium 同样如此），以及不透明度未知的底上的文字；彩色表情照旧。个别行的文字高低差 1 个物理像素，不累积。
 2. 编辑区缩放不是 100% 时，表格行、列的菜单出现在所点之处（2.5 会偏开）；大小随缩放，与 2.5 相同。
 3. `Ctrl+Shift+S` 只做另存为（2.5 同时加删除线）。
 4. 选区工具栏不超出编辑区。
@@ -220,6 +220,8 @@ Files: `slint-demo/src/sync.rs`, `slint-demo/src/export.rs`, `slint-demo/src/upd
 - 导出：70 行表格跨页重复表头，90 行代码不缺行，标题不落页尾。
 - 内存：反复切换编辑 60 轮后静置，比 15 轮多 2 MB；反复导出或预览 60 次多 2 MB（此前每次约漏 0.3 MB，已改为同一条线程排版）。
 - 英文界面下索引列表头、失效图片和保存校验的提示原来写死中文，已改正。
+
+**2026-12-28 优化**：启动只排版看得见的标签，代码高亮的语法用到才编译，各页面共用一套字体（切换标签不再重新枚举系统字体，也不再每次漏约 1 MB）；停顿后判断"是否已保存"先比文本再校验。6 个标签启动的 CPU 少约 60%，切换标签少约 25%。测试窗口放在屏幕外（`MDNOTE_BLITZ_POS=-4000`）时 Windows 可能不发绘制消息，`PrintWindow` 会抓到空白；要抓真实窗口须露出一角。
 
 **未验证**：真实中文输入法；不同缩放比的显示器之间拖动；真实 InfiniCloud；TouchDict 在窗口最前时的真实取词（管道与取词各自测过）；与 Word 互贴；取色器；连续 8 小时运行。
 
@@ -260,3 +262,9 @@ Files: `slint-demo/src/sync.rs`, `slint-demo/src/export.rs`, `slint-demo/src/upd
 用户验收通过并要求切换。保存限制只对自动测试和脚本驱动的运行保留；正式运行可写真实笔记，笔记根目录找不到时不清空已打开的标签。`build.bat` 改为编译 Rust 版，不再强制结束运行中的程序。旧版 Go 和 Svelte 源码已移除（见提交 f28432e 及更早的历史），只留编译和测试要读的 `app.css`、`Editor.svelte`、`i18n.svelte.ts`。`tools/check-markdown-it.cjs` 需要旧前端的依赖，要用时从历史里取出。
 
 之后源码目录 `slint-demo` 改名为 `mdnote`，`build/slint-workspace` 改名为 `build/test-workspace`，旧前端留用的三个文件移到 `mdnote/old`。以上记录里的旧名字未改。
+
+### 2026-12-28 去掉断词词典
+
+按用户要求只留英文拼写词典。中、日、泰、老挝、高棉、缅甸语的断词词典约 3 MB，由 Slint 和 Blitz 的排版库带入，已去掉（`mdnote/vendor/icu_segmenter_data`），程序从 34.3 MB 降到 31.4 MB。中文断行不靠词典，中文选词用 Windows 自带的 ICU，都不变；泰语等只在空格处断行。中英日混排长文在 100% 和 150% 下与上一版逐像素一致。
+
+试过把 HTTPS 的加密库 AWS-LC 换成更小的 ring，已撤回：ring 没有抗量子算法，rustls 已把它标为弃用。

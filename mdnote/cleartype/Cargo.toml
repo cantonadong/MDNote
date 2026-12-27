@@ -1,0 +1,13 @@
+[package]
+name = "mdnote-cleartype"
+version = "0.1.0"
+edition = "2024"
+description = "Glyphs as Chromium shows them on Windows: DirectWrite, ClearType, Skia's blending"
+
+[dependencies]
+linebender_resource_handle = "0.1.1"
+skrifa = "0.44"
+windows = { version = "0.62", features = ["Win32_Graphics_DirectWrite", "Win32_Graphics_Gdi"] }
+
+[dev-dependencies]
+png = "0.18"

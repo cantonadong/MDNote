@@ -1205,13 +1205,12 @@ impl State {
             marked.extend(self.view.area(row).map(|a| Area { x: column.x - 8. * by, width: column.width + 16. * by, ..wide(a, 4. * by) }));
         }
         let mut line = None;
-        if let Some((target, after)) = self.over.drop {
-            if let Some(area) = self.view.area(target) {
+        if let Some((target, after)) = self.over.drop
+            && let Some(area) = self.view.area(target) {
                 marked.push(wide(area, 0.));
                 let y = if after { area.y + area.height } else { area.y };
                 line = Some(Area { x: column.x - MARGIN, y: y - 2., width: column.width + 2. * MARGIN, height: 4. });
             }
-        }
         let marquee = match &self.over.press {
             Some(Press::Margin { at, started: true, .. }) => {
                 let (x, y) = self.pointer;

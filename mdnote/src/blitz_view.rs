@@ -83,6 +83,18 @@ pub struct Caret {
     pub height: f32,
 }
 
+thread_local! {
+    /// The fonts every page of a thread starts from. Its copies share what is found and loaded;
+    /// asking Windows for all fonts again took most of the time it takes to open a note.
+    static FONTS: parley::FontContext = {
+        use parley::fontique::{Blob, Collection, CollectionOptions, SourceCache};
+        let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: true });
+        // Blitz does this itself only when it makes the context.
+        collection.register_fonts(Blob::new(Arc::new(blitz_dom::BULLET_FONT)), None);
+        parley::FontContext { collection, source_cache: SourceCache::new_shared() }
+    };
+}
+
 /// A rectangle in view coordinates.
 /// The page on white, with marked areas (in the document, how dark, how far that is scrolled)
 /// between the two.
@@ -335,6 +347,7 @@ impl BlitzView {
             // Without it `set_inner_html` silently empties the element.
             html_parser_provider: Some(Arc::new(blitz_html::HtmlProvider)),
             media_type: paper.map(|_| blitz_dom::MediaType::print()),
+            font_ctx: Some(FONTS.with(Clone::clone)),
             ..DocumentConfig::default()
         };
         let doc = HtmlDocument::from_html(&page(&body, paper.unwrap_or_default()), config);
@@ -583,12 +596,11 @@ impl BlitzView {
         let Some(node) = top.nodes.first().copied().filter(|_| new.editable() && old.editable()) else {
             return top;
         };
-        if let (Kind::Image(old), Kind::Image(new)) = (&old.kind, &new.kind) {
-            if (&old.src, &old.alt) == (&new.src, &new.alt) {
+        if let (Kind::Image(old), Kind::Image(new)) = (&old.kind, &new.kind)
+            && (&old.src, &old.alt) == (&new.src, &new.alt) {
                 self.resize_picture(node, new.centered, new.width);
                 return top;
             }
-        }
         // The column widths of a table are written in front of its rows.
         let table = matches!(new.kind, Kind::Table { .. });
         let columns = table && old.frame().0 != new.frame().0;
@@ -1215,11 +1227,10 @@ impl BlitzView {
             }
             // img -> span.mdnote-image-frame -> figure
             let figure = node.parent.and_then(|f| self.doc.get_node(f)?.parent).and_then(|f| self.doc.get_node(f));
-            if let Some(figure) = figure.filter(|_| self.bad_images.contains(url.as_str())) {
-                if figure.attr(LocalName::from("data-invalid")).is_none() {
+            if let Some(figure) = figure.filter(|_| self.bad_images.contains(url.as_str()))
+                && figure.attr(LocalName::from("data-invalid")).is_none() {
                     targets.push(figure.id);
                 }
-            }
         }
         if targets.is_empty() {
             return false;
@@ -1246,12 +1257,11 @@ impl BlitzView {
         self.apply_viewport();
         let (w, h) = self.doc_physical();
         let mut renderer = VelloCpuImageRenderer::new(w, h);
-        let mut buffer = Vec::new();
+        let mut buffer = vec![0; w as usize * h as usize * 4];
         let doc = &mut *self.doc;
-        renderer.render_to_vec(
-            |scene| paint(scene, doc, scale as f64, (w, h), (&[], 0., 0.)),
-            &mut buffer,
-        );
+        crate::cleartype::draw(&mut renderer, (w, h), &mut buffer, |scene| {
+            paint(scene, doc, scale as f64, (w, h), (&[], 0., 0.))
+        });
         let _ = std::fs::write(format!("{path}.{w}x{h}.rgba"), &buffer);
         self.height = height;
         self.apply_viewport();
@@ -1298,7 +1308,10 @@ impl BlitzView {
         let marks = (self.marks.0.as_slice(), self.marks.1, self.scroll_y);
         let doc = &mut *self.doc;
         let mut pixels = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
-        renderer.render(
+        crate::cleartype::draw(
+            renderer,
+            (w, h),
+            pixels.make_mut_bytes(),
             |scene| {
                 paint(scene, doc, scale, (doc_w, h), marks);
                 if let Some((rect, visible, extent, offset)) = bar {
@@ -1307,7 +1320,6 @@ impl BlitzView {
                     );
                 }
             },
-            pixels.make_mut_bytes(),
         );
         self.frame = Some(pixels.clone());
         if let Ok(path) = std::env::var("MDNOTE_BLITZ_DUMP") {
@@ -1727,15 +1739,14 @@ impl BlitzView {
                 "code-language-select" => Some(Control::Language),
                 _ => None,
             });
-            if let Some(control) = control {
-                if let Some((block, _)) = self.elements.iter().find(|(_, n)| **n == id) {
+            if let Some(control) = control
+                && let Some((block, _)) = self.elements.iter().find(|(_, n)| **n == id) {
                     let kind = &self.block(*block)?.kind;
                     // The icon is inside the title, which belongs to the toggle.
                     if *kind != Kind::Summary {
                         return Some((control, *block));
                     }
                 }
-            }
             id = node.parent?;
         }
     }

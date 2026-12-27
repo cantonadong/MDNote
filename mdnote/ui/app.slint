@@ -378,8 +378,9 @@ export component BlitzWindow inherits Window {
         triggered => { root.blink = !root.blink; }
     }
 
-    // As good as the background in both states.
-    Rectangle { background: root.exposed ? Theme.content-bg : Theme.content-bg.with-alpha(0.99); }
+    // Nothing to see in either state, and nothing to paint: a change of colour is what counts.
+    // (A colour that is nearly opaque was blended with every pixel of the window, 7 to 12 ms.)
+    Rectangle { background: root.exposed ? white.with-alpha(0) : black.with-alpha(0); }
 
     HorizontalLayout {
         sidebar := Sidebar {

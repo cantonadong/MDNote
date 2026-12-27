@@ -815,7 +815,9 @@ pub(crate) fn stroke_text<'a>(
                 scene.draw_glyphs(
                     font,
                     font_size,
-                    !FONT_EMBOLDEN_ENABLED, // hint
+                    // MDNote patch: no hinting. It rounds the strokes of every glyph on its own, so
+                    // that some Chinese characters are thinner than others.
+                    false, // hint
                     normalized_coords,
                     embolden,
                     Fill::NonZero,

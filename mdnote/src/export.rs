@@ -452,7 +452,7 @@ fn index_layout(runs: &mut Runs, fonts: &mut Fonts, layout: &parley::Layout<Text
             let mut glyphs = Vec::new();
             for g in gr.glyphs() {
                 glyphs.push(KrillaGlyph::new(
-                    GlyphId::new(g.id as u32),
+                    GlyphId::new(g.id),
                     g.advance / size,
                     g.x / size,
                     -g.y / size,
@@ -461,7 +461,7 @@ fn index_layout(runs: &mut Runs, fonts: &mut Fonts, layout: &parley::Layout<Text
                     None,
                 ));
             }
-            let key = (run.font() as *const _, first.id as u32, first.x.to_bits(), first.y.to_bits());
+            let key = (run.font() as *const _, first.id, first.x.to_bits(), first.y.to_bits());
             runs.insert(
                 key,
                 TextRun {

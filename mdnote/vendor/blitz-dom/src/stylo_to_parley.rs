@@ -404,7 +404,14 @@ pub(crate) fn style(
     let itext_styles = style.get_inherited_text();
 
     // Convert font size and line height
+    // MDNote patch: Stylo keeps 10 bits of a font size (30.40625 for 30.4), Chromium all of it:
+    // take the simplest size that would be kept as this one.
     let font_size = font_styles.font_size.used_size.0.px();
+    let font_size = [10., 20., 100.]
+        .iter()
+        .map(|steps| (font_size * steps).round() / steps)
+        .find(|size| style::values::specified::FontSize::quantize_font_size(Length::new(*size)).px() == font_size)
+        .unwrap_or(font_size);
     let line_height = match font_styles.line_height {
         stylo::LineHeight::Normal => parley::LineHeight::NORMAL,
         stylo::LineHeight::Number(num) => parley::LineHeight::FontSizeRelative(num.0),

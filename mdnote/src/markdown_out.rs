@@ -29,8 +29,26 @@ pub fn serialize(document: &Document) -> Result<String, String> {
     attempts.iter().fold(first, |result, (html, rewrite)| result.or_else(|_| write_all(document, *html, *rewrite)))
 }
 
-/// With `rewrite`, blocks that have come to stand next to others are written anew as well.
+/// Whether what would be saved is as asked. Checking a text takes far longer than putting it
+/// together, so one that is not is not checked.
+pub fn writes(document: &Document, same: impl Fn(&str) -> bool) -> bool {
+    match put_together(document, false, false) {
+        Ok((out, ..)) if !same(&out) => false,
+        _ => serialize(document).is_ok_and(|now| same(&now)),
+    }
+}
+
 fn write_all(document: &Document, html: bool, rewrite: bool) -> Result<String, String> {
+    let (out, fresh, sure) = put_together(document, html, rewrite)?;
+    if !sure {
+        verify(document, &out, &fresh)?;
+    }
+    Ok(out)
+}
+
+/// The text, which blocks of it are written anew, and whether it needs no check.
+/// With `rewrite`, blocks that have come to stand next to others are written anew as well.
+fn put_together(document: &Document, html: bool, rewrite: bool) -> Result<(String, Vec<bool>, bool), String> {
     let newline = match document.saved.find('\n') {
         Some(i) if document.saved[..i].ends_with('\r') => "\r\n",
         _ => "\n",
@@ -92,13 +110,12 @@ fn write_all(document: &Document, html: bool, rewrite: bool) -> Result<String, S
     if last.is_some_and(|i| i + 1 == document.count) {
         out.push_str(&document.tail);
         if untouched && !rewrite {
-            return Ok(out);
+            return Ok((out, fresh, true));
         }
     } else if document.saved.ends_with('\n') && !out.ends_with('\n') {
         out.push_str(newline);
     }
-    verify(document, &out, &fresh)?;
-    Ok(out)
+    Ok((out, fresh, false))
 }
 
 fn text_of(block: &Block) -> String {

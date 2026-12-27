@@ -366,6 +366,11 @@ impl Shell {
         self.tabs.iter_mut().find(|t| t.id == id)
     }
 
+    /// The tab a file is open in.
+    fn tab_of(&self, path: &Path) -> Option<u64> {
+        self.tabs.iter().find(|t| t.path.as_deref().is_some_and(|p| same_path(p, path))).map(|t| t.id)
+    }
+
     pub fn path(&self) -> Option<&Path> {
         self.tab()?.path.as_deref()
     }
@@ -554,19 +559,20 @@ impl State {
     /// Opens what the last session had open, then `initial`.
     pub fn restore(&mut self, initial: Option<PathBuf>) {
         let (paths, active) = (self.shell.settings.open_tab_paths.clone(), self.shell.settings.active_tab_path.clone());
+        // Only the one that is seen is laid out; the others are when they are switched to.
         for path in paths.iter().map(PathBuf::from).filter(|p| p.is_file()) {
-            if !self.open(&path, false, false, false) {
-                self.shell.unopened.push(text(&path));
+            if self.shell.tab_of(&path).is_some() {
+                continue;
+            }
+            match self.load(&path, false) {
+                Some(tab) => self.shell.tabs.push(tab),
+                None => self.shell.unopened.push(text(&path)),
             }
         }
-        match initial {
-            Some(path) => {
-                self.open(&path, false, false, true);
-            }
-            None => {
-                if let Some(id) = self.shell.tabs.iter().find(|t| t.path.as_deref() == Some(Path::new(&active))).map(|t| t.id) {
-                    self.activate(id);
-                }
+        if !initial.is_some_and(|path| self.open(&path, false, false, true)) {
+            let active = self.shell.tabs.iter().find(|t| t.path.as_deref() == Some(Path::new(&active)));
+            if let Some(id) = active.or(self.shell.tabs.last()).map(|t| t.id) {
+                self.activate(id);
             }
         }
         if self.shell.tabs.is_empty() {
@@ -596,24 +602,28 @@ impl State {
             && !self.document.dirty()
     }
 
+    /// A tab for a note that is not open yet; says so if it cannot be read.
+    fn load(&mut self, path: &Path, quiet: bool) -> Option<Tab> {
+        match notes::read(&self.shell.history(), path) {
+            Ok(content) => Some(self.shell.new_tab(Some(path.into()), file_name(path), content)),
+            Err(error) => {
+                if !quiet {
+                    let encoding = self.shell.lang.pick("文件不是 UTF-8 编码", "the file is not UTF-8 text");
+                    let reason = if error.kind() == std::io::ErrorKind::InvalidData { encoding.into() } else { error.to_string() };
+                    self.shell.fail("toast.openFailed", format!("{}: {reason}", file_name(path)));
+                }
+                None
+            }
+        }
+    }
+
     pub fn open(&mut self, path: &Path, quiet: bool, beside: bool, remember: bool) -> bool {
         self.shell.settings_active = false;
-        if let Some(id) = self.shell.tabs.iter().find(|t| t.path.as_deref().is_some_and(|p| same_path(p, path))).map(|t| t.id) {
+        if let Some(id) = self.shell.tab_of(path) {
             self.activate(id);
         } else {
-            let content = match notes::read(&self.shell.history(), path) {
-                Ok(content) => content,
-                Err(error) => {
-                    if !quiet {
-                        let encoding = self.shell.lang.pick("文件不是 UTF-8 编码", "the file is not UTF-8 text");
-                        let reason = if error.kind() == std::io::ErrorKind::InvalidData { encoding.into() } else { error.to_string() };
-                        self.shell.fail("toast.openFailed", format!("{}: {reason}", file_name(path)));
-                    }
-                    return false;
-                }
-            };
+            let Some(tab) = self.load(path, quiet) else { return false };
             let stale = self.pristine().then_some(self.shell.active);
-            let tab = self.shell.new_tab(Some(path.into()), file_name(path), content);
             let id = tab.id;
             let after = self.shell.tabs.iter().position(|t| t.id == self.shell.active).filter(|_| beside);
             self.shell.tabs.insert(after.map_or(self.shell.tabs.len(), |i| i + 1), tab);
@@ -712,8 +722,7 @@ impl State {
     fn compare(&mut self) {
         if self.document.dirty() {
             let blank = self.shell.path().is_none() && self.document.saved.is_empty();
-            let same = |now: &String| *now == self.document.saved || (blank && now.trim().is_empty());
-            if markdown_out::serialize(&self.document).is_ok_and(|now| same(&now)) {
+            if markdown_out::writes(&self.document, |now| now == self.document.saved || (blank && now.trim().is_empty())) {
                 let (saved, state) = (self.document.saved.clone(), self.document.state());
                 self.document.mark_saved(saved, state);
             }
@@ -1267,11 +1276,10 @@ impl State {
                 tab.path = Some(path);
             }
         }
-        if let Some((path, _)) = &mut self.shell.tree.selected {
-            if let Some(new) = moved(path, from, to) {
+        if let Some((path, _)) = &mut self.shell.tree.selected
+            && let Some(new) = moved(path, from, to) {
                 *path = new;
             }
-        }
         let expanded = std::mem::take(&mut self.shell.tree.expanded);
         self.shell.tree.expanded = expanded.into_iter().map(|p| moved(&p, from, to).unwrap_or(p)).collect();
         let change = |chip: &blocks::Chip| {

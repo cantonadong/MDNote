@@ -56,14 +56,13 @@ pub fn resolve(raw: &str, images_dir: Option<&Path>) -> Option<PathBuf> {
     if parts.len() >= 2 {
         let (parent, name) = (parts[parts.len() - 2], parts[parts.len() - 1]);
         let managed = parent.eq_ignore_ascii_case("Images") || parent.eq_ignore_ascii_case("Pic");
-        if managed && !name.is_empty() && name != "." && name != ".." {
-            if let Some(dir) = images_dir {
+        if managed && !name.is_empty() && name != "." && name != ".."
+            && let Some(dir) = images_dir {
                 let local = dir.join(name);
                 if local.is_file() || !Path::new(&trimmed).is_absolute() {
                     return Some(local);
                 }
             }
-        }
     }
     std::path::absolute(&trimmed).ok()
 }

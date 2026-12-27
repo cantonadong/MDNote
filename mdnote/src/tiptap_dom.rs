@@ -274,12 +274,11 @@ fn block(out: &mut String, element: ElementRef<'_>) {
         tag @ ("p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6") => {
             // A paragraph holding only an image is the image block itself.
             let mut elements = element.children().filter_map(ElementRef::wrap);
-            if let (Some(only), None) = (elements.next(), elements.next()) {
-                if name(only) == "img" && textblock_is_empty_except(element, only) {
+            if let (Some(only), None) = (elements.next(), elements.next())
+                && name(only) == "img" && textblock_is_empty_except(element, only) {
                     image(out, only);
                     return;
                 }
-            }
             let attributes = attrs(element, &["data-mdnote-empty"]);
             paragraph(out, tag, &attributes, element.children());
         }

@@ -25,63 +25,37 @@ pub fn tokens(language: &str, code: &str) -> Vec<Token> {
     if code.is_empty() {
         return Vec::new();
     }
-    LANGUAGES.with(|languages| {
-        let languages = languages.borrow();
-        let Some(languages) = languages.as_ref() else {
-            return plain();
-        };
-        let lookup = language.to_lowercase();
-        let named = match lookup.as_str() {
-            "sql" => Some(Some(&languages.sql)),
-            "java" | "jsp" => Some(Some(&languages.java)),
-            "plaintext" | "text" | "txt" => Some(None),
-            _ => None,
-        };
-        match named {
-            Some(Some(lang)) => highlight(lang, code).map_or_else(plain, |(tokens, _)| tokens),
-            Some(None) => plain(),
-            // lowlight.highlightAuto: registered languages in order, first strictly better
-            // relevance wins; plaintext always scores 0, and no winner leaves the text bare.
-            None => {
-                let mut best: Option<(Vec<Token>, i32)> = None;
-                for lang in [&languages.sql, &languages.java] {
-                    if let Some((tokens, relevance)) = highlight(lang, code) {
-                        if relevance > best.as_ref().map_or(0, |b| b.1) {
-                            best = Some((tokens, relevance));
-                        }
-                    }
+    match language.to_lowercase().as_str() {
+        "sql" => SQL.with(|sql| in_language(sql, code)).map_or_else(plain, |(tokens, _)| tokens),
+        "java" | "jsp" => JAVA.with(|java| in_language(java, code)).map_or_else(plain, |(tokens, _)| tokens),
+        "plaintext" | "text" | "txt" => plain(),
+        // lowlight.highlightAuto: registered languages in order, first strictly better
+        // relevance wins; plaintext always scores 0, and no winner leaves the text bare.
+        _ => {
+            let mut best: Option<(Vec<Token>, i32)> = None;
+            for language in [&SQL, &JAVA] {
+                if let Some((tokens, relevance)) = language.with(|language| in_language(language, code))
+                    && relevance > best.as_ref().map_or(0, |b| b.1)
+                {
+                    best = Some((tokens, relevance));
                 }
-                best.map_or_else(plain, |b| b.0)
             }
-        }
-    })
-}
-
-struct Languages {
-    sql: Language,
-    java: Language,
-}
-
-thread_local! {
-    static LANGUAGES: RefCell<Option<Languages>> = RefCell::new(build_languages());
-}
-
-fn build_languages() -> Option<Languages> {
-    let result = (|| {
-        Ok::<_, fancy_regex::Error>(Languages {
-            sql: Language::compile(&sql())?,
-            java: Language::compile(&java())?,
-        })
-    })();
-    match result {
-        Ok(languages) => Some(languages),
-        Err(error) => {
-            eprintln!("highlight: grammar failed to compile: {error}");
-            None
+            best.map_or_else(plain, |b| b.0)
         }
     }
 }
 
+/// Compiling a grammar takes longer than opening a note, so each waits until it is needed.
+type Compiled = Result<Language, fancy_regex::Error>;
+
+thread_local! {
+    static SQL: Compiled = Language::compile(&sql());
+    static JAVA: Compiled = Language::compile(&java());
+}
+
+fn in_language(language: &Compiled, code: &str) -> Option<(Vec<Token>, i32)> {
+    highlight(language.as_ref().ok()?, code)
+}
 // ---------------------------------------------------------------------------------------------
 // Regex translation
 
@@ -340,12 +314,7 @@ impl Language {
             modes[index].rules = rules;
             modes[index].begin_count = begin_count;
         }
-        let language = Language { case_insensitive: grammar.case_insensitive, modes };
-        // Fail early on any untranslatable rule.
-        for index in 0..language.modes.len() {
-            language.matcher(index, 0)?;
-        }
-        Ok(language)
+        Ok(Language { case_insensitive: grammar.case_insensitive, modes })
     }
 
     fn matcher(&self, mode: usize, start: usize) -> Result<Rc<Multi>, fancy_regex::Error> {
@@ -428,8 +397,8 @@ impl Compiler {
         let mut keywords = raw.keywords.clone();
         let mut relevance = raw.relevance;
         let mut skip_after_dot = false;
-        if let Some(words) = raw.begin_keywords {
-            if !top {
+        if let Some(words) = raw.begin_keywords
+            && !top {
                 begin = Some(format!(
                     "\\b({})(?!\\.)(?=\\b|\\s)",
                     words.split(' ').collect::<Vec<_>>().join("|")
@@ -443,7 +412,6 @@ impl Compiler {
                 }
                 relevance.get_or_insert(0);
             }
-        }
         let relevance = relevance.unwrap_or(1);
         let keyword_re = lang_re(
             keywords.as_ref().and_then(|k| k.pattern.as_deref()).unwrap_or("\\w+"),
@@ -1283,4 +1251,20 @@ pub fn dump(language: &str, input: &str, output: &str) -> std::io::Result<()> {
         out.push('\n');
     }
     std::fs::write(output, out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// They are compiled when they are needed, where a mistake would only leave the code bare.
+    #[test]
+    fn every_rule_compiles() {
+        for grammar in [sql(), java()] {
+            let language = Language::compile(&grammar).unwrap();
+            for mode in 0..language.modes.len() {
+                language.matcher(mode, 0).unwrap();
+            }
+        }
+    }
 }

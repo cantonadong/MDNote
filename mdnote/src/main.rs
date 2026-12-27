@@ -5,6 +5,7 @@ mod against_old;
 mod blitz_app;
 mod blitz_view;
 mod blocks;
+mod cleartype;
 mod clipboard;
 mod convert;
 mod edit;
